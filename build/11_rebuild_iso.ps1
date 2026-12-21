@@ -1,6 +1,6 @@
 ﻿# Пересборка ISO по готовому work\install.wim: свежие Mimi.exe, MimiSetup и звуки (07_shell),
 # среда установки (03_boot), сжатие в ESD (06_export), ISO (04_iso). Запускать от администратора.
-param([string]$Suffix = '')
+param([string]$Suffix = '', [switch]$IsoOnly)  # -IsoOnly: только упаковать ISO из готовых boot_final.wim и install.esd
 $ErrorActionPreference = 'Stop'
 $B = 'D:\MimiOS-build'
 $status = "$B\work\11_rebuild.status"
@@ -19,12 +19,14 @@ function Reset-MountDir($dir) {
 }
 
 try {
-  & dism.exe /English /Cleanup-Wim | Out-Null
-  Reset-MountDir "$B\mount"
-  Reset-MountDir "$B\bmount"
-  & "$PSScriptRoot\07_shell.ps1"
-  & "$PSScriptRoot\03_boot.ps1"
-  & "$PSScriptRoot\06_export.ps1"
+  if (-not $IsoOnly) {
+    & dism.exe /English /Cleanup-Wim | Out-Null
+    Reset-MountDir "$B\mount"
+    Reset-MountDir "$B\bmount"
+    & "$PSScriptRoot\07_shell.ps1"
+    & "$PSScriptRoot\03_boot.ps1"
+    & "$PSScriptRoot\06_export.ps1"
+  }
   $r = & "$PSScriptRoot\04_iso.ps1" -Suffix $Suffix
   $r
   "ok $r" | Set-Content $status

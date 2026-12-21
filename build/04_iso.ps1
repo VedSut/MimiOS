@@ -33,6 +33,8 @@ foreach ($store in "$STAGE\boot\bcd", "$STAGE\efi\microsoft\boot\bcd") {
   & bcdedit.exe /store $store /deletevalue '{default}' bootmenupolicy 2>$null | Out-Null
 }
 
+# oscdimg пишет прогресс в stderr: при Stop PowerShell принял бы его за ошибку и оборвал запись
+$ErrorActionPreference = 'Continue'
 $bd = "2#p0,e,b$STAGE\boot\etfsboot.com#pEF,e,b$STAGE\efi\microsoft\boot\efisys.bin"
 & "$OSC\oscdimg.exe" -m -o -u2 -udfver102 -lMIMIOS "-bootdata:$bd" $STAGE "$OUT\$name"
 if ($LASTEXITCODE -ne 0) { throw "oscdimg -> $LASTEXITCODE" }
