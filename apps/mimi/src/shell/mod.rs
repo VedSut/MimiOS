@@ -1,0 +1,387 @@
+//! Оболочка MimiOS: док снизу по центру, свой Пуск и поиск, всплывающие окна дока, питомец.
+//! Панель задач Windows скрыта, рабочий стол остаётся за проводником.
+
+pub mod apps;
+pub mod clip;
+pub mod dock;
+pub mod hook;
+pub mod notify;
+pub mod popup;
+pub mod preview;
+pub mod remind;
+pub mod search;
+pub mod snip;
+pub mod start;
+pub mod switcher;
+pub mod tour;
+pub mod deskmenu;
+pub mod deskwidgets;
+pub mod tray;
+pub mod wins;
+
+use crate::host;
+use crate::sys::net;
+use crate::util::*;
+use std::cell::RefCell;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub struct Shell {
+    pub apps: Vec<apps::App>,
+    pub dock_pins: Vec<String>,
+    pub start_pins: Vec<String>,
+    pub wins: Vec<wins::Win>,
+    pub fg: isize,
+    pub flash: Vec<isize>,
+    pub vol: Option<(f32, bool)>,
+    pub net: net::Status,
+    pub batt: Option<(u8, bool)>,
+    pub lang: String,
+    pub engine: search::Engine,
+    pub dock: HWND,
+    pub start: HWND,
+    pub popup: HWND,
+    pub pet: HWND,
+    pub fullscreen: bool,
+    pub has_tray: bool,
+    /// часы в доке: секунды, дата
+    pub clock: (bool, bool),
+}
+
+thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
+
+/// доступ к состоянию оболочки (короткий: не вызывать отрисовку других окон изнутри)
+pub fn with<R>(f: impl FnOnce(&mut Shell) -> R) -> R {
+    SHELL.with(|s| f(s.borrow_mut().as_mut().expect("shell")))
+}
+
+pub fn try_with<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
+    SHELL.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+// ------------------------------------------------------------------ панель задач Windows
+
+fn taskbars() -> Vec<HWND> {
+    let mut v = Vec::new();
+    unsafe {
+        let t = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if !t.is_null() { v.push(t); }
+        let mut prev: HWND = std::ptr::null_mut();
+        loop {
+            let s = FindWindowExW(std::ptr::null_mut(), prev, wide("Shell_SecondaryTrayWnd").as_ptr(), std::ptr::null());
+            if s.is_null() { break; }
+            v.push(s);
+            prev = s;
+        }
+    }
+    v
+}
+
+pub fn hide_taskbar() {
+    unsafe {
+        for t in taskbars() {
+            if IsWindowVisible(t) != 0 {
+                let mut abd: APPBARDATA = std::mem::zeroed();
+                abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+                abd.hWnd = t;
+                abd.lParam = ABS_AUTOHIDE as isize;
+                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                ShowWindow(t, SW_HIDE);
+            }
+        }
+    }
+}
+
+pub fn restore_taskbar() {
+    unsafe {
+        for t in taskbars() {
+            let mut abd: APPBARDATA = std::mem::zeroed();
+            abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+            abd.hWnd = t;
+            abd.lParam = ABS_ALWAYSONTOP as isize;
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            ShowWindow(t, SW_SHOW);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ панель приложения (резерв места под док)
+
+pub const APPBAR_MSG: u32 = WM_APP + 30;
+
+pub fn appbar_register(h: HWND, reserve_px: i32) {
+    unsafe {
+        let mut abd: APPBARDATA = std::mem::zeroed();
+        abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+        abd.hWnd = h;
+        abd.uCallbackMessage = APPBAR_MSG;
+        SHAppBarMessage(ABM_NEW, &mut abd);
+    }
+    appbar_pos(h, reserve_px);
+}
+
+pub fn appbar_pos(h: HWND, reserve_px: i32) {
+    unsafe {
+        let m = primary_monitor();
+        let mut abd: APPBARDATA = std::mem::zeroed();
+        abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+        abd.hWnd = h;
+        abd.uEdge = ABE_BOTTOM;
+        abd.rc = RECT { left: m.left, top: m.bottom - reserve_px, right: m.right, bottom: m.bottom };
+        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        abd.rc.top = abd.rc.bottom - reserve_px;
+        SHAppBarMessage(ABM_SETPOS, &mut abd);
+    }
+}
+
+pub fn appbar_remove(h: HWND) {
+    unsafe {
+        let mut abd: APPBARDATA = std::mem::zeroed();
+        abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+        abd.hWnd = h;
+        SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+}
+
+// ------------------------------------------------------------------ передний план
+
+pub fn force_foreground(h: HWND) { host::force_foreground(h) }
+
+// ------------------------------------------------------------------ состояние
+
+pub fn refresh_status() -> bool {
+    let vol = crate::sys::audio::get();
+    let netst = net::status();
+    let batt = crate::sys::power::battery();
+    let lang = current_lang();
+    with(|s| {
+        let changed = s.vol.map(|v| ((v.0 * 100.0) as i32, v.1)) != vol.map(|v| ((v.0 * 100.0) as i32, v.1))
+            || s.net.link != netst.link || s.batt != batt || s.lang != lang;
+        s.vol = vol;
+        s.net = netst;
+        s.batt = batt;
+        s.lang = lang;
+        changed
+    })
+}
+
+pub fn current_lang() -> String {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        let hkl = GetKeyboardLayout(tid) as usize & 0xFFFF;
+        match hkl {
+            0x0409 | 0x0809 => "EN".into(),
+            0x0419 => "RU".into(),
+            0x0422 => "UK".into(),
+            0x0423 => "BE".into(),
+            0x043F => "KZ".into(),
+            0x0407 => "DE".into(),
+            x => format!("{:02X}", x & 0xFF),
+        }
+    }
+}
+
+pub fn next_lang() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 0, 1); // HKL_NEXT
+    }
+}
+
+pub fn refresh_windows() -> bool {
+    let list = wins::list();
+    let fg = wins::foreground_root();
+    with(|s| {
+        let changed = list.len() != s.wins.len() || list.iter().zip(s.wins.iter()).any(|(a, b)| a.hwnd != b.hwnd || a.title != b.title || a.minimized != b.minimized) || s.fg != fg;
+        s.flash.retain(|h| list.iter().any(|w| w.hwnd == *h) && *h != fg);
+        s.wins = list;
+        s.fg = fg;
+        changed
+    })
+}
+
+pub fn reload_apps() {
+    let a = apps::catalog();
+    with(|s| {
+        s.dock_pins = apps::load_pins("DockPins", &a, apps::default_dock);
+        s.start_pins = apps::load_pins("StartPins", &a, apps::default_start);
+        s.apps = a;
+    });
+}
+
+/// Mimi Settings что-то поменяла: закрепления, питомец
+pub fn on_settings_changed() {
+    reload_apps();
+    crate::sys::quick::sync_night(false);
+    start::reload_avatar();
+    with(|s| s.clock = (flag("DockSeconds", false), flag("DockDate", true)));
+    hook::load_flags();
+    deskwidgets::sync();
+    let pet = with(|s| s.pet);
+    let want = flag("Pet", true);
+    if want && pet.is_null() {
+        let h = crate::pet::create();
+        with(|s| s.pet = h);
+    } else if !want && !pet.is_null() {
+        unsafe { DestroyWindow(pet); }
+        with(|s| s.pet = std::ptr::null_mut());
+    }
+    host::redraw(with(|s| s.dock));
+}
+
+// ------------------------------------------------------------------ смена обоев
+
+fn rotate_stamp() -> String {
+    let t = local_time();
+    if setting("WallRotateEvery").as_deref() == Some("hour") { format!("{}-{}-{} {}", t.wYear, t.wMonth, t.wDay, t.wHour) }
+    else { format!("{}-{}-{}", t.wYear, t.wMonth, t.wDay) }
+}
+
+/// отсчёт заново: следующая смена — в следующий день или час
+pub fn mark_rotated() { set_setting("WallRotatedOn", &rotate_stamp()); }
+
+/// картинки для смены: своя папка или подборка MimiOS (Astolfo)
+pub fn rotation_set() -> Vec<std::path::PathBuf> {
+    let img = |p: &std::path::Path| p.extension().map(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp")).unwrap_or(false);
+    let list = |d: std::path::PathBuf| -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.is_file() && img(p)).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let dir = setting("WallRotateDir").unwrap_or_default();
+    if !dir.is_empty() {
+        let v = list(std::path::PathBuf::from(&dir));
+        if !v.is_empty() { return v; }
+    }
+    // img0.jpg — та же картинка, что astolfo_1: берём её, только если подборки нет
+    let v = list(windir().join(r"Web\Wallpaper\MimiOS"));
+    if !v.is_empty() { return v; }
+    vec![windir().join(r"Web\Wallpaper\Windows\img0.jpg")].into_iter().filter(|p| p.exists()).collect()
+}
+
+/// следующие обои из набора (меню рабочего стола, смена по расписанию)
+pub fn next_wallpaper() {
+    let v = rotation_set();
+    if v.is_empty() { return; }
+    let cur = crate::settings::current_wallpaper().to_lowercase();
+    let i = v.iter().position(|p| p.to_string_lossy().to_lowercase() == cur).map(|i| (i + 1) % v.len()).unwrap_or(0);
+    crate::settings::set_wallpaper(&v[i].to_string_lossy());
+}
+
+/// раз в минуту из дока: пора ли сменить обои
+pub fn wall_tick() {
+    if !flag("WallRotate", false) { return; }
+    let st = rotate_stamp();
+    if setting("WallRotatedOn").as_deref() == Some(st.as_str()) { return; }
+    set_setting("WallRotatedOn", &st);
+    // в игре на весь экран обои не трогаем: смена перерисовывает рабочий стол
+    if with(|s| s.fullscreen) { return; }
+    std::thread::spawn(next_wallpaper);
+}
+
+pub const COPYDATA_CMD: usize = 0x434D_4421; // "CMD!"
+
+/// команда оболочке из другого процесса Mimi (`util::shell_cmd`)
+pub fn from_cmd_copydata(lp: LPARAM) -> bool {
+    #[repr(C)] struct Cds { data: usize, len: u32, ptr: *const u16 }
+    let c = unsafe { &*(lp as *const Cds) };
+    if c.data != COPYDATA_CMD || c.ptr.is_null() { return false; }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(c.ptr, c.len as usize / 2) });
+    host::later(move || match s.as_str() {
+        "tour" => tour::start(),
+        "timer" => popup::open_over_dock(popup::Kind::Timer),
+        "quick" => popup::open_over_dock(popup::Kind::Quick),
+        "night" => crate::sys::quick::sync_night(true),
+        _ => {}
+    });
+    true
+}
+
+pub fn reload_apps_if_changed() {
+    if start::should_rescan() { reload_apps(); }
+}
+
+pub fn run_cmd(c: &search::Cmd) {
+    use search::Cmd;
+    match c {
+        Cmd::Shutdown => crate::sys::power::shutdown(),
+        Cmd::Restart => crate::sys::power::restart(),
+        Cmd::Sleep => crate::sys::power::sleep(),
+        Cmd::Logoff => crate::sys::power::logoff(),
+        Cmd::Lock => crate::sys::power::lock(),
+        Cmd::EmptyBin => unsafe { SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), 0); },
+        Cmd::Run(e, a) => { shell_open(e, if a.is_empty() { None } else { Some(a) }, None, None); }
+        Cmd::Settings(p) => { spawn_mimi(&["--settings", p]); }
+        Cmd::Url(u) => { shell_open(u, None, None, None); }
+        Cmd::Timer(0, _) => popup::open_over_dock(popup::Kind::Timer),
+        Cmd::Timer(secs, text) => remind::add_timer(*secs, text),
+        Cmd::Pomodoro => remind::pomodoro(),
+        Cmd::Store => { spawn_mimi(&["--store"]); }
+        Cmd::Tour => tour::start(),
+    }
+}
+
+/// главная функция режима оболочки
+pub fn run() {
+    // одна оболочка на сеанс
+    unsafe {
+        let m = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide("Local\\MimiOS.Shell").as_ptr());
+        if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS { return; }
+    }
+    host::init_process();
+    // если оболочка упадёт, панель задач должна вернуться
+    std::panic::set_hook(Box::new(|i| { log(&format!("panic: {i}")); restore_taskbar(); }));
+    let a = apps::catalog();
+    let sh = Shell {
+        dock_pins: apps::load_pins("DockPins", &a, apps::default_dock),
+        start_pins: apps::load_pins("StartPins", &a, apps::default_start),
+        apps: a,
+        wins: Vec::new(),
+        fg: 0,
+        flash: Vec::new(),
+        vol: None,
+        net: net::Status { link: net::Link::None, name: String::new() },
+        batt: None,
+        lang: String::new(),
+        engine: search::Engine::new(),
+        dock: std::ptr::null_mut(),
+        start: std::ptr::null_mut(),
+        popup: std::ptr::null_mut(),
+        pet: std::ptr::null_mut(),
+        fullscreen: false,
+        has_tray: false,
+        clock: (flag("DockSeconds", false), flag("DockDate", true)),
+    };
+    SHELL.with(|s| *s.borrow_mut() = Some(sh));
+    hide_taskbar();
+    let dock = dock::create();
+    let start = start::create();
+    let popup = popup::create();
+    preview::create();
+    notify::create();
+    switcher::create();
+    snip::create();
+    clip::create(dock);
+    with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
+    refresh_windows();
+    refresh_status();
+    hook::install(dock);
+    if flag("Pet", true) {
+        let pet = crate::pet::create();
+        with(|s| s.pet = pet);
+    }
+    crate::sys::update::background_check();
+    deskwidgets::sync();
+    // программы, которые не встали при первом входе (не было интернета)
+    if setting("StorePending").map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(120)); spawn_mimi(&["--store-pending"]); });
+    }
+    // приветствие при входе (один раз за сеанс)
+    if flag("Voice", true) { crate::sounds::play_once_per_session("logon"); }
+    host::render(dock);
+    host::run();
+    restore_taskbar();
+}

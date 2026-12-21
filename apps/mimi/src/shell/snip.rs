@@ -1,0 +1,296 @@
+//! Снимок экрана: Win+Shift+S и Print Screen.
+//!
+//! Экран замораживается, затемняется; выделяете область, окно или весь экран.
+//! Снимок попадает в буфер обмена и в «Изображения\Снимки экрана», а уведомление показывает миниатюру.
+
+use crate::gfx::{Rgba, F};
+use crate::host::{self, Cursor, Spec, Ui, View};
+use crate::util::*;
+use crate::widgets::*;
+use std::cell::Cell;
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Region, Window, Full }
+
+pub struct Snip {
+    bright: Option<Pixmap>,
+    dim: Option<Pixmap>,
+    /// начало виртуального экрана
+    origin: (i32, i32),
+    mode: Mode,
+    drag: Option<(f32, f32)>,
+    wins: Vec<RECT>,
+    monitors: Vec<RECT>,
+    shown_at: f64,
+}
+
+thread_local! { static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) }; }
+
+pub fn create() -> HWND {
+    let mut sp = Spec::layered("MimiSnip");
+    sp.noactivate = false;
+    let h = host::create(sp, Box::new(Snip { bright: None, dim: None, origin: (0, 0), mode: Mode::Region, drag: None, wins: Vec::new(), monitors: Vec::new(), shown_at: 0.0 }));
+    WIN.with(|w| w.set(h));
+    h
+}
+
+fn with_s<R>(f: impl FnOnce(&mut Snip) -> R) -> Option<R> {
+    let h = WIN.with(|w| w.get());
+    if h.is_null() { return None; }
+    host::with_view(h, |v| f(unsafe { &mut *(v as *mut dyn View as *mut Snip) }))
+}
+
+/// захват всего виртуального экрана
+fn capture() -> Option<(Pixmap, (i32, i32))> {
+    unsafe {
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        if w <= 0 || h <= 0 { return None; }
+        let sdc = GetDC(std::ptr::null_mut());
+        let mdc = CreateCompatibleDC(sdc);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let old = SelectObject(mdc, bmp);
+        BitBlt(mdc, 0, 0, w, h, sdc, x, y, SRCCOPY | CAPTUREBLT);
+        let mut pm = Pixmap::new(w as u32, h as u32)?;
+        let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+        let dst = pm.data_mut();
+        for i in (0..src.len()).step_by(4) {
+            dst[i] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = 255;
+        }
+        SelectObject(mdc, old);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        ReleaseDC(std::ptr::null_mut(), sdc);
+        Some((pm, (x, y)))
+    }
+}
+
+fn window_rects() -> Vec<RECT> {
+    let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    let mut hs: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<HWND>)).push(h); 1 }
+    unsafe { EnumWindows(Some(cb), &mut hs as *mut Vec<HWND> as LPARAM); }
+    hs.into_iter().filter(|&h| super::wins::is_task_window(h, own) && unsafe { IsIconic(h) } == 0).filter_map(|h| {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        let ok = unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut rc as *mut RECT as _, std::mem::size_of::<RECT>() as u32) } == 0;
+        if !ok { unsafe { GetWindowRect(h, &mut rc); } }
+        if rc.right - rc.left > 20 && rc.bottom - rc.top > 20 { Some(rc) } else { None }
+    }).collect()
+}
+
+fn monitors() -> Vec<RECT> {
+    let mut v: Vec<RECT> = Vec::new();
+    unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, rc: *mut RECT, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<RECT>)).push(*rc); 1 }
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut v as *mut Vec<RECT> as LPARAM); }
+    v
+}
+
+pub fn start() {
+    let h = WIN.with(|w| w.get());
+    if h.is_null() || host::visible(h) { return; }
+    super::start::hide();
+    super::popup::close();
+    // пусть меню и подсказки успеют исчезнуть
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let Some((bright, origin)) = capture() else { return };
+    let mut dim = bright.clone();
+    for px in dim.data_mut().chunks_exact_mut(4) {
+        px[0] = (px[0] as u32 * 52 / 100) as u8;
+        px[1] = (px[1] as u32 * 52 / 100) as u8;
+        px[2] = (px[2] as u32 * 56 / 100) as u8;
+    }
+    let (w, hh) = (bright.width() as i32, bright.height() as i32);
+    let wins = window_rects();
+    let mons = monitors();
+    let mode = match setting("SnipMode").as_deref() { Some("window") => Mode::Window, Some("full") => Mode::Full, _ => Mode::Region };
+    with_s(|s| { s.bright = Some(bright); s.dim = Some(dim); s.origin = origin; s.drag = None; s.wins = wins; s.monitors = mons; s.mode = mode; s.shown_at = host::now(); });
+    unsafe { SetWindowPos(h, HWND_TOPMOST, origin.0, origin.1, w, hh, SWP_NOACTIVATE); }
+    host::show(h, true);
+    super::force_foreground(h);
+    host::render(h);
+}
+
+fn close() {
+    let h = WIN.with(|w| w.get());
+    host::hide(h);
+    with_s(|s| { s.bright = None; s.dim = None; s.drag = None; });
+}
+
+/// вырезать, сохранить, скопировать, сообщить
+fn finish(r: RECT) {
+    let Some((crop, path)) = with_s(|s| {
+        let b = s.bright.as_ref()?;
+        let (x0, y0) = ((r.left - s.origin.0).max(0) as u32, (r.top - s.origin.1).max(0) as u32);
+        let x1 = ((r.right - s.origin.0).max(0) as u32).min(b.width());
+        let y1 = ((r.bottom - s.origin.1).max(0) as u32).min(b.height());
+        if x1 <= x0 + 2 || y1 <= y0 + 2 { return None; }
+        let mut c = Pixmap::new(x1 - x0, y1 - y0)?;
+        c.draw_pixmap(-(x0 as i32), -(y0 as i32), b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let dir = crate::util::user_dirs().pictures.join("Снимки экрана");
+        let _ = std::fs::create_dir_all(&dir);
+        let st = local_time();
+        let name = format!("Снимок {:04}-{:02}-{:02} {:02}{:02}{:02}.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        Some((c, dir.join(name)))
+    }).flatten() else { close(); return };
+    close();
+    let _ = crop.save_png(&path);
+    copy_image(&crop);
+    let p = path.to_string_lossy().to_string();
+    crate::sounds::play_any("snip");
+    super::notify::push("Снимок готов", "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint.", &format!("paint:{p}"), Some(&p));
+    crate::pet::remark(["Щёлк! Красиво получилось.", "Сохранила снимок!", "Щёлк!"][rand_u32() as usize % 3], false);
+}
+
+/// в буфер: DIB (32 бита, снизу вверх) и PNG — для программ, которые понимают прозрачность
+fn copy_image(pm: &Pixmap) {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let mut dib = Vec::with_capacity(40 + w * h * 4);
+    let hdr: [i32; 10] = [40, w as i32, h as i32, 0, 0, 0, 0, 0, 0, 0];
+    for (i, v) in hdr.iter().enumerate() {
+        match i {
+            3 => { dib.extend_from_slice(&1u16.to_le_bytes()); dib.extend_from_slice(&32u16.to_le_bytes()); }
+            5 => dib.extend_from_slice(&((w * h * 4) as u32).to_le_bytes()),
+            _ => dib.extend_from_slice(&v.to_le_bytes()),
+        }
+    }
+    dib.truncate(40);
+    while dib.len() < 40 { dib.push(0); }
+    let d = pm.data();
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            dib.extend_from_slice(&[d[i + 2], d[i + 1], d[i], 255]);
+        }
+    }
+    let png = pm.encode_png().unwrap_or_default();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
+        EmptyClipboard();
+        let put = |fmt: u32, bytes: &[u8]| {
+            let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if g.is_null() { return; }
+            let p = GlobalLock(g) as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            GlobalUnlock(g);
+            SetClipboardData(fmt, g as _);
+        };
+        put(8, &dib); // CF_DIB
+        if !png.is_empty() { put(RegisterClipboardFormatW(wide("PNG").as_ptr()), &png); }
+        CloseClipboard();
+    }
+}
+
+fn contains(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+
+impl View for Snip {
+    fn frame(&mut self, ui: &mut Ui) {
+        let p = ui.p;
+        let s = ui.c.s;
+        let (Some(dim), Some(bright)) = (self.dim.as_ref(), self.bright.as_ref()) else { return };
+        if ui.c.pm.width() == dim.width() && ui.c.pm.height() == dim.height() {
+            ui.c.pm.data_mut().copy_from_slice(dim.data());
+        }
+        // курсор в экранных пикселях
+        let (sx, sy) = ((ui.inp.mx * s) as i32 + self.origin.0, (ui.inp.my * s) as i32 + self.origin.1);
+        let to_dp = |r: &RECT, o: (i32, i32)| (((r.left - o.0) as f32) / s, ((r.top - o.1) as f32) / s, ((r.right - r.left) as f32) / s, ((r.bottom - r.top) as f32) / s);
+        // что выделено сейчас
+        let mut sel: Option<RECT> = None;
+        match self.mode {
+            Mode::Region => {
+                if let Some((ax, ay)) = self.drag {
+                    let (bx, by) = (ui.inp.mx, ui.inp.my);
+                    let (l, t, r, b) = (ax.min(bx), ay.min(by), ax.max(bx), ay.max(by));
+                    sel = Some(RECT { left: (l * s) as i32 + self.origin.0, top: (t * s) as i32 + self.origin.1, right: (r * s) as i32 + self.origin.0, bottom: (b * s) as i32 + self.origin.1 });
+                }
+            }
+            Mode::Window => { sel = self.wins.iter().find(|r| contains(r, sx, sy)).copied(); }
+            Mode::Full => { sel = self.monitors.iter().find(|r| contains(r, sx, sy)).copied(); }
+        }
+        if let Some(r) = sel {
+            let (x, y, w, h) = to_dp(&r, self.origin);
+            if w > 0.5 && h > 0.5 {
+                ui.c.push_clip(x, y, w, h);
+                let mask = ui.c.clip_mask();
+                ui.c.pm.draw_pixmap(0, 0, bright.as_ref(), &PixmapPaint::default(), Transform::identity(), mask.as_ref());
+                ui.c.pop_clip();
+                ui.c.rrect_stroke(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 2.0, 2.0, p.accent);
+                // размер в пикселях
+                let t = format!("{} × {}", r.right - r.left, r.bottom - r.top);
+                let tw = ui.c.text_width(F::Bold, 12.5, &t) + 18.0;
+                let ly = if y > 34.0 { y - 32.0 } else { y + h + 6.0 };
+                ui.c.rrect(x, ly, tw, 26.0, 8.0, Rgba(20, 16, 30, 220));
+                ui.c.text(F::Bold, 12.5, x + 9.0, ly + 17.5, Rgba(255, 255, 255, 255), &t);
+            }
+        }
+        // панель режимов сверху по центру основного монитора
+        let mon = self.monitors.iter().find(|r| r.left == 0 && r.top == 0).copied().unwrap_or(RECT { left: self.origin.0, top: self.origin.1, right: self.origin.0 + (ui.w * s) as i32, bottom: 0 });
+        let (mx, _, mw, _) = to_dp(&mon, self.origin);
+        let modes = [(Mode::Region, "Область", Ic::Grid), (Mode::Window, "Окно", Ic::Desktop), (Mode::Full, "Весь экран", Ic::Display)];
+        let bw = 128.0;
+        let pw = modes.len() as f32 * bw + 52.0 + 16.0;
+        let (px, py) = (mx + (mw - pw) / 2.0, 22.0 - (1.0 - ui.appear(0x5419, 0.2)) * 14.0);
+        ui.c.shadow(px, py, pw, 52.0, 16.0, 14.0, Rgba(0, 0, 0, 255), 120);
+        ui.c.rrect(px, py, pw, 52.0, 16.0, p.glass);
+        let mut over_bar = ui.hover(px, py, pw, 52.0);
+        for (i, (m, t, ic)) in modes.iter().enumerate() {
+            let bx = px + 8.0 + i as f32 * bw;
+            let on = self.mode == *m;
+            let hv = ui.hover(bx, py + 8.0, bw - 4.0, 36.0);
+            if on { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.accent); } else if hv { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.hover); }
+            icon(ui.c, *ic, bx + 12.0, py + 17.0, 18.0, if on { p.on_accent } else { p.ink });
+            ui.c.text(F::Bold, 13.0, bx + 38.0, py + 31.0, if on { p.on_accent } else { p.ink }, t);
+            if hv { ui.cursor(Cursor::Hand); }
+            if ui.clicked(bx, py + 8.0, bw - 4.0, 36.0) {
+                self.mode = *m;
+                set_setting("SnipMode", match m { Mode::Region => "region", Mode::Window => "window", Mode::Full => "full" });
+                ui.inp.used = true;
+            }
+        }
+        let cx = px + pw - 52.0;
+        let ch = ui.hover(cx, py + 8.0, 40.0, 36.0);
+        if ch { ui.c.rrect(cx, py + 8.0, 40.0, 36.0, 11.0, p.hover); ui.cursor(Cursor::Hand); }
+        icon(ui.c, Ic::Close, cx + 11.0, py + 17.0, 18.0, p.ink);
+        if ui.clicked(cx, py + 8.0, 40.0, 36.0) { host::later(close); return; }
+        if self.drag.is_some() { over_bar = false; }
+        if !over_bar { ui.cursor(if self.mode == Mode::Region { Cursor::Cross } else { Cursor::Hand }); }
+        // мышь
+        if ui.inp.pressed && !over_bar && !ui.inp.used {
+            match self.mode {
+                Mode::Region => { self.drag = Some((ui.inp.mx, ui.inp.my)); }
+                _ => { if let Some(r) = sel { host::later(move || finish(r)); } }
+            }
+        }
+        if self.mode == Mode::Region && self.drag.is_some() {
+            ui.animate();
+            if ui.inp.released {
+                self.drag = None;
+                if let Some(r) = sel { if r.right - r.left > 3 && r.bottom - r.top > 3 { host::later(move || finish(r)); } }
+            }
+        }
+        if ui.inp.rpressed { host::later(close); }
+        if ui.key(VK_ESCAPE) { host::later(close); }
+        if ui.key(VK_RETURN) { let m = mon; host::later(move || finish(m)); }
+    }
+
+    fn activated(&mut self, _hwnd: HWND, active: bool) {
+        if !active && host::now() - self.shown_at > 0.5 { host::later(close); }
+    }
+}

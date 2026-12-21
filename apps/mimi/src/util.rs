@@ -1,0 +1,620 @@
+//! Мелкие системные помощники: строки, реестр, запуск программ, пути, буфер обмена.
+
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+pub fn from_wide(s: &[u16]) -> String {
+    let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    String::from_utf16_lossy(&s[..n])
+}
+
+pub unsafe fn from_pwstr(p: *const u16) -> String {
+    if p.is_null() { return String::new(); }
+    let mut n = 0;
+    while *p.add(n) != 0 { n += 1; }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+// ------------------------------------------------------------------ реестр
+
+pub const HKCU: HKEY = HKEY_CURRENT_USER;
+pub const HKLM: HKEY = HKEY_LOCAL_MACHINE;
+
+pub fn reg_open(root: HKEY, path: &str, write: bool) -> Option<HKEY> {
+    unsafe {
+        let mut k: HKEY = std::ptr::null_mut();
+        let p = wide(path);
+        let r = if write {
+            RegCreateKeyExW(root, p.as_ptr(), 0, std::ptr::null(), 0, KEY_READ | KEY_WRITE, std::ptr::null(), &mut k, std::ptr::null_mut())
+        } else {
+            RegOpenKeyExW(root, p.as_ptr(), 0, KEY_READ, &mut k)
+        };
+        if r == 0 { Some(k) } else { None }
+    }
+}
+
+pub fn reg_close(k: HKEY) { unsafe { RegCloseKey(k); } }
+
+fn reg_raw(root: HKEY, path: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+    let k = reg_open(root, path, false)?;
+    unsafe {
+        let n = wide(name);
+        let mut ty = 0u32;
+        let mut size = 0u32;
+        if RegQueryValueExW(k, n.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut size) != 0 {
+            reg_close(k);
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 2];
+        let r = RegQueryValueExW(k, n.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr(), &mut size);
+        reg_close(k);
+        if r != 0 { return None; }
+        buf.truncate(size as usize);
+        Some((ty, buf))
+    }
+}
+
+pub fn reg_str(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let (ty, b) = reg_raw(root, path, name)?;
+    if ty != REG_SZ && ty != REG_EXPAND_SZ && ty != REG_MULTI_SZ { return None; }
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let s = from_wide(&w);
+    Some(if ty == REG_EXPAND_SZ { expand_env(&s) } else { s })
+}
+
+pub fn reg_multi(root: HKEY, path: &str, name: &str) -> Vec<String> {
+    let Some((_, b)) = reg_raw(root, path, name) else { return Vec::new() };
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    w.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+pub fn reg_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
+    let (ty, b) = reg_raw(root, path, name)?;
+    if ty == REG_DWORD && b.len() >= 4 { Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]])) } else { None }
+}
+
+pub fn reg_bin(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> { reg_raw(root, path, name).map(|r| r.1) }
+
+pub fn reg_set_str(root: HKEY, path: &str, name: &str, v: &str) -> bool {
+    let Some(k) = reg_open(root, path, true) else { return false };
+    unsafe {
+        let n = wide(name);
+        let d = wide(v);
+        let r = RegSetValueExW(k, if name.is_empty() { std::ptr::null() } else { n.as_ptr() }, 0, REG_SZ, d.as_ptr() as _, (d.len() * 2) as u32);
+        reg_close(k);
+        r == 0
+    }
+}
+
+pub fn reg_set_multi(root: HKEY, path: &str, name: &str, v: &[String]) -> bool {
+    let Some(k) = reg_open(root, path, true) else { return false };
+    let mut d: Vec<u16> = Vec::new();
+    for s in v { d.extend(s.encode_utf16()); d.push(0); }
+    d.push(0);
+    unsafe {
+        let n = wide(name);
+        let r = RegSetValueExW(k, n.as_ptr(), 0, REG_MULTI_SZ, d.as_ptr() as _, (d.len() * 2) as u32);
+        reg_close(k);
+        r == 0
+    }
+}
+
+pub fn reg_set_dword(root: HKEY, path: &str, name: &str, v: u32) -> bool {
+    let Some(k) = reg_open(root, path, true) else { return false };
+    unsafe {
+        let n = wide(name);
+        let r = RegSetValueExW(k, n.as_ptr(), 0, REG_DWORD, &v as *const u32 as _, 4);
+        reg_close(k);
+        r == 0
+    }
+}
+
+pub fn reg_set_bin(root: HKEY, path: &str, name: &str, v: &[u8]) -> bool {
+    let Some(k) = reg_open(root, path, true) else { return false };
+    unsafe {
+        let n = wide(name);
+        let r = RegSetValueExW(k, n.as_ptr(), 0, REG_BINARY, v.as_ptr(), v.len() as u32);
+        reg_close(k);
+        r == 0
+    }
+}
+
+pub fn reg_delete_value(root: HKEY, path: &str, name: &str) -> bool {
+    let Some(k) = reg_open(root, path, true) else { return false };
+    unsafe {
+        let n = wide(name);
+        let r = RegDeleteValueW(k, n.as_ptr());
+        reg_close(k);
+        r == 0
+    }
+}
+
+/// значения ключа: (имя, строка)
+pub fn reg_values(root: HKEY, path: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(k) = reg_open(root, path, false) else { return out };
+    unsafe {
+        let mut i = 0;
+        loop {
+            let mut name = [0u16; 512];
+            let mut nlen = name.len() as u32;
+            let mut ty = 0u32;
+            let mut data = vec![0u8; 8192];
+            let mut dlen = data.len() as u32;
+            let r = RegEnumValueW(k, i, name.as_mut_ptr(), &mut nlen, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dlen);
+            if r != 0 { break; }
+            i += 1;
+            if ty == REG_SZ || ty == REG_EXPAND_SZ {
+                let w: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                out.push((from_wide(&name[..nlen as usize]), from_wide(&w)));
+            }
+        }
+        reg_close(k);
+    }
+    out
+}
+
+pub fn reg_subkeys(root: HKEY, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(k) = reg_open(root, path, false) else { return out };
+    unsafe {
+        let mut i = 0;
+        loop {
+            let mut name = [0u16; 512];
+            let mut nlen = name.len() as u32;
+            let r = RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut nlen, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if r != 0 { break; }
+            out.push(from_wide(&name[..nlen as usize]));
+            i += 1;
+        }
+        reg_close(k);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ настройки MimiOS (HKCU\Software\MimiOS)
+
+pub const MIMI_KEY: &str = r"Software\MimiOS";
+
+pub fn setting(name: &str) -> Option<String> { reg_str(HKCU, MIMI_KEY, name) }
+pub fn set_setting(name: &str, v: &str) { reg_set_str(HKCU, MIMI_KEY, name, v); }
+pub fn flag(name: &str, default: bool) -> bool {
+    match setting(name).as_deref() { Some("1") => true, Some("0") => false, _ => default }
+}
+pub fn set_flag(name: &str, v: bool) { set_setting(name, if v { "1" } else { "0" }); }
+
+pub fn theme_dark() -> bool {
+    match setting("Theme").as_deref() {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => reg_dword(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") != Some(1),
+    }
+}
+
+/// сообщение, которым приложения MimiOS сообщают друг другу о смене темы
+pub fn theme_msg() -> u32 {
+    unsafe { RegisterWindowMessageW(wide("MimiOS.ThemeChanged").as_ptr()) }
+}
+
+pub fn broadcast_theme() {
+    unsafe {
+        let m = theme_msg();
+        PostMessageW(HWND_BROADCAST, m, 0, 0);
+    }
+}
+
+// ------------------------------------------------------------------ окружение и пути
+
+pub fn expand_env(s: &str) -> String {
+    unsafe {
+        let w = wide(s);
+        let mut buf = vec![0u16; 2048];
+        let n = windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32);
+        if n == 0 { return s.to_string(); }
+        from_wide(&buf)
+    }
+}
+
+pub fn env(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+
+pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0 {
+            let s = from_pwstr(p);
+            windows_sys::Win32::System::Com::CoTaskMemFree(p as _);
+            Some(PathBuf::from(s))
+        } else { None }
+    }
+}
+
+pub fn home() -> PathBuf { PathBuf::from(env("USERPROFILE")) }
+
+pub struct UserDirs { pub desktop: PathBuf, pub downloads: PathBuf, pub documents: PathBuf, pub pictures: PathBuf, pub music: PathBuf, pub videos: PathBuf }
+
+pub fn user_dirs() -> UserDirs {
+    use windows_sys::Win32::UI::Shell::*;
+    let h = home();
+    UserDirs {
+        desktop: known_folder(&FOLDERID_Desktop).unwrap_or(h.join("Desktop")),
+        downloads: known_folder(&FOLDERID_Downloads).unwrap_or(h.join("Downloads")),
+        documents: known_folder(&FOLDERID_Documents).unwrap_or(h.join("Documents")),
+        pictures: known_folder(&FOLDERID_Pictures).unwrap_or(h.join("Pictures")),
+        music: known_folder(&FOLDERID_Music).unwrap_or(h.join("Music")),
+        videos: known_folder(&FOLDERID_Videos).unwrap_or(h.join("Videos")),
+    }
+}
+
+pub fn windir() -> PathBuf { PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())) }
+
+pub fn mimi_exe() -> PathBuf { std::env::current_exe().unwrap_or_else(|_| windir().join(r"MimiOS\Mimi.exe")) }
+
+pub fn user_name() -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        // отображаемое имя (если задано), иначе имя входа
+        if windows_sys::Win32::Security::Authentication::Identity::GetUserNameExW(3, buf.as_mut_ptr(), &mut n) != 0 && n > 0 {
+            let s = from_wide(&buf);
+            if !s.is_empty() { return s; }
+        }
+    }
+    env("USERNAME")
+}
+
+/// рабочая область основного монитора: (left, top, right, bottom), полный экран
+pub fn work_area() -> ((i32, i32, i32, i32), (i32, i32)) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as _, 0);
+        ((rc.left, rc.top, rc.right, rc.bottom), (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)))
+    }
+}
+
+pub fn monitor_rect(hwnd: HWND, work: bool) -> RECT {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(m, &mut mi);
+        if work { mi.rcWork } else { mi.rcMonitor }
+    }
+}
+
+pub fn primary_monitor() -> RECT {
+    unsafe {
+        RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
+    }
+}
+
+// ------------------------------------------------------------------ запуск
+
+/// открыть файл/ссылку/программу через оболочку; verb: None = по умолчанию
+pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool {
+    unsafe {
+        let t = wide(target);
+        let a = args.map(wide);
+        let v = verb.map(wide);
+        let d = dir.map(wide);
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = v.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        sei.lpFile = t.as_ptr();
+        sei.lpParameters = a.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        sei.lpDirectory = d.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        sei.nShow = SW_SHOWNORMAL;
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+        ShellExecuteExW(&mut sei) != 0
+    }
+}
+
+/// запустить с повышением прав и дождаться; Some(код выхода)
+pub fn run_elevated_wait(exe: &str, args: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let t = wide(exe);
+        let a = wide(args);
+        let v = wide("runas");
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lpVerb = v.as_ptr();
+        sei.lpFile = t.as_ptr();
+        sei.lpParameters = a.as_ptr();
+        sei.nShow = SW_HIDE as i32;
+        if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() { return None; }
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        let mut code = 0u32;
+        GetExitCodeProcess(sei.hProcess, &mut code);
+        CloseHandle(sei.hProcess);
+        Some(code)
+    }
+}
+
+/// запустить программу без окна консоли и получить вывод
+pub fn run_capture(exe: &str, args: &[&str]) -> Option<(i32, String)> {
+    use std::os::windows::process::CommandExt;
+    let o = std::process::Command::new(exe).args(args).creation_flags(0x0800_0000).output().ok()?;
+    let mut s = decode_console(&o.stdout);
+    s.push_str(&decode_console(&o.stderr));
+    Some((o.status.code().unwrap_or(-1), s))
+}
+
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    // новое окно должно получить фокус, даже если хоткей поймал наш хук, а не активное окно
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
+    std::process::Command::new(exe).args(args).creation_flags(0x0000_0008 | 0x0000_0200).spawn().is_ok()
+}
+
+/// запустить ещё одно приложение MimiOS
+pub fn spawn_mimi(args: &[&str]) -> bool { spawn_detached(&mimi_exe(), args) }
+
+// ------------------------------------------------------------------ буфер обмена
+
+pub fn clipboard_set_text(s: &str) {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
+        EmptyClipboard();
+        let w = wide(s);
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            GlobalUnlock(h);
+            SetClipboardData(13, h);
+        }
+        CloseClipboard();
+    }
+}
+
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        let h = GetClipboardData(13);
+        let r = if h.is_null() { None } else {
+            let p = GlobalLock(h) as *const u16;
+            let s = from_pwstr(p);
+            GlobalUnlock(h);
+            Some(s)
+        };
+        CloseClipboard();
+        r
+    }
+}
+
+/// файлы в буфер обмена (CF_HDROP + «Preferred DropEffect»: копировать или вырезать)
+pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
+        EmptyClipboard();
+        let mut list: Vec<u16> = Vec::new();
+        for p in paths { list.extend(p.to_string_lossy().encode_utf16()); list.push(0); }
+        list.push(0);
+        let head = std::mem::size_of::<DROPFILES>();
+        let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, head + list.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u8;
+            let df = p as *mut DROPFILES;
+            (*df).pFiles = head as u32;
+            (*df).fWide = 1;
+            std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, p.add(head), list.len() * 2);
+            GlobalUnlock(h);
+            SetClipboardData(15, h);
+        }
+        let fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
+        let h2 = GlobalAlloc(GMEM_MOVEABLE, 4);
+        if !h2.is_null() {
+            let p = GlobalLock(h2) as *mut u32;
+            *p = if cut { 2 } else { 5 };
+            GlobalUnlock(h2);
+            SetClipboardData(fmt, h2);
+        }
+        CloseClipboard();
+    }
+}
+
+/// файлы из буфера обмена и признак «вырезать»
+pub fn clipboard_files() -> (Vec<PathBuf>, bool) {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    let mut out = Vec::new();
+    let mut cut = false;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return (out, cut); }
+        let h = GetClipboardData(15);
+        if !h.is_null() {
+            let hd = h as HDROP;
+            let n = DragQueryFileW(hd, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            for i in 0..n {
+                let mut buf = vec![0u16; 1024];
+                let l = DragQueryFileW(hd, i, buf.as_mut_ptr(), buf.len() as u32);
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..l as usize])));
+            }
+        }
+        let fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
+        let h2 = GetClipboardData(fmt);
+        if !h2.is_null() {
+            let p = GlobalLock(h2) as *const u32;
+            if !p.is_null() { cut = *p & 2 != 0 && *p & 1 == 0; }
+            GlobalUnlock(h2);
+        }
+        CloseClipboard();
+    }
+    (out, cut)
+}
+
+// ------------------------------------------------------------------ форматирование
+
+pub fn fmt_size(b: u64) -> String {
+    let f = b as f64;
+    if b < 1024 { format!("{b} Б") }
+    else if f < 1024.0 * 1024.0 { format!("{:.0} КБ", f / 1024.0) }
+    else if f < 1024.0 * 1024.0 * 1024.0 { format!("{:.1} МБ", f / 1048576.0).replace('.', ",") }
+    else { format!("{:.1} ГБ", f / 1073741824.0).replace('.', ",") }
+}
+
+/// FILETIME (100 нс с 1601) -> «12.03.2026 14:05» по местному времени
+pub fn fmt_filetime(ft: u64) -> String {
+    use windows_sys::Win32::System::Time::*;
+    unsafe {
+        let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let mut lf: FILETIME = std::mem::zeroed();
+        windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime(&f, &mut lf);
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        FileTimeToSystemTime(&lf, &mut st);
+        format!("{:02}.{:02}.{} {:02}:{:02}", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute)
+    }
+}
+
+pub fn local_time() -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    unsafe {
+        let mut st = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    }
+}
+
+pub const MONTHS_GEN: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+pub const MONTHS: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+pub const WEEKDAYS: [&str; 7] = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
+
+pub fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
+    let m10 = n % 10;
+    let m100 = n % 100;
+    let w = if m10 == 1 && m100 != 11 { one } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) { few } else { many };
+    format!("{n} {w}")
+}
+
+pub fn log(s: &str) {
+    use std::io::Write;
+    let p = std::env::temp_dir().join("mimi.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let st = local_time();
+        let _ = writeln!(f, "[{:02}:{:02}:{:02}] {s}", st.wHour, st.wMinute, st.wSecond);
+    }
+}
+
+pub fn is_admin() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+pub fn file_exists(p: &str) -> bool { Path::new(p).exists() }
+
+/// простое псевдослучайное число (xorshift от счётчика тактов)
+pub fn rand_u32() -> u32 {
+    use std::cell::Cell;
+    thread_local! { static S: Cell<u64> = Cell::new(0); }
+    S.with(|s| {
+        let mut x = s.get();
+        if x == 0 {
+            let mut t: i64 = 0;
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t); }
+            x = (t as u64) | 1;
+        }
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        s.set(x);
+        (x >> 16) as u32
+    })
+}
+
+/// вывод консольных программ: UTF-8 или OEM-кодировка (cp866)
+pub fn decode_console(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) { return s.to_string(); }
+    unsafe {
+        use windows_sys::Win32::Globalization::MultiByteToWideChar;
+        let n = MultiByteToWideChar(1, 0, b.as_ptr(), b.len() as i32, std::ptr::null_mut(), 0);
+        let mut w = vec![0u16; n.max(0) as usize];
+        MultiByteToWideChar(1, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+        String::from_utf16_lossy(&w)
+    }
+}
+
+/// сообщение «настройки Mimi изменились» (оболочка перечитывает закрепления, питомца, звуки)
+pub fn settings_msg() -> u32 { unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(wide("MimiOS.SettingsChanged").as_ptr()) } }
+
+pub fn broadcast_settings() {
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mut r = 0usize;
+        SendMessageTimeoutW(HWND_BROADCAST, settings_msg(), 0, 0, SMTO_ABORTIFHUNG, 300, &mut r);
+    }
+}
+
+/// отладочный журнал: пишет в %TEMP%\mimi_dbg.log, только если рядом лежит mimi_dbg.on
+pub fn dlog(s: &str) {
+    use std::io::Write;
+    let d = std::env::temp_dir();
+    if !d.join("mimi_dbg.on").exists() { return; }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("mimi_dbg.log")) {
+        let _ = writeln!(f, "{:.3} {}", crate::host::now(), s);
+    }
+}
+
+/// положить текст в буфер обмена
+pub fn set_clipboard(s: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    let w = wide(s);
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        let mut ok = false;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(h);
+                ok = !SetClipboardData(13, h as _).is_null(); // CF_UNICODETEXT
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// уведомление MimiOS: в оболочке — сразу, из других процессов — доку через WM_COPYDATA
+pub fn notify(title: &str, body: &str, action: &str, image: Option<&str>) {
+    if crate::shell::try_with(|_| ()).is_some() {
+        crate::shell::notify::push(title, body, action, image);
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let dock = FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null());
+        if dock.is_null() { return; }
+        let s: Vec<u16> = format!("{title}\u{1}{body}\u{1}{action}\u{1}{}", image.unwrap_or("")).encode_utf16().collect();
+        #[repr(C)] struct Cds { data: usize, len: u32, ptr: *const u16 }
+        let c = Cds { data: crate::shell::notify::COPYDATA_NOTE, len: (s.len() * 2) as u32, ptr: s.as_ptr() };
+        let mut r = 0usize;
+        SendMessageTimeoutW(dock, WM_COPYDATA, 0, &c as *const Cds as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
+    }
+}
+
+/// команда оболочке (tour, timer, quick, night) из другого процесса Mimi
+pub fn shell_cmd(cmd: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let dock = FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null());
+        if dock.is_null() { return false; }
+        let s: Vec<u16> = cmd.encode_utf16().collect();
+        #[repr(C)] struct Cds { data: usize, len: u32, ptr: *const u16 }
+        let c = Cds { data: crate::shell::COPYDATA_CMD, len: (s.len() * 2) as u32, ptr: s.as_ptr() };
+        let mut r = 0usize;
+        SendMessageTimeoutW(dock, WM_COPYDATA, 0, &c as *const Cds as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0
+    }
+}

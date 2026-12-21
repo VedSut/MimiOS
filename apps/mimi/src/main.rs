@@ -1,0 +1,44 @@
+#![windows_subsystem = "windows"]
+//! MimiOS: оболочка (док, Пуск, поиск, питомец), Mimi Files, Mimi Settings, Mimi Monitor — одно приложение.
+
+mod gfx;
+mod host;
+mod icons;
+mod util;
+mod widgets;
+mod admin;
+mod art;
+mod dialogs;
+mod files;
+mod monitor;
+mod settings;
+mod pet;
+mod shell;
+mod sounds;
+mod store;
+mod sys;
+
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let low: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let mode = low.first().cloned().unwrap_or_else(|| "--shell".into());
+    // вызов через «Debugger» для taskmgr.exe: Mimi.exe --monitor C:\Windows\System32\Taskmgr.exe
+    if low.iter().any(|a| a.ends_with("taskmgr.exe")) || mode == "--monitor" {
+        monitor::run();
+        return;
+    }
+    match mode.as_str() {
+        "--shell" => shell::run(),
+        "--files" => files::run(&args[1..]),
+        "--settings" => settings::run(&args[1..]),
+        "--pet" => { host::init_process(); pet::create(); host::run(); }
+        "--store" => store::run(),
+        "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""))),
+        "--store-pending" => std::process::exit(store::install_pending()),
+        "--apply-look" => std::process::exit(settings::persona::apply_look(&args[1..])),
+        "--tour" => { util::shell_cmd("tour"); }
+        "--admin" => std::process::exit(admin::run(&args[1..])),
+        _ => util::log(&format!("unknown mode {mode}")),
+    }
+}

@@ -1,0 +1,15 @@
+# сборка
+target/
+__pycache__/
+*.pyc
+
+# черновики озвучки и арта (не нужны для сборки)
+voice/stress/
+voice/cand_*.wav
+voice/preview_audio.wav
+voice/voice_preview.mp4
+installer/assets/voice_loud_backup/
+art/found/
+art/astolfo/cand/
+art/backup_poses/
+apps/mimi/sounds_loud_backup/

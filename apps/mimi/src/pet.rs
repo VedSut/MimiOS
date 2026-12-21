@@ -1,0 +1,940 @@
+//! Mimi на рабочем столе: стоит и дышит над доком, гуляет, садится, залезает на док,
+//! потягивается, машет, грызёт косточку, ловит курсор, радуется, когда её гладят,
+//! засыпает, когда вы отошли, и замечает, что творится в системе (флешка, зарядка,
+//! интернет, поздний час, долгая работа). Её можно взять мышью и уронить.
+
+use crate::gfx::{Img, Rgba, F};
+use crate::host::{self, Cursor, Spec, Ui, View};
+use crate::util::*;
+use crate::widgets::*;
+use std::rc::Rc;
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WIN_W: f32 = 270.0;
+const WIN_H: f32 = 290.0;
+const PET_H: f32 = 150.0;
+const SIT_H: f32 = 118.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum Pose { Stand, Happy, Oops, Work, Sit }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Idle,
+    Walk { to: f32 },
+    Sit { until: f64 },
+    /// сидит на доке
+    Perch { until: f64 },
+    Sleep,
+    Hop { t0: f64 },
+    Stretch { t0: f64 },
+    Wave { t0: f64 },
+    Eat { t0: f64 },
+    Pat { t0: f64 },
+    Chase { until: f64 },
+    /// танцует под музыку
+    Dance { t0: f64 },
+    Drag { gx: f32, gy: f32 },
+    Fall { vx: f32, vy: f32 },
+    Land { t0: f64 },
+    Work,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Goal { None, Dock }
+
+const STRETCH: f64 = 1.9;
+const WAVE: f64 = 1.6;
+const EAT: f64 = 4.5;
+const PAT: f64 = 1.8;
+
+/// реплики: (имя файла голоса, текст)
+const CLICK: &[(&str, &str)] = &[
+    ("pet_click_1", "Ой! Привет-привет!"),
+    ("pet_click_2", "Щекотно!"),
+    ("pet_click_3", "Я тут, если что."),
+    ("pet_click_4", "Гав! То есть… привет."),
+    ("pet_click_5", "Чем займёмся?"),
+];
+const CHAT: &[(&str, &str)] = &[
+    ("pet_chat_1", "Не забудь попить воды."),
+    ("pet_chat_2", "Может, сделаем перерыв?"),
+    ("pet_chat_3", "Мне нравится твой рабочий стол."),
+    ("pet_chat_4", "Если что-то потеряешь — нажми Win и напиши."),
+];
+
+pub struct Pet {
+    hwnd: HWND,
+    last_pos: (i32, i32),
+    imgs: std::collections::HashMap<Pose, Rc<Img>>,
+    scale: f32,
+    /// размер из настроек: 0.8 / 1 / 1.25
+    size: f32,
+    /// ноги Mimi на экране, в пикселях
+    x: f32,
+    ground: f32,
+    y: f32,
+    face_left: bool,
+    state: State,
+    goal: Goal,
+    next_think: f64,
+    last_tick: f64,
+    bubble: Option<(String, f64)>,
+    press: Option<(f32, f32, f64)>,
+    drag_hist: Vec<(f64, f32, f32)>,
+    cpu: crate::sys::procs::CpuTotal,
+    cpu_avg: f32,
+    cpu_at: f64,
+    menu: Menu,
+    next_chat: f64,
+    // поглаживание: курсор водят туда-сюда над Mimi
+    pat_x: f32,
+    pat_dir: f32,
+    pat_n: Vec<f64>,
+    // курсор рядом: можно поиграть
+    near_since: Option<f64>,
+    last_cursor: (i32, i32),
+    chase_at: f64,
+    // система
+    sys_at: f64,
+    last_ac: Option<bool>,
+    batt_warned: bool,
+    last_link: Option<bool>,
+    active_since: f64,
+    night_said: bool,
+    open_drive: Option<(String, f64)>,
+    was_away: bool,
+    /// после прыжка сесть на док
+    perch_after_hop: bool,
+    /// после короткого действия вернуться на док
+    perch_resume: bool,
+    // музыка: с какого момента играет и когда затихла
+    music_since: Option<f64>,
+    quiet_since: Option<f64>,
+    music_at: f64,
+    level: f32,
+    danced_at: f64,
+}
+
+fn load(bytes: &[u8], h_px: f32) -> Rc<Img> {
+    let src = Pixmap::decode_png(bytes).expect("png");
+    let k = h_px / src.height() as f32;
+    let (w, h) = ((src.width() as f32 * k).round().max(1.0) as u32, h_px.round().max(1.0) as u32);
+    let mut dst = Pixmap::new(w, h).unwrap();
+    let p = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    dst.draw_pixmap(0, 0, src.as_ref(), &p, Transform::from_scale(k, k), None);
+    Rc::new(Img::new(dst))
+}
+
+fn size_setting() -> f32 {
+    match setting("PetSize").as_deref() { Some("small") => 0.8, Some("big") => 1.25, _ => 1.0 }
+}
+
+/// как часто Mimi заговаривает сама: (от, до) в секундах; None — молчит
+fn chat_every() -> Option<(f64, f64)> {
+    match setting("PetChat").as_deref() {
+        Some("never") => None,
+        Some("rare") => Some((1800.0, 3600.0)),
+        Some("often") => Some((300.0, 600.0)),
+        _ => Some((900.0, 1800.0)),
+    }
+}
+
+pub fn create() -> HWND {
+    let mut sp = Spec::layered("MimiPet");
+    sp.title = "Mimi";
+    let now = host::now();
+    let pet = Pet {
+        last_pos: (i32::MIN, i32::MIN),
+        hwnd: std::ptr::null_mut(), imgs: Default::default(), scale: 1.0, size: size_setting(), x: 0.0, ground: 0.0, y: 0.0, face_left: false,
+        state: State::Idle, goal: Goal::None,
+        next_think: now + 6.0, last_tick: now, bubble: None, press: None, drag_hist: Vec::new(), cpu: crate::sys::procs::CpuTotal::new(),
+        cpu_avg: 0.0, cpu_at: 0.0, menu: Menu::default(), next_chat: now + chat_every().map(|c| c.0).unwrap_or(1e9),
+        pat_x: 0.0, pat_dir: 0.0, pat_n: Vec::new(), near_since: None, last_cursor: (0, 0), chase_at: now + 60.0,
+        sys_at: now + 5.0, last_ac: None, batt_warned: false, last_link: None, active_since: now, night_said: false, open_drive: None, was_away: false,
+        perch_after_hop: false, perch_resume: false,
+        music_since: None, quiet_since: None, music_at: 0.0, level: 0.0, danced_at: -1e9,
+    };
+    let h = host::create(sp, Box::new(pet));
+    host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        p.hwnd = h;
+        p.rescale();
+        let wa = crate::util::work_area().0;
+        p.x = (wa.2 as f32) - 220.0 * p.scale;
+        p.y = p.ground;
+        let st = local_time();
+        let hello = match st.wHour { 5..=11 => "Доброе утро!", 12..=16 => "Добрый день!", 17..=22 => "Добрый вечер!", _ => "Не спится?" };
+        p.say(hello, None);
+    });
+    place(h);
+    host::show(h, false);
+    host::set_timer(h, 1, 80);
+    h
+}
+
+fn place(h: HWND) {
+    host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        let (w, hh) = p.win_px();
+        let x = p.x as i32 - w / 2;
+        let y = p.y as i32 - hh;
+        p.last_pos = (x, y);
+        unsafe { SetWindowPos(h, crate::shell::tour::window().unwrap_or(HWND_TOPMOST), x, y, w, hh, SWP_NOACTIVATE); }
+    });
+}
+
+/// реплика Mimi от других частей оболочки (таймер, снимок экрана); happy — помахать
+pub fn remark(text: &str, happy: bool) {
+    let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
+    if h.is_null() { return; }
+    let t = text.to_string();
+    host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        if p.state == State::Sleep { p.state = State::Idle; }
+        p.say(&t, None);
+        if happy && p.calm() { p.act(State::Wave { t0: host::now() }); }
+    });
+    host::set_timer(h, 1, 33);
+}
+
+/// музыкальная нота: головка и хвостик
+fn note(c: &mut crate::gfx::Canvas, x: f32, y: f32, s: f32, col: Rgba, double: bool) {
+    c.circle(x, y, s * 0.32, col);
+    c.rect(x + s * 0.24, y - s * 1.1, s * 0.11, s * 1.1, col);
+    if double {
+        c.circle(x + s * 0.75, y - s * 0.12, s * 0.32, col);
+        c.rect(x + s * 0.99, y - s * 1.22, s * 0.11, s * 1.1, col);
+        c.path_fill(&{
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(x + s * 0.24, y - s * 1.1);
+            pb.line_to(x + s * 1.1, y - s * 1.22);
+            pb.line_to(x + s * 1.1, y - s * 0.98);
+            pb.line_to(x + s * 0.24, y - s * 0.86);
+            pb.close();
+            pb.finish().unwrap()
+        }, col);
+    } else {
+        c.path_fill(&{
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(x + s * 0.35, y - s * 1.1);
+            pb.quad_to(x + s * 0.8, y - s * 0.8, x + s * 0.6, y - s * 0.45);
+            pb.quad_to(x + s * 0.62, y - s * 0.78, x + s * 0.35, y - s * 0.82);
+            pb.close();
+            pb.finish().unwrap()
+        }, col);
+    }
+}
+
+fn heart(c: &mut crate::gfx::Canvas, x: f32, y: f32, s: f32, col: Rgba) {
+    let r = s * 0.27;
+    c.circle(x - r * 0.95, y - r * 0.4, r, col);
+    c.circle(x + r * 0.95, y - r * 0.4, r, col);
+    c.path_fill(&{
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(x - r * 1.9, y - r * 0.15);
+        pb.line_to(x + r * 1.9, y - r * 0.15);
+        pb.line_to(x, y + s * 0.55);
+        pb.close();
+        pb.finish().unwrap()
+    }, col);
+}
+
+/// косточка: d — сколько уже съедено (0..1)
+fn bone(c: &mut crate::gfx::Canvas, x: f32, y: f32, len: f32, rot: f32, d: f32, fill: Rgba, ink: Rgba) {
+    let l = len * (1.0 - d * 0.75);
+    let (ca, sa) = (rot.to_radians().cos(), rot.to_radians().sin());
+    let r = len * 0.17;
+    let ends = [(-l / 2.0, -r * 0.75), (-l / 2.0, r * 0.75), (l / 2.0, -r * 0.75), (l / 2.0, r * 0.75)];
+    let tr = |a: f32, b: f32| (x + a * ca - b * sa, y + a * sa + b * ca);
+    for (i, &(a, b)) in ends.iter().enumerate() {
+        // съеденный конец пропадает
+        if d > 0.5 && i >= 2 { continue; }
+        let (px, py) = tr(a, b);
+        c.circle(px, py, r + 1.2, ink);
+    }
+    c.path_fill(&{
+        let mut pb = tiny_skia::PathBuilder::new();
+        let pts = [tr(-l / 2.0, -r * 0.55 - 1.2), tr(l / 2.0, -r * 0.55 - 1.2), tr(l / 2.0, r * 0.55 + 1.2), tr(-l / 2.0, r * 0.55 + 1.2)];
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] { pb.line_to(p.0, p.1); }
+        pb.close();
+        pb.finish().unwrap()
+    }, ink);
+    for (i, &(a, b)) in ends.iter().enumerate() {
+        if d > 0.5 && i >= 2 { continue; }
+        let (px, py) = tr(a, b);
+        c.circle(px, py, r, fill);
+    }
+    c.path_fill(&{
+        let mut pb = tiny_skia::PathBuilder::new();
+        let pts = [tr(-l / 2.0, -r * 0.55), tr(l / 2.0, -r * 0.55), tr(l / 2.0, r * 0.55), tr(-l / 2.0, r * 0.55)];
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] { pb.line_to(p.0, p.1); }
+        pb.close();
+        pb.finish().unwrap()
+    }, fill);
+}
+
+impl Pet {
+    fn win_px(&self) -> (i32, i32) {
+        let k = self.size.max(1.0);
+        ((WIN_W * k * self.scale) as i32, (WIN_H * k * self.scale) as i32)
+    }
+
+    fn rescale(&mut self) {
+        self.scale = host::dpi_scale(self.hwnd);
+        self.size = size_setting();
+        let s = self.scale * self.size;
+        self.imgs.clear();
+        self.imgs.insert(Pose::Stand, load(include_bytes!("../assets/img/mimi_hello.png"), PET_H * s));
+        self.imgs.insert(Pose::Happy, load(include_bytes!("../assets/img/mimi_happy.png"), PET_H * s));
+        self.imgs.insert(Pose::Oops, load(include_bytes!("../assets/img/mimi_oops.png"), PET_H * s));
+        self.imgs.insert(Pose::Work, load(include_bytes!("../assets/img/mimi_work.png"), PET_H * s));
+        self.imgs.insert(Pose::Sit, load(include_bytes!("../assets/img/mimi_sit.png"), SIT_H * s));
+        let wa = crate::util::work_area().0;
+        self.ground = wa.3 as f32 + 4.0 * self.scale;
+        if !matches!(self.state, State::Drag { .. } | State::Fall { .. }) { self.y = self.ground; }
+    }
+
+    fn say(&mut self, text: &str, voice: Option<&str>) {
+        self.bubble = Some((text.to_string(), host::now()));
+        if let Some(v) = voice { crate::sounds::play(v); }
+    }
+
+    fn pose(&self) -> Pose {
+        match self.state {
+            State::Hop { .. } | State::Eat { .. } | State::Pat { .. } | State::Dance { .. } => Pose::Happy,
+            State::Drag { .. } | State::Fall { .. } | State::Stretch { .. } => Pose::Oops,
+            State::Sit { .. } | State::Sleep | State::Perch { .. } => Pose::Sit,
+            State::Work => Pose::Work,
+            _ => Pose::Stand,
+        }
+    }
+
+    fn bounds(&self) -> (f32, f32) {
+        let m = primary_monitor();
+        let half = 60.0 * self.scale;
+        (m.left as f32 + half, m.right as f32 - half)
+    }
+
+    /// спокойные состояния, из которых Mimi может что-то затеять
+    fn calm(&self) -> bool { matches!(self.state, State::Idle | State::Sit { .. } | State::Perch { .. }) }
+
+    fn perched(&self) -> bool { matches!(self.state, State::Perch { .. }) }
+
+    /// закончить действие: на доке — продолжить сидеть, иначе стоять
+    fn settle(&mut self, now: f64, was_perched: bool) {
+        self.state = if was_perched { State::Perch { until: now + 30.0 + (rand_u32() % 40) as f64 } } else { State::Idle };
+        self.next_think = now + 5.0;
+    }
+
+    fn think(&mut self, now: f64) {
+        let r = rand_u32() % 100;
+        let (lo, hi) = self.bounds();
+        match self.state {
+            State::Idle => {
+                if r < 40 {
+                    let d = (200.0 + (rand_u32() % 500) as f32) * self.scale * if rand_u32() % 2 == 0 { -1.0 } else { 1.0 };
+                    let to = (self.x + d).clamp(lo, hi);
+                    if (to - self.x).abs() > 40.0 { self.face_left = to < self.x; self.goal = Goal::None; self.state = State::Walk { to }; }
+                } else if r < 55 && flag("PetDock", true) {
+                    // залезть на док: дойти до его правого края и запрыгнуть
+                    if let Some((l, _, rr)) = crate::shell::dock::pill_screen() {
+                        let to = (rr - 46.0 * self.scale).max(l + 46.0 * self.scale);
+                        self.face_left = to < self.x;
+                        self.goal = Goal::Dock;
+                        self.state = State::Walk { to };
+                    }
+                } else if r < 68 {
+                    self.state = State::Sit { until: now + 20.0 + (rand_u32() % 25) as f64 };
+                } else if r < 78 {
+                    self.state = State::Stretch { t0: now };
+                    if rand_u32() % 2 == 0 { self.say("Уа-а-ах…", None); }
+                } else if r < 84 {
+                    self.state = State::Eat { t0: now };
+                    self.say("Ням!", None);
+                }
+                self.next_think = now + 8.0 + (rand_u32() % 14) as f64;
+            }
+            State::Sit { until } if now > until => { self.state = State::Idle; self.next_think = now + 5.0; }
+            State::Perch { until } => {
+                if now > until {
+                    self.leave_dock();
+                    self.next_think = now + 4.0;
+                } else {
+                    if r < 25 { self.act(State::Stretch { t0: now }); }
+                    self.next_think = now + 10.0 + (rand_u32() % 10) as f64;
+                }
+            }
+            _ => { self.next_think = now + 4.0; }
+        }
+    }
+
+    /// раз в несколько секунд: батарея, сеть, время, долгая работа
+    fn watch_system(&mut self, now: f64, idle_s: u32) {
+        if !flag("PetReact", true) { return; }
+        // батарея и зарядка
+        let mut ps: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        if unsafe { windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut ps) } != 0 && ps.BatteryFlag != 128 && ps.BatteryFlag != 255 {
+            let ac = ps.ACLineStatus == 1;
+            if self.last_ac == Some(false) && ac { self.say("Ммм, зарядка!", None); self.batt_warned = false; }
+            if !ac && ps.BatteryLifePercent <= 15 && !self.batt_warned {
+                self.batt_warned = true;
+                self.say(&format!("Батарея {}%. Подключи зарядку, пожалуйста.", ps.BatteryLifePercent), None);
+                if self.calm() { self.state = State::Wave { t0: now }; }
+            }
+            self.last_ac = Some(ac);
+        }
+        // интернет
+        if let Some(on) = crate::shell::try_with(|s| !matches!(s.net.link, crate::sys::net::Link::None)) {
+            match self.last_link {
+                Some(true) if !on => self.say("Ой, интернет пропал.", None),
+                Some(false) if on => { self.say("Интернет вернулся!", None); if self.calm() && !self.perched() { self.state = State::Hop { t0: now }; } }
+                _ => {}
+            }
+            self.last_link = Some(on);
+        }
+        // долго за компьютером
+        if idle_s > 300 { self.active_since = now; }
+        if now - self.active_since > 7200.0 && self.calm() {
+            self.active_since = now;
+            self.say("Ты уже два часа за компьютером. Давай потянемся!", None);
+            self.state = State::Stretch { t0: now };
+        }
+        // поздний час
+        let h = local_time().wHour;
+        if (1..5).contains(&h) && idle_s < 30 && !self.night_said && self.calm() {
+            self.night_said = true;
+            self.say("Уже глубокая ночь. Может, пора спать?", None);
+        }
+        if h >= 6 { self.night_said = false; }
+    }
+
+    fn tick(&mut self) {
+        let now = host::now();
+        let dt = ((now - self.last_tick) as f32).min(0.1);
+        self.last_tick = now;
+        let s = self.scale;
+        // загрузка процессора раз в секунду
+        if now - self.cpu_at > 1.0 {
+            self.cpu_at = now;
+            let c = self.cpu.sample();
+            self.cpu_avg = self.cpu_avg * 0.7 + c * 0.3;
+        }
+        // бездействие пользователя
+        let idle_s = unsafe {
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            GetLastInputInfo(&mut li);
+            (windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime)) / 1000
+        };
+        // музыка в системе: если играет дольше 4 секунд — потанцевать (свой голос короче)
+        let dancing = matches!(self.state, State::Dance { .. });
+        if now - self.music_at > 0.25 && (self.calm() || dancing) && flag("PetDance", true) {
+            self.music_at = now;
+            let pk = crate::sys::audio::peak();
+            self.level = self.level * 0.55 + pk * 0.45;
+            if pk > 0.015 {
+                self.quiet_since = None;
+                let since = *self.music_since.get_or_insert(now);
+                if !dancing && now - since > 4.0 && now - self.danced_at > 25.0 {
+                    let lines = ["О, музыка!", "Это моя любимая!", "Потанцуем?", "Ля-ля-ля!"];
+                    self.say(lines[rand_u32() as usize % lines.len()], None);
+                    self.act(State::Dance { t0: now });
+                }
+            } else {
+                let q = *self.quiet_since.get_or_insert(now);
+                if now - q > 2.5 {
+                    self.music_since = None;
+                    if dancing {
+                        self.danced_at = now;
+                        let p = self.perch_resume;
+                        self.perch_resume = false;
+                        self.settle(now, p);
+                    }
+                }
+            }
+        }
+        if now > self.sys_at {
+            self.sys_at = now + 5.0;
+            self.watch_system(now, idle_s);
+            // размер поменяли в Настройках
+            if (size_setting() - self.size).abs() > 0.01 {
+                let h = self.hwnd;
+                host::later(move || {
+                    host::with_view(h, |v| unsafe { &mut *(v as *mut dyn View as *mut Pet) }.rescale());
+                    place(h);
+                });
+            }
+        }
+        if idle_s > 300 { self.was_away = true; }
+        match self.state {
+            State::Sleep => {
+                if idle_s < 2 {
+                    self.state = State::Wave { t0: now };
+                    self.say(if rand_u32() % 2 == 0 { "Ой, я задремала…" } else { "С возвращением!" }, Some("pet_wake"));
+                    self.next_think = now + 6.0;
+                    self.was_away = false;
+                }
+            }
+            State::Idle | State::Sit { .. } | State::Walk { .. } | State::Perch { .. } if idle_s > 180 => { self.state = State::Sleep; }
+            State::Idle | State::Sit { .. } if self.cpu_avg > 75.0 => { self.state = State::Work; self.say("Ух, сколько работы!", Some("pet_work")); }
+            State::Work if self.cpu_avg < 45.0 => { self.state = State::Idle; self.next_think = now + 5.0; }
+            _ => {}
+        }
+        if self.was_away && idle_s < 2 && self.calm() {
+            self.was_away = false;
+            self.state = State::Wave { t0: now };
+            self.say("С возвращением!", None);
+        }
+        // курсор рядом и двигается — Mimi бежит за ним
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut pt); }
+        let moved = (pt.x, pt.y) != self.last_cursor;
+        self.last_cursor = (pt.x, pt.y);
+        let near = (pt.x as f32 - self.x).abs() < 260.0 * s && pt.y as f32 > self.y - 320.0 * s && (pt.y as f32) < self.y + 10.0 * s;
+        if near && moved && self.state == State::Idle {
+            let since = *self.near_since.get_or_insert(now);
+            if now - since > 1.5 && now > self.chase_at {
+                self.state = State::Chase { until: now + 5.0 };
+                self.chase_at = now + 120.0;
+                self.say("Поймаю!", None);
+            }
+        } else if !near { self.near_since = None; }
+        let was_perched = self.perched();
+        match self.state {
+            State::Walk { to } => {
+                let sp = 70.0 * s * dt;
+                if (to - self.x).abs() <= sp {
+                    self.x = to;
+                    if self.goal == Goal::Dock {
+                        // запрыгнуть и сесть
+                        self.goal = Goal::None;
+                        self.state = State::Hop { t0: now };
+                        self.next_think = now + 0.6;
+                        self.perch_after_hop = true;
+                    } else { self.state = State::Idle; }
+                } else { self.x += sp * (to - self.x).signum(); }
+            }
+            State::Chase { until } => {
+                let dx = pt.x as f32 - self.x;
+                self.face_left = dx < 0.0;
+                let sp = 150.0 * s * dt;
+                if dx.abs() > 30.0 * s { self.x += sp * dx.signum(); }
+                let (lo, hi) = self.bounds();
+                self.x = self.x.clamp(lo, hi);
+                if now > until { self.state = State::Hop { t0: now }; self.say("Почти поймала!", None); }
+            }
+            State::Hop { t0 } => {
+                if now - t0 > 0.55 {
+                    if self.perch_after_hop {
+                        self.perch_after_hop = false;
+                        self.state = State::Perch { until: now + 40.0 + (rand_u32() % 50) as f64 };
+                        self.next_think = now + 10.0;
+                    } else { self.state = State::Idle; self.next_think = now + 6.0; }
+                }
+            }
+            State::Stretch { t0 } if now - t0 > STRETCH => { let p = self.perch_resume; self.perch_resume = false; self.settle(now, p); }
+            State::Wave { t0 } if now - t0 > WAVE => { let p = self.perch_resume; self.perch_resume = false; self.settle(now, p); }
+            State::Eat { t0 } if now - t0 > EAT => { self.say("Вкусно!", None); let p = self.perch_resume; self.perch_resume = false; self.settle(now, p); }
+            State::Pat { t0 } if now - t0 > PAT => { let p = self.perch_resume; self.perch_resume = false; self.settle(now, p); }
+            State::Perch { .. } => {
+                // док меняет ширину (открылись/закрылись окна) — не повисать в воздухе
+                match crate::shell::dock::pill_screen() {
+                    Some((l, _, r)) => {
+                        let (lo, hi) = (l + 40.0 * s, r - 40.0 * s);
+                        if lo < hi { self.x = self.x.clamp(lo, hi); }
+                    }
+                    None => { self.state = State::Idle; }
+                }
+            }
+            State::Drag { gx, gy } => {
+                let _ = (gx, gy);
+                self.x = pt.x as f32;
+                self.y = pt.y as f32;
+                self.drag_hist.push((now, pt.x as f32, pt.y as f32));
+                self.drag_hist.retain(|h| now - h.0 < 0.12);
+                if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0 {
+                    // отпустили — бросок
+                    let (vx, vy) = match (self.drag_hist.first(), self.drag_hist.last()) {
+                        (Some(a), Some(b)) if b.0 - a.0 > 0.01 => (((b.1 - a.1) / (b.0 - a.0) as f32).clamp(-2500.0, 2500.0), ((b.2 - a.2) / (b.0 - a.0) as f32).clamp(-2500.0, 1500.0)),
+                        _ => (0.0, 0.0),
+                    };
+                    // ноги ниже точки захвата (за голову) на рост Mimi
+                    self.y += (PET_H * self.size - 6.0) * s;
+                    self.state = State::Fall { vx, vy };
+                    unsafe { ReleaseCapture(); }
+                }
+            }
+            State::Fall { mut vx, mut vy } => {
+                vy += 2600.0 * s * dt;
+                vx *= 1.0 - 0.8 * dt;
+                self.x += vx * dt;
+                self.y += vy * dt;
+                let (lo, hi) = self.bounds();
+                if self.x < lo { self.x = lo; vx = -vx * 0.4; }
+                if self.x > hi { self.x = hi; vx = -vx * 0.4; }
+                if self.y >= self.ground {
+                    self.y = self.ground;
+                    if vy > 900.0 * s { vy = -vy * 0.3; self.state = State::Fall { vx, vy }; } else { self.state = State::Land { t0: now }; if rand_u32() % 3 == 0 { self.say("Уф.", Some("pet_land")); } }
+                } else { self.state = State::Fall { vx, vy }; }
+            }
+            State::Land { t0 } => { if now - t0 > 0.25 { self.state = State::Idle; self.next_think = now + 5.0; } }
+            _ => {}
+        }
+        let _ = was_perched;
+        if now > self.next_think && self.calm() { self.think(now); }
+        if now > self.next_chat && self.calm() && idle_s < 60 && !flag("DND", false) {
+            if let Some((a, b)) = chat_every() {
+                let (v, t) = CHAT[rand_u32() as usize % CHAT.len()];
+                self.say(t, if flag("PetChatVoice", false) { Some(v) } else { None });
+                self.next_chat = now + a + (rand_u32() as f64 % (b - a).max(1.0));
+            } else { self.next_chat = now + 600.0; }
+        }
+        if let Some((_, at)) = &self.bubble { if now - at > 4.0 { self.bubble = None; } }
+        if let Some((_, at)) = &self.open_drive { if now - at > 12.0 { self.open_drive = None; } }
+        if !matches!(self.state, State::Drag { .. } | State::Fall { .. } | State::Land { .. }) && (self.y - self.ground).abs() > 0.5 { self.y = self.ground; }
+        // дыхание в покое плавное и медленное — 10 кадров/с хватает; во сне ещё реже
+        let iv = match self.state {
+            State::Sleep => 200,
+            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work if self.bubble.is_none() => 100,
+            _ => 33,
+        };
+        host::set_timer(self.hwnd, 1, iv);
+    }
+
+    /// слезть с дока: сойти за его ближний край
+    fn leave_dock(&mut self) {
+        let (lo, hi) = self.bounds();
+        let to = match crate::shell::dock::pill_screen() {
+            Some((l, _, r)) => if (r - self.x) < (self.x - l) { r + 70.0 * self.scale } else { l - 70.0 * self.scale },
+            None => self.x + 80.0 * self.scale,
+        }.clamp(lo, hi);
+        self.face_left = to < self.x;
+        self.goal = Goal::None;
+        self.perch_resume = false;
+        self.state = State::Walk { to };
+    }
+
+    /// начать короткое действие; если Mimi сидела на доке — после него вернуться туда
+    fn act(&mut self, st: State) {
+        self.perch_resume = self.perched() || (self.perch_resume && !matches!(self.state, State::Idle));
+        self.state = st;
+    }
+}
+
+impl View for Pet {
+    fn frame(&mut self, ui: &mut Ui) {
+        let p = ui.p;
+        let now = host::now() as f32;
+        let nowd = host::now();
+        let pose = self.pose();
+        let Some(img) = self.imgs.get(&pose).cloned() else { return };
+        let s = ui.c.s;
+        let (iw, ih) = (img.w() as f32, img.h() as f32);
+        let k = 1.0 / s;
+        let pet_h = PET_H * self.size;
+        let feet_x = ui.w / 2.0;
+        let feet_y = ui.h - 8.0;
+        let flip = if self.face_left { -1.0 } else { 1.0 };
+        // окно Mimi у края экрана наполовину за ним: облачко и меню держим в видимой части
+        let (vis_l, vis_r) = {
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetWindowRect(ui.hwnd, &mut rc); }
+            let m = primary_monitor();
+            (((m.left - rc.left) as f32 / s).max(0.0) + 4.0, ((m.right - rc.left) as f32 / s).min(ui.w) - 4.0)
+        };
+        let (mut sx, mut sy, mut rot, mut dy) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
+        let mut hang = false;
+        match self.state {
+            State::Idle | State::Work => { let b = (now * 2.3).sin(); sy = 1.0 + 0.012 * b; sx = 1.0 - 0.006 * b; }
+            State::Sit { .. } | State::Perch { .. } => { let b = (now * 1.8).sin(); sy = 1.0 + 0.01 * b; }
+            State::Sleep => { let b = (now * 1.1).sin(); sy = 1.0 + 0.02 * b; sx = 1.0 - 0.008 * b; }
+            State::Walk { .. } => { dy = -(now * 9.0).sin().abs() * 5.0; rot = (now * 9.0).cos() * 2.5; }
+            State::Chase { .. } => { dy = -(now * 14.0).sin().abs() * 9.0; rot = (now * 14.0).cos() * 4.0; }
+            State::Dance { t0 } => {
+                // ~126 ударов в минуту; громче музыка — выше прыжки
+                let t = (nowd - t0) as f32;
+                let beat = t * std::f32::consts::PI * 2.1;
+                let amp = (0.55 + self.level * 2.2).min(1.3);
+                dy = -beat.sin().abs() * 11.0 * amp;
+                rot = (beat * 0.5).sin() * 7.0;
+                let sq = 1.0 - 0.05 * (1.0 - beat.sin().abs()) * amp;
+                sy = sq; sx = 2.0 - sq;
+            }
+            State::Hop { t0 } => {
+                let t = ((nowd - t0) as f32 / 0.55).clamp(0.0, 1.0);
+                dy = -4.0 * t * (1.0 - t) * 46.0;
+                let sq = if t < 0.12 { 1.0 - (0.12 - t) * 1.2 } else if t > 0.88 { 1.0 - (t - 0.88) * 1.2 } else { 1.0 };
+                sy = sq; sx = 2.0 - sq;
+            }
+            State::Stretch { t0 } => {
+                // тянется вверх, на пике чуть замирает
+                let t = ((nowd - t0) / STRETCH) as f32;
+                let e = (t * std::f32::consts::PI).sin().powf(0.7);
+                sy = 1.0 + 0.075 * e; sx = 1.0 - 0.035 * e;
+                rot = (t * std::f32::consts::PI * 2.0).sin() * 2.0;
+            }
+            State::Wave { t0 } => {
+                let t = ((nowd - t0) / WAVE) as f32;
+                rot = (t * 26.0).sin() * 5.0 * (1.0 - t);
+                dy = -(t * 13.0).sin().abs() * 3.0 * (1.0 - t);
+            }
+            State::Eat { t0 } => {
+                // жуёт: короткие кивки
+                let t = (nowd - t0) as f32;
+                let chew = ((t * 7.0).sin() * 0.5 + 0.5).powf(3.0);
+                sy = 1.0 - 0.02 * chew; sx = 1.0 + 0.01 * chew;
+            }
+            State::Pat { t0 } => {
+                let t = ((nowd - t0) / PAT) as f32;
+                rot = (t * 18.0).sin() * 3.5 * (1.0 - t);
+                let b = (now * 6.0).sin(); sy = 1.0 + 0.02 * b;
+            }
+            State::Drag { .. } => {
+                hang = true;
+                let vx = match (self.drag_hist.first(), self.drag_hist.last()) { (Some(a), Some(b)) if b.0 - a.0 > 0.01 => (b.1 - a.1) / (b.0 - a.0) as f32, _ => 0.0 };
+                rot = (-vx / s * 0.02).clamp(-22.0, 22.0) + (now * 3.0).sin() * 3.0;
+            }
+            State::Fall { .. } => { rot = (now * 6.0).sin() * 6.0; }
+            State::Land { t0 } => { let t = ((nowd - t0) as f32 / 0.25).clamp(0.0, 1.0); let sq = 1.0 - 0.16 * (1.0 - t); sy = sq; sx = 2.0 - sq; }
+        }
+        // тень на «полу» (на доке — на его кромке)
+        if !matches!(self.state, State::Drag { .. } | State::Fall { .. }) {
+            let sw = iw * k * 0.62 * (1.0 + dy / 300.0);
+            ui.c.rrect(feet_x - sw / 2.0, feet_y - 4.0, sw, 8.0, 4.0, Rgba(20, 10, 40, if self.perched() { 70 } else { 46 }));
+        }
+        let tf = if hang {
+            // висит, взята за голову
+            Transform::from_translate(feet_x, ui.h - pet_h - 8.0).pre_rotate(rot).pre_scale(k * flip, k).pre_translate(-iw / 2.0, 0.0)
+        } else {
+            Transform::from_translate(feet_x, feet_y + dy).pre_rotate(rot).pre_scale(k * sx * flip, k * sy).pre_translate(-iw / 2.0, -ih)
+        };
+        ui.c.image_tf(&img, tf, 1.0);
+        let top = if hang { ui.h - pet_h - 8.0 } else { feet_y + dy - ih * k * sy };
+        let bh_img = ih * k * sy;
+        // сон: «з-з-з»
+        if self.state == State::Sleep {
+            for i in 0..3 {
+                let ph = (now * 0.5 + i as f32 / 3.0) % 1.0;
+                let a = (255.0 * (1.0 - ph)).clamp(0.0, 255.0) as u8;
+                ui.c.text(F::Extra, 14.0 + i as f32 * 4.0, feet_x + 30.0 + ph * 26.0 + i as f32 * 6.0, top + 10.0 - ph * 46.0, p.voice.a(a), "z");
+            }
+        }
+        // косточка в лапах
+        if let State::Eat { t0 } = self.state {
+            let t = ((nowd - t0) / EAT) as f32;
+            let d = (t * 4.0).floor() / 4.0; // откусывает кусками
+            let bx = feet_x + flip * iw * k * 0.22;
+            let by = top + bh_img * 0.46 + ((now * 7.0).sin() * 0.5 + 0.5) * 2.0;
+            bone(ui.c, bx, by, 34.0 * self.size, -25.0 * flip, d, Rgba(250, 244, 232, 255), Rgba(70, 46, 40, 255));
+            // крошки
+            for i in 0..4 {
+                let ph = ((now * 1.6 + i as f32 * 0.27) % 1.0) as f32;
+                let cx = bx + flip * (6.0 + i as f32 * 5.0) * ph;
+                ui.c.circle(cx, by + 6.0 + ph * 40.0, 1.8, Rgba(232, 214, 190, (220.0 * (1.0 - ph)) as u8));
+            }
+        }
+        // сердечки, когда гладят
+        if let State::Pat { t0 } = self.state {
+            for i in 0..4 {
+                let ph = ((((nowd - t0) / PAT) as f32 + i as f32 * 0.22) % 1.0).clamp(0.0, 1.0);
+                let a = (255.0 * (1.0 - ph) * (ph * 6.0).min(1.0)) as u8;
+                let hx = feet_x + (i as f32 - 1.5) * 18.0 + (ph * 9.0 + i as f32).sin() * 6.0;
+                heart(ui.c, hx, top + 8.0 - ph * 60.0, 13.0 + i as f32 % 2.0 * 4.0, p.pink.a(a));
+            }
+        }
+        // ноты, пока танцует
+        if let State::Dance { t0 } = self.state {
+            for i in 0..3 {
+                let ph = ((((nowd - t0) as f32) * 0.55 + i as f32 / 3.0) % 1.0).clamp(0.0, 1.0);
+                let a = (255.0 * (1.0 - ph) * (ph * 5.0).min(1.0)) as u8;
+                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let nx = feet_x + side * (iw * k * 0.42 + ph * 14.0) + (ph * 7.0 + i as f32).sin() * 5.0;
+                note(ui.c, nx, top + 30.0 + bh_img * 0.2 - ph * 70.0, 15.0, if i == 1 { p.pink.a(a) } else { p.accent.a(a) }, i == 2);
+            }
+        }
+        // таймер: сколько осталось — маленькой плашкой над головой
+        if self.bubble.is_none() && !matches!(self.state, State::Drag { .. } | State::Fall { .. }) {
+            if let Some((left, frac, kind)) = crate::shell::remind::nearest() {
+                if left < 6 * 3600 {
+                    let t = crate::shell::remind::fmt_left(left);
+                    let brk = matches!(kind, crate::shell::remind::Kind::Break(_));
+                    let tw = ui.c.text_width(F::Bold, 12.5, &t) + 44.0;
+                    let (cx, cy) = (feet_x - tw / 2.0, (top - 34.0).max(4.0));
+                    ui.c.shadow(cx, cy, tw, 26.0, 13.0, 6.0, p.shadow, 50);
+                    ui.c.rrect(cx, cy, tw, 26.0, 13.0, p.card);
+                    ui.c.ring(cx + 15.0, cy + 13.0, 7.0, 2.2, p.line);
+                    ui.c.arc(cx + 15.0, cy + 13.0, 7.0, 0.0, 360.0 * frac, 2.2, if brk { p.ok } else { p.accent });
+                    ui.c.text(F::Bold, 12.5, cx + 28.0, cy + 17.5, p.ink, &t);
+                }
+            }
+        }
+        // облачко с репликой
+        if let Some((t, at)) = self.bubble.clone() {
+            let age = nowd - at;
+            let a = if age > 3.6 { ((4.0 - age) / 0.4).clamp(0.0, 1.0) } else { (age / 0.15).clamp(0.0, 1.0) } as f32;
+            let lines = ui.c.wrap(F::Bold, 13.5, &t, 200.0);
+            let bw = lines.iter().map(|l| ui.c.text_width(F::Bold, 13.5, l)).fold(0.0, f32::max) + 28.0;
+            let bh = lines.len() as f32 * 19.0 + 20.0;
+            let bx = (feet_x - bw / 2.0).clamp(vis_l, (vis_r - bw).max(vis_l));
+            let by = (top - bh - 14.0 - (1.0 - a) * 6.0).max(4.0);
+            let al = |c: Rgba| c.a((c.3 as f32 * a) as u8);
+            ui.c.shadow(bx, by, bw, bh, 14.0, 8.0, p.shadow, (60.0 * a) as u8);
+            ui.c.rrect(bx, by, bw, bh, 14.0, al(p.voice));
+            ui.c.path_fill(&{
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(feet_x - 8.0, by + bh - 1.0);
+                pb.line_to(feet_x + 8.0, by + bh - 1.0);
+                pb.line_to(feet_x + 2.0, by + bh + 9.0);
+                pb.close();
+                pb.finish().unwrap()
+            }, al(p.voice));
+            for (i, l) in lines.iter().enumerate() { ui.c.text(F::Semi, 13.5, bx + 14.0, by + 25.0 + i as f32 * 19.0, al(p.on_voice), l); }
+        }
+        // мышь: щелчок — прыжок и реплика, перетаскивание — взять, поглаживание — сердечки, правая кнопка — меню
+        let body = (feet_x - iw * k / 2.0, top, iw * k, ih * k);
+        let over = ui.inside(body.0, body.1, body.2, body.3);
+        if over && !self.menu.open { ui.cursor(Cursor::Hand); }
+        // окно прозрачное для мыши вне силуэта: позицию курсора берём у системы, иначе движения мимо пикселей теряются
+        let (cmx, cmy) = {
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetCursorPos(&mut pt); GetWindowRect(ui.hwnd, &mut rc); }
+            ((pt.x - rc.left) as f32 / s, (pt.y - rc.top) as f32 / s)
+        };
+        let near = cmx >= body.0 - 6.0 && cmx <= body.0 + body.2 + 6.0 && cmy >= body.1 && cmy <= body.1 + body.3;
+        if near && !ui.inp.down && !self.menu.open {
+            let dx = cmx - self.pat_x;
+            if dx.abs() > 4.0 {
+                let dir = dx.signum();
+                if dir != self.pat_dir { self.pat_n.push(nowd); self.pat_dir = dir; }
+                self.pat_x = cmx;
+            }
+            self.pat_n.retain(|t| nowd - t < 1.6);
+            if self.pat_n.len() >= 5 && (self.calm() || matches!(self.state, State::Walk { .. })) {
+                self.pat_n.clear();
+                self.act(State::Pat { t0: nowd });
+                let lines = ["Мур… то есть гав!", "Ещё-ещё!", "Хи-хи, приятно."];
+                self.say(lines[rand_u32() as usize % lines.len()], None);
+            }
+        } else if !near { self.pat_n.clear(); }
+        if ui.inp.pressed && over && !self.menu.open && !ui.inp.used {
+            ui.inp.used = true;
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut pt); }
+            self.press = Some((pt.x as f32, pt.y as f32, nowd));
+        }
+        if let Some((px, py, _)) = self.press {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut pt); }
+            if ui.inp.down && ((pt.x as f32 - px).abs() + (pt.y as f32 - py).abs()) > 6.0 * s {
+                self.press = None;
+                // точка захвата: голова над курсором
+                self.state = State::Drag { gx: 0.0, gy: 0.0 };
+                self.perch_resume = false;
+                self.drag_hist.clear();
+                unsafe { SetCapture(ui.hwnd); }
+                if rand_u32() % 2 == 0 { self.say("Эй, куда несёшь?!", Some("pet_drag")); }
+            } else if ui.inp.released {
+                self.press = None;
+                if let Some((drive, _)) = self.open_drive.take() {
+                    // вставили флешку — щелчок по Mimi открывает её
+                    spawn_mimi(&["--files", &drive]);
+                    self.say("Открываю!", None);
+                } else if !matches!(self.state, State::Hop { .. }) {
+                    if self.perched() { self.act(State::Wave { t0: nowd }); } else { self.state = State::Hop { t0: nowd }; }
+                    let (v, t) = CLICK[rand_u32() as usize % CLICK.len()];
+                    self.say(t, Some(v));
+                }
+            }
+        }
+        if ui.rclicked(body.0, body.1, body.2, body.3) {
+            let (mx, my) = (ui.inp.mx, ui.inp.my);
+            let sitting = matches!(self.state, State::Sit { .. });
+            self.menu.show((mx - 100.0).clamp(vis_l, (vis_r - 230.0).max(vis_l)), (my - 190.0).max(4.0), vec![
+                MenuItem::new("Скажи что-нибудь", Some(Ic::Heart)),
+                MenuItem::new("Угостить косточкой", Some(Ic::Paw)),
+                MenuItem::new("Таймер и напоминания", Some(Ic::Clock)),
+                MenuItem::new(if sitting { "Встань" } else { "Посиди" }, Some(Ic::Paw)),
+                MenuItem::new(if self.perched() { "Слезь с дока" } else { "Залезь на док" }, Some(Ic::Tray)),
+                MenuItem::new("Настройки Mimi", Some(Ic::Gear)).sep(),
+                MenuItem::new("Спрятать Mimi", Some(Ic::Hide)),
+            ], 1);
+        }
+        if self.menu.open { ui.overlay(0.0, 0.0, ui.w, ui.h); }
+        if let Some(i) = menu(ui, &mut self.menu) {
+            match i {
+                0 => { let (v, t) = CHAT[rand_u32() as usize % CHAT.len()]; self.say(t, Some(v)); }
+                1 => { self.act(State::Eat { t0: nowd }); self.say("Ура, косточка!", None); }
+                2 => {
+                    let mut rc: RECT = unsafe { std::mem::zeroed() };
+                    unsafe { GetWindowRect(ui.hwnd, &mut rc); }
+                    let (ax, ay) = (((rc.left + rc.right) / 2), rc.top + ((body.1 - 10.0) * s) as i32);
+                    host::later(move || crate::shell::popup::open(crate::shell::popup::Kind::Timer, ax, ay.max(300)));
+                }
+                3 => { self.state = if matches!(self.state, State::Sit { .. }) { State::Idle } else { State::Sit { until: nowd + 60.0 } }; }
+                4 => {
+                    if self.perched() { self.leave_dock(); }
+                    else if let Some((l, _, r)) = crate::shell::dock::pill_screen() {
+                        let to = (r - 46.0 * self.scale).max(l + 46.0 * self.scale);
+                        self.face_left = to < self.x;
+                        self.goal = Goal::Dock;
+                        self.state = State::Walk { to };
+                    }
+                }
+                5 => { spawn_mimi(&["--settings", "mimi"]); }
+                _ => {
+                    set_flag("Pet", false);
+                    let h = ui.hwnd;
+                    host::later(move || unsafe { DestroyWindow(h); });
+                    crate::shell::try_with(|s| s.pet = std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    fn timer(&mut self, hwnd: HWND, id: usize) -> bool {
+        if id != 1 { return false; }
+        if !host::visible(hwnd) { return false; }
+        // на время меню и при перетаскивании — без перемещения окна по своей воле
+        self.tick();
+        let (w, hh) = self.win_px();
+        let (x, y) = if let State::Drag { .. } = self.state {
+            (self.x as i32 - w / 2, self.y as i32 - ((WIN_H * self.size.max(1.0) - PET_H * self.size - 2.0) * self.scale) as i32)
+        } else { (self.x as i32 - w / 2, self.y as i32 - hh) };
+        // окно двигаем, только когда Mimi правда сместилась
+        if self.last_pos != (x, y) {
+            self.last_pos = (x, y);
+            unsafe { SetWindowPos(hwnd, crate::shell::tour::window().unwrap_or(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE); }
+        }
+        true
+    }
+
+    fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE {
+            host::later(move || {
+                host::with_view(hwnd, |v| { let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) }; p.rescale(); });
+                place(hwnd);
+            });
+        }
+        // вставили флешку или диск: DBT_DEVICEARRIVAL с томом
+        if msg == WM_DEVICECHANGE && wp == 0x8000 && lp != 0 && flag("PetReact", true) {
+            #[repr(C)] struct Hdr { size: u32, kind: u32, _r: u32, mask: u32, _f: u16 }
+            let h = unsafe { &*(lp as *const Hdr) };
+            if h.kind == 2 {
+                if let Some(i) = (0..26).find(|i| h.mask & (1 << i) != 0) {
+                    let drive = format!("{}:\\", (b'A' + i as u8) as char);
+                    self.say(&format!("Новый диск {}. Нажми на меня — открою.", &drive[..2]), None);
+                    self.open_drive = Some((drive, host::now()));
+                    if self.calm() { self.act(State::Wave { t0: host::now() }); }
+                    host::set_timer(hwnd, 1, 33);
+                }
+            }
+        }
+        None
+    }
+}
