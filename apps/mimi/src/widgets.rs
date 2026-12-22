@@ -414,7 +414,11 @@ impl TextEdit {
             self.caret = a;
             self.anchor = None;
             true
-        } else { false }
+        } else {
+            // пустое выделение: иначе следующая буква выделила бы предыдущую и стёрла её
+            self.anchor = None;
+            false
+        }
     }
     fn insert(&mut self, s: &str) {
         self.delete_sel();

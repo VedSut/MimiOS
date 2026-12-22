@@ -40,6 +40,7 @@ New-Item -ItemType Directory -Force "$MI\sounds", "$W\Web\Screen" | Out-Null
 Copy-Item "$SRC\apps\mimi\target\release\Mimi.exe" "$MI\Mimi.exe" -Force
 # первый вход (выбор программ и оформления из установщика) выполняет MimiSetup внутри системы
 Copy-Item "$SRC\installer\target\release\MimiSetup.exe" "$W\Setup\MimiOS\MimiSetup.exe" -Force
+Copy-Item "$PSScriptRoot\oem\Setup\Scripts\SetupComplete.cmd" "$W\Setup\Scripts\SetupComplete.cmd" -Force
 Copy-Item "$PSScriptRoot\oem\Setup\MimiOS\steps.txt" "$W\Setup\MimiOS\steps.txt" -Force
 $snd = Get-ChildItem "$SRC\apps\mimi\sounds\*.wav"
 $snd | Copy-Item -Destination "$MI\sounds\" -Force

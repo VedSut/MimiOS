@@ -1,7 +1,11 @@
 ﻿# Выпуск обновления Mimi на GitHub: тег vX.Y.Z из apps\mimi\Cargo.toml, вложение Mimi.exe.
+# Образ и прочие файлы: -Files путь1,путь2 (каждый меньше 2 ГБ), текст выпуска: -NotesFile notes.md.
+# С вложениями выпуск сначала черновик и публикуется, когда всё загружено.
 # Токен берётся из Git Credential Manager (тот же вход, что для git push).
-param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '')
+param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @())
 $ErrorActionPreference = 'Stop'
+if ($NotesFile) { $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8) }
+foreach ($f in $Files) { if ((Get-Item $f).Length -ge 2GB) { throw "$f больше 2 ГБ: GitHub не примет" } }
 $SRC = Split-Path $PSScriptRoot -Parent
 $exe = "$SRC\apps\mimi\target\release\Mimi.exe"
 $ver = (Select-String -Path "$SRC\apps\mimi\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -17,10 +21,22 @@ $rel = $null
 try { $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$Repo/releases/tags/$tag" } catch { }
 if (-not $rel) {
   if (-not $Notes) { $Notes = "MimiOS $ver" }
-  $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $Notes; target_commitish = 'main' } | ConvertTo-Json
+  $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $Notes; target_commitish = 'main'; draft = [bool]$Files.Count } | ConvertTo-Json
   $rel = Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) "https://api.github.com/repos/$Repo/releases"
 }
-foreach ($a in $rel.assets) { if ($a.name -eq 'Mimi.exe') { Invoke-RestMethod -Method Delete -Headers $h $a.url | Out-Null } }
-$up = ($rel.upload_url -replace '\{.*\}$', '') + '?name=Mimi.exe'
-$asset = Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $exe $up
-"$tag -> $($asset.browser_download_url)"
+# curl передаёт файл потоком; токен идёт через stdin, а не в командной строке
+function Send-Asset($path) {
+  $name = Split-Path $path -Leaf
+  foreach ($a in $rel.assets) { if ($a.name -eq $name) { Invoke-RestMethod -Method Delete -Headers $h $a.url | Out-Null } }
+  $up = ($rel.upload_url -replace '\{.*\}$', '') + "?name=$name"
+  $out = "header = `"Authorization: Bearer $token`"" | & curl.exe -sS --fail-with-body --http1.1 --retry 3 -K - -H 'Content-Type: application/octet-stream' -H 'User-Agent: MimiOS-release' -X POST -T $path $up
+  if ($LASTEXITCODE -ne 0) { throw "$name -> curl $LASTEXITCODE $out" }
+  $got = ($out -join '' | ConvertFrom-Json)
+  if ($got.size -ne (Get-Item $path).Length) { throw "$name загружен не полностью" }
+  "$name -> $($got.size) байт, $($got.digest)"
+}
+foreach ($f in @($exe) + $Files) { Send-Asset $f }
+if ($rel.draft) {
+  $rel = Invoke-RestMethod -Method Patch -Headers $h -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' $rel.url
+}
+"$tag -> $($rel.html_url)"

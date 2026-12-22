@@ -184,6 +184,8 @@ pub fn admin_set(on: bool) -> i32 {
 fn curtain_parts(on: bool) {
     let key = r"SOFTWARE\Policies\Microsoft\Windows\Personalization";
     if on { crate::util::reg_set_dword(crate::util::HKLM, key, "NoLockScreen", 1); } else { crate::util::reg_delete_value(crate::util::HKLM, key, "NoLockScreen"); }
+    // синхронизация языков в MimiOS выключена, а её задача зависает и не даёт перезагрузиться
+    if on { let _ = crate::util::run_capture("schtasks.exe", &["/change", "/tn", r"\Microsoft\Windows\International\Synchronize Language Settings", "/disable"]); }
     let dir = windir().join(r"SystemApps\Microsoft.LockApp_cw5n1h2txyewy");
     let off = windir().join(r"SystemApps\Microsoft.LockApp_cw5n1h2txyewy.off");
     let (from, to) = if on { (dir, off) } else { (off, dir) };
@@ -562,6 +564,12 @@ struct App {
     slow: bool,
     /// окна остались от предыдущей картинки: проявлять их заново не нужно
     warm: bool,
+    /// было прощание: если выключение отменят, оболочку нужно вернуть
+    bye: bool,
+    /// с какого момента снова виден рабочий стол
+    back: Option<Instant>,
+    /// когда в последний раз смотрели, не мешает ли что-то выключению
+    look: Instant,
 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -579,8 +587,10 @@ impl App {
     fn decide(&mut self) -> Mode {
         if self.desk {
             let dock = unsafe { let d = FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null()); !d.is_null() && IsWindowVisible(d) != 0 };
+            // панель Windows прячет оболочка: до этого момента рабочий стол не показываем
+            let bar = unsafe { let b = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()); !b.is_null() && IsWindowVisible(b) != 0 };
             let age = self.since.elapsed().as_secs_f32();
-            return if self.mode == Mode::Hello && ((dock && age > 0.4) || age > 9.0) { Mode::Off } else { Mode::Hello };
+            return if self.mode == Mode::Hello && ((dock && !bar && age > 0.4) || age > 9.0) { Mode::Off } else { Mode::Hello };
         }
         if input_desktop() != "winlogon" { self.skip = false; self.seen = None; return Mode::Off; }
         let seen = *self.seen.get_or_insert_with(Instant::now);
@@ -653,8 +663,27 @@ impl App {
         self.fade = None;
     }
 
+    /// выключение отменили: Windows успела закрыть оболочку, а рабочий стол остался
+    fn revive(&mut self) {
+        if self.mode == Mode::Bye { self.bye = true; self.back = None; return; }
+        if !self.bye || self.desk { return; }
+        if input_desktop() == "winlogon" { self.back = None; return; }
+        let t = *self.back.get_or_insert_with(Instant::now);
+        if t.elapsed() < Duration::from_millis(2500) { return; }
+        (self.bye, self.back) = (false, None);
+        let alive = unsafe {
+            let m = OpenMutexW(0x0010_0000, 0, wide(r"Local\MimiOS.Shell").as_ptr()); // SYNCHRONIZE
+            if !m.is_null() { CloseHandle(m); }
+            !m.is_null()
+        };
+        if alive || !running(self.session, &["explorer.exe"])[0] { return; }
+        let s = self.session;
+        std::thread::spawn(move || if let Err(e) = spawn(s, "--shell", true) { log(&format!("greet shell: {e}")); });
+    }
+
     fn tick(&mut self) {
         let want = self.decide();
+        self.revive();
         if want != self.mode {
             if want == Mode::Off {
                 // на рабочем столе картинка растворяется, на экране входа её уже не видно
@@ -680,6 +709,11 @@ impl App {
             if i != self.input { for w in &mut self.wins { w.1.rested = 0.0; } } else { for w in &mut self.wins { w.1.rested += w.1.t0.elapsed().as_secs_f32() - w.1.last; } }
             (self.input, self.pos) = (i, p);
             let grace = if self.mode == Mode::Bye { 1.5 } else { 0.6 };
+            // программы закрываются дольше пяти секунд: Windows уже спрашивает, что с ними делать, и вопрос нужно показать
+            if self.mode == Mode::Bye && self.fade.is_none() && age > 6.0 && self.look.elapsed() > Duration::from_millis(500) {
+                self.look = Instant::now();
+                if running(self.session, &["explorer.exe"])[0] { self.skip = true; self.fade = Some(Instant::now()); }
+            }
             if self.fade.is_none() && ((hit && age > grace) || (self.mode == Mode::Bye && age > 40.0)) { self.skip = true; self.fade = Some(Instant::now()); }
         }
         let out = self.fade.map(|f| f.elapsed().as_secs_f32() / 0.22).unwrap_or(0.0);
@@ -696,6 +730,8 @@ impl App {
         for (h, s) in &mut self.wins {
             unsafe {
                 SetLayeredWindowAttributes(*h as HWND, 0, (alpha * 255.0) as u8, LWA_ALPHA);
+                // док и Mimi с рабочего стола появляются позже и встали бы поверх приветствия
+                if self.desk { SetWindowPos(*h as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
                 if s.main || s.dirty {
                     let dc = GetDC(*h as HWND);
                     for r in s.draw(false) { s.blit(dc, r); }
@@ -839,7 +875,7 @@ pub fn run(args: &[String], desk: bool) {
         }
         // никто не вошёл — это экран входа: закрыть его так же, как блокировку
         let locked = !desk && (user_name(session).is_empty() || locked_now(session) == Some(true));
-        APP.with(|a| *a.borrow_mut() = Some(App { session, desk, mode: Mode::Off, wins: Vec::new(), since: Instant::now(), skip: false, logon: None, locked, input: last_input(), pos: cursor(), seen: None, fade: None, slow: false, warm: false }));
+        APP.with(|a| *a.borrow_mut() = Some(App { session, desk, mode: Mode::Off, wins: Vec::new(), since: Instant::now(), skip: false, logon: None, locked, input: last_input(), pos: cursor(), seen: None, fade: None, slow: false, warm: false, bye: false, back: None, look: Instant::now() }));
         let mut m: MSG = std::mem::zeroed();
         loop {
             while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
