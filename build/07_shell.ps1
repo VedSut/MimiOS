@@ -45,12 +45,29 @@ $snd = Get-ChildItem "$SRC\apps\mimi\sounds\*.wav"
 $snd | Copy-Item -Destination "$MI\sounds\" -Force
 Write-Host "  sounds: $($snd.Count)"
 Copy-Item "$SRC\art\out\Windows\Web\Screen\mimios_lock.jpg" "$W\Web\Screen\mimios_lock.jpg" -Force
+# фон экрана приветствия (служба MimiGreet, apps\mimi\src\greet.rs)
+Copy-Item "$SRC\art\out\Windows\Web\Screen\mimios_welcome.png" "$W\Web\Screen\mimios_welcome.png" -Force
 # курсоры-лапки (art\make_cursors.py)
 New-Item -ItemType Directory -Force "$W\Cursors\MimiOS" | Out-Null
 Copy-Item "$SRC\art\out\Windows\Cursors\MimiOS\*" "$W\Cursors\MimiOS\" -Force
 
-# StartMenuExperienceHost остаётся: без него explorer показывает «Критическая ошибка: меню Пуск не работает».
-# Клавишу Win перехватывает Mimi, так что стандартный «Пуск» не открывается.
+# StartMenuExperienceHost обязателен: без него explorer на любое дошедшее до него нажатие Win показывает
+# «Критическая ошибка: меню "Пуск" не работает». Нет в образе — берём из исходного вместе с правами.
+$smh = 'Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+if (-not (Test-Path "$M\$smh\StartMenuExperienceHost.exe")) {
+  Step 'start menu host'
+  $R = "$B\srcmount"
+  New-Item -ItemType Directory -Force $R | Out-Null
+  Dism /Mount-Image "/ImageFile:$B\work\pro_src.wim" /Index:1 "/MountDir:$R" /ReadOnly
+  try {
+    & robocopy.exe "$R\$smh" "$M\$smh" /E /COPYALL /B /R:0 /W:0 /NFL /NDL /NJH | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy startmenu -> $LASTEXITCODE" }
+    & icacls.exe "$M\$smh" /setowner 'NT SERVICE\TrustedInstaller' /T /C /Q | Out-Null
+  } finally { Dism /Unmount-Image "/MountDir:$R" /Discard }
+}
+foreach ($f in 'StartMenuExperienceHost.exe', 'StartUI.dll', 'AppxManifest.xml', 'resources.pri') {
+  if (-not (Test-Path "$M\$smh\$f")) { throw "в образе нет $smh\${f}: без него «Пуск» показывает ошибку" }
+}
 
 # ------------------------------------------------------------------ реестр
 Step 'registry'
@@ -107,6 +124,22 @@ try {
   SetDword "$D\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" RotatingLockScreenEnabled 0
   SetDword "$D\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" RotatingLockScreenOverlayEnabled 0
 
+  # свой экран «Добро пожаловать»: служба ждёт входа и показывает окно поверх надписи Windows
+  $gs = 'HKLM\zSYS\ControlSet001\Services\MimiGreet'
+  SetDword $gs Type 16
+  SetDword $gs Start 2
+  SetDword $gs ErrorControl 0
+  SetExp   $gs ImagePath "`"$exeE`" --greet-service"
+  SetStr   $gs ObjectName 'LocalSystem'
+  SetStr   $gs DisplayName 'MimiOS: экран приветствия'
+
+  # экран с часами показывает Mimi: собственный занавес Windows не нужен (LockApp убирается ниже)
+  SetDword "$SW\Policies\Microsoft\Windows\Personalization" NoLockScreen 1
+
+  # «Служба управления радио»: без неё не работают переключатели Wi-Fi и Bluetooth.
+  # Ранняя версия 05_stage1 выключила её в образе, поэтому запуск вручную возвращаем явно
+  ForceSet 'HKLM\zSYS\ControlSet001\Services\RmSvc' Start dword 3
+
   # курсоры-лапки по умолчанию (выключаются в Mimi Settings → Оформление)
   $cur = "$D\Control Panel\Cursors"
   SetStr $cur '' 'MimiOS'
@@ -137,6 +170,12 @@ finally {
   [gc]::Collect(); Start-Sleep 1
   foreach ($h in 'zSYS', 'zSOFT', 'zDEF') { & reg.exe unload "HKLM\$h" | Out-Null }
 }
+
+# LockApp рисует часы поверх экрана Mimi на обычном рабочем столе. Имя «.off» понимает и Mimi Settings:
+# выключение «Экраны входа и блокировки от Mimi» возвращает папку на место
+Step 'lock app'
+$la = "$W\SystemApps\Microsoft.LockApp_cw5n1h2txyewy"
+if (Test-Path $la) { Own $la; Rename-Item $la 'Microsoft.LockApp_cw5n1h2txyewy.off' -ErrorAction Stop }
 
 if (-not $NoCommit) {
   Step 'unmount (commit)'

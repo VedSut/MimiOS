@@ -9,9 +9,13 @@ use super::*;
 type Entry = (Page, &'static str, &'static str, &'static str);
 
 const INDEX: &[Entry] = &[
-    (Page::Look, "Тема", "Светлая или тёмная", "тёмная светлая цвет оформление ночь"),
+    (Page::Look, "Тема", "Светлая, тёмная или по времени суток", "тёмная светлая оформление ночь вечер авто"),
+    (Page::Look, "Цвет подбирать по обоям", "Или выбрать цвет вручную", "акцент цвет кнопки палитра розовый"),
+    (Page::Look, "Размер дока", "Высота панели и значков", "панель задач больше меньше крупнее"),
+    (Page::Look, "Плеер в доке", "Что играет, пауза и следующая песня", "музыка spotify трек песня"),
+    (Page::Look, "Раскладки у края экрана", "Половины, трети и четверти", "прилипание окна снап разделить экран"),
+    (Page::Look, "Игровая панель", "Win+G: нагрузка поверх игры", "оверлей игра fps процессор"),
     (Page::Look, "Обои", "Картинка рабочего стола", "фон картинка рабочий стол wallpaper"),
-    (Page::Look, "Текущие обои", "Выбрать свой файл", "фон картинка файл"),
     (Page::Display, "Разрешение", "Размер картинки на экране", "экран монитор пиксели 2k 4k"),
     (Page::Display, "Частота обновления", "Сколько раз в секунду обновляется экран", "герц гц fps плавность"),
     (Page::Display, "Масштаб, ночной свет и несколько экранов", "Окно Параметров Windows", "dpi масштаб ночной свет второй монитор"),
@@ -62,6 +66,9 @@ const INDEX: &[Entry] = &[
     (Page::Drivers, "Найти новое оборудование", "Обновить конфигурацию", "сканировать оборудование pnp"),
     (Page::Drivers, "Диспетчер устройств", "Классическое окно", "устройства драйвер devmgmt"),
     (Page::Mimi, "Свой Alt+Tab", "Возможности оболочки", "alt tab переключение окон"),
+    (Page::Mimi, "Обзор окон", "Возможности оболочки", "win tab обзор окна представление задач"),
+    (Page::Mimi, "Своё «Выполнить»", "Возможности оболочки", "win r выполнить команда run запуск"),
+    (Page::Mimi, "Плашка громкости", "Возможности оболочки", "громкость звук клавиши osd"),
     (Page::Mimi, "История буфера обмена", "Возможности оболочки", "win v буфер обмена копировать"),
     (Page::Mimi, "Снимок по Print Screen", "Возможности оболочки", "скриншот снимок экрана print screen"),
     (Page::Mimi, "Звук уведомлений", "Возможности оболочки", "уведомления звук"),
@@ -94,7 +101,6 @@ impl Settings {
     pub(super) fn title(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, sub: &str) -> f32 {
         let p = ui.p;
         let art_on = w >= 600.0 && self.sub == Sub::None && self.search.text.is_empty();
-        let reserve = if art_on { 330.0 } else { 0.0 };
         let mut ty = y;
         if self.sub != Sub::None {
             let parent = page_name(self.page);
@@ -106,33 +112,48 @@ impl Settings {
             if ui.clicked(x - 4.0, y + 4.0, pw + 8.0, 28.0) { self.go_back = true; }
             ty += 30.0;
         }
-        ui.c.text_fit(F::Extra, 26.0, x, ty + 32.0, w - reserve, p.ink, t);
-        let mut text_h = (ty - y) + 60.0;
-        if !sub.is_empty() {
-            let lines = ui.c.wrap(F::Medium, 14.0, sub, (w - reserve).min(620.0));
-            for (i, l) in lines.iter().enumerate() { ui.c.text(F::Medium, 14.0, x, ty + 58.0 + i as f32 * 20.0, p.muted, l); }
-            text_h = (ty - y) + 64.0 + lines.len() as f32 * 20.0;
+        if self.sub != Sub::None {
+            ui.c.text_fit(F::Extra, 28.0, x, ty + 34.0, w, p.ink, t);
+            let mut text_h = (ty - y) + 62.0;
+            if !sub.is_empty() {
+                let lines = ui.c.wrap(F::Medium, 14.5, sub, w.min(620.0));
+                for (i, l) in lines.iter().enumerate() { ui.c.text(F::Medium, 14.5, x, ty + 60.0 + i as f32 * 20.0, p.muted, l); }
+                text_h = (ty - y) + 68.0 + lines.len() as f32 * 20.0;
+            }
+            return text_h;
         }
-        if !art_on { return text_h; }
-        // Mimi своя на каждой странице; щелчок — подпрыгнет и ответит
+        // карточка-обложка: название страницы, Mimi выглядывает из-за верхнего края
         let img = art::get(page_pose(self.page));
-        let mh = 118.0;
+        let mh = 138.0;
         let mw = mh * img.w() as f32 / img.h() as f32;
-        let total = text_h.max(mh + 14.0);
-        let mx = x + w - mw - 6.0;
-        let bottom = y + total - 6.0;
-        let hop = ui.anim(0xB0B0 ^ self.page as u64, 0.0, 0.08);
-        let t_in = host::ease_out(ui.appear(0x7A11 ^ self.page as u64, 0.32));
-        ui.c.image(&img, mx, bottom - mh - hop + (1.0 - t_in) * 10.0, mw, mh, t_in);
-        if ui.hover(mx, bottom - mh, mw, mh) { ui.cursor(Cursor::Hand); }
-        if ui.clicked(mx, bottom - mh, mw, mh) {
-            crate::sounds::play_any("pet_click");
-            ui.anim_from(0xB0B0 ^ self.page as u64, 12.0, 12.0, 0.0);
+        let text_w = w - 52.0 - if art_on { mw + 40.0 } else { 0.0 };
+        let lines = if sub.is_empty() { Vec::new() } else { ui.c.wrap(F::Semi, 14.5, sub, text_w) };
+        let ch = (78.0 + lines.len() as f32 * 20.0).max(if art_on { 116.0 } else { 90.0 });
+        let cy = y + 22.0;
+        ui.c.rrect(x, cy, w, ch, 26.0, p.hero);
+        let th = 34.0 + if lines.is_empty() { 0.0 } else { 6.0 + lines.len() as f32 * 20.0 };
+        let t0 = cy + (ch - th) / 2.0;
+        ui.c.text_fit(F::Extra, 30.0, x + 26.0, t0 + 27.0, text_w, p.on_hero, t);
+        for (i, l) in lines.iter().enumerate() { ui.c.text(F::Semi, 14.5, x + 26.0, t0 + 54.0 + i as f32 * 20.0, p.on_hero.mix(p.hero, 0.18), l); }
+        if art_on {
+            // наведёшь на Mimi — подскажет, щёлкнешь — подпрыгнет и ответит
+            let mx = x + w - mw - 26.0;
+            let bottom = cy + ch;
+            let hop = ui.anim(0xB0B0 ^ self.page as u64, 0.0, 0.08);
+            let t_in = host::ease_out(ui.appear(0x7A11 ^ self.page as u64, 0.32));
+            ui.c.push_clip(x, cy - 40.0, w, ch + 40.0);
+            ui.c.image(&img, mx, bottom - mh - hop + (1.0 - t_in) * 24.0, mw, mh, 1.0);
+            ui.c.pop_clip();
+            let hov = ui.hover(mx, bottom - mh, mw, mh);
+            if hov { ui.cursor(Cursor::Hand); }
+            if ui.clicked(mx, bottom - mh, mw, mh) {
+                crate::sounds::play_any("pet_click");
+                ui.anim_from(0xB0B0 ^ self.page as u64, 12.0, 12.0, 0.0);
+            }
+            let k = ui.anim(0x71B0 ^ self.page as u64, if hov { 1.0 } else { 0.0 }, 0.05);
+            if k > 0.02 { bubble(ui.c, &p, mx - 240.0, cy + ch - 12.0, 236.0, mx - 24.0, tip(self.page), k); }
         }
-        let bw = 224.0;
-        let tb = host::ease_out(((ui.appear(0x71B0 ^ self.page as u64, 0.5) - 0.35) / 0.65).clamp(0.0, 1.0));
-        bubble(ui.c, &p, mx - bw - 2.0, y + 88.0, bw, mx - 40.0, tip(self.page), tb);
-        total
+        ch + 50.0
     }
 
     // -------------------------------------------------------------- поиск
@@ -205,7 +226,7 @@ impl Settings {
             let ry = y + i as f32 * ROW1;
             if i > 0 { hairline(ui, x, ry, w); }
             let hov = ui.hover(x, ry, w, ROW1);
-            if hov && !s.active { ui.c.rrect(x + 4.0, ry + 4.0, w - 8.0, ROW1 - 8.0, 10.0, p.hover); ui.cursor(Cursor::Hand); }
+            if hov && !s.active { ui.c.rrect(x + 6.0, ry + 6.0, w - 12.0, ROW1 - 12.0, 14.0, p.hover); ui.cursor(Cursor::Hand); }
             radio_mark(ui, x + 20.0, ry + 17.0, s.active);
             ui.c.text_fit(if s.active { F::Bold } else { F::Semi }, 15.0, x + 52.0, ry + 32.5, w - 80.0, p.ink, &s.name);
             if !s.active && ui.clicked(x, ry, w, ROW1) {
@@ -377,7 +398,7 @@ impl Settings {
             if i > 0 { hairline(ui, x, ry, w); }
             let on = z.id == self.zone_cur;
             let hov = ui.hover(x, ry, w, ROW1);
-            if hov && !on { ui.c.rrect(x + 4.0, ry + 4.0, w - 8.0, ROW1 - 8.0, 10.0, p.hover); ui.cursor(Cursor::Hand); }
+            if hov && !on { ui.c.rrect(x + 6.0, ry + 6.0, w - 12.0, ROW1 - 12.0, 14.0, p.hover); ui.cursor(Cursor::Hand); }
             radio_mark(ui, x + 20.0, ry + 17.0, on);
             row_text(ui, x + 32.0, ry, w - 32.0, ROW1, &z.name, "", 0.0);
             if !on && ui.clicked(x, ry, w, ROW1) { pick = Some(z.clone()); }
@@ -499,8 +520,11 @@ impl Settings {
         y += gh + 28.0;
 
         y = group_title(ui, x, y, "Возможности оболочки");
-        let feats: [(&str, &str, &str, bool); 10] = [
+        let feats: [(&str, &str, &str, bool); 13] = [
             ("Свой Alt+Tab", "Карточки окон с живыми миниатюрами вместо стандартного", "AltTab", true),
+            ("Обзор окон", "Win+Tab: все открытые окна на одном экране, с поиском", "Overview", true),
+            ("Своё «Выполнить»", "Win+R: подсказки, история и команды прямо в Mimi Terminal", "RunBox", true),
+            ("Плашка громкости", "Клавиши громкости показывают уровень звука над доком", "VolumePanel", true),
             ("История буфера обмена", "Win+V: последние тексты и картинки, закреплённое остаётся", "ClipHistory", true),
             ("Снимок по Print Screen", "Win+Shift+S работает всегда, это добавляет и Print Screen", "PrintScreenSnip", true),
             ("Виджеты на рабочем столе", "Часы, погода и заметки справа сверху", "Widgets", true),

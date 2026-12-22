@@ -211,6 +211,8 @@ fn cursor_in(h: HWND) -> bool {
 }
 
 impl View for Preview {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(hide); }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let n = self.thumbs.len();
@@ -223,9 +225,9 @@ impl View for Preview {
         let (cx, cy) = (PAD, PAD + (1.0 - a) * 8.0);
         let cw = ui.w - PAD * 2.0;
         let ch = ui.h - PAD * 2.0;
-        ui.c.shadow(cx, cy, cw, ch, 16.0, 16.0, p.shadow, ((if p.dark { 150.0 } else { 60.0 }) * a) as u8);
-        ui.c.rrect(cx, cy, cw, ch, 16.0, p.card.a((255.0 * a) as u8));
-        if p.dark { ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 16.0, 1.0, crate::gfx::Rgba(255, 255, 255, (16.0 * a) as u8)); }
+        ui.c.shadow(cx, cy, cw, ch, 22.0, 16.0, p.shadow, ((if p.dark { 150.0 } else { 60.0 }) * a) as u8);
+        ui.c.rrect(cx, cy, cw, ch, 22.0, p.card.a((255.0 * a) as u8));
+        if p.dark { ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 22.0, 1.0, crate::gfx::Rgba(255, 255, 255, (16.0 * a) as u8)); }
         let fg = super::with(|s| s.fg);
         let mut act: Option<(usize, bool)> = None;
         for (i, t) in self.thumbs.iter().enumerate() {

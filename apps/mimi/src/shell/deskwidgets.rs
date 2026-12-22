@@ -84,6 +84,8 @@ fn place(h: HWND) {
     host::place(h, wa.2 - w - (8.0 * s) as i32, wa.1 + (8.0 * s) as i32, w, hpx);
 }
 
+const MSG_REFETCH: u32 = WM_APP + 60;
+
 fn fetch(h: HWND) {
     let Some(slot) = host::with_view(h, |v| unsafe { &*(v as *mut dyn View as *mut Widgets) }.weather.clone()) else { return };
     slot.lock().unwrap().1 = true;
@@ -102,7 +104,9 @@ fn fetch(h: HWND) {
                 });
             }
         }
-        slot.lock().unwrap().1 = false;
+        let fail = { let mut g = slot.lock().unwrap(); g.1 = false; g.0.is_none() };
+        // без интернета при входе — ещё раз через минуту, а не через полчаса
+        if fail { std::thread::sleep(std::time::Duration::from_secs(60)); unsafe { PostMessageW(hw as HWND, MSG_REFETCH, 0, 0); } }
         host::redraw(hw as HWND);
     });
 }
@@ -142,9 +146,9 @@ fn russian(text: &str, k: u8) -> String {
 
 fn card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
     let p = ui.p;
-    ui.c.shadow(x, y, w, h, 18.0, 12.0, p.shadow, if p.dark { 120 } else { 40 });
-    ui.c.rrect(x, y, w, h, 18.0, p.glass);
-    ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 18.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(60, 50, 120, 22) });
+    ui.c.shadow(x, y, w, h, 24.0, 12.0, p.shadow, if p.dark { 110 } else { 50 });
+    ui.c.rrect(x, y, w, h, 24.0, p.glass);
+    if p.dark { ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 24.0, 1.0, Rgba(255, 236, 228, 22)); }
 }
 
 impl Widgets {
@@ -152,11 +156,13 @@ impl Widgets {
         let p = ui.p;
         let st = local_time();
         let h = 112.0;
-        card(ui, x, y, W, h);
-        ui.c.text(F::Extra, 46.0, x + 20.0, y + 62.0, p.ink, &format!("{:02}:{:02}", st.wHour, st.wMinute));
+        // часы — цветная карточка, остальные спокойные
+        ui.c.shadow(x, y, W, h, 24.0, 12.0, p.shadow, if p.dark { 110 } else { 50 });
+        ui.c.rrect(x, y, W, h, 24.0, p.hero);
+        ui.c.text(F::Extra, 48.0, x + 20.0, y + 63.0, p.on_hero, &format!("{:02}:{:02}", st.wHour, st.wMinute));
         let wd = WEEKDAYS[st.wDayOfWeek as usize % 7];
         let day = format!("{}{}, {} {}", wd.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), wd.chars().skip(1).collect::<String>(), st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1]);
-        ui.c.text(F::Semi, 14.0, x + 22.0, y + 90.0, p.muted, &day);
+        ui.c.text(F::Semi, 14.0, x + 22.0, y + 90.0, p.on_hero.mix(p.hero, 0.15), &day);
         // ближайший таймер или напоминание
         if let Some(r) = super::remind::list().into_iter().next() {
             let left = r.end - super::remind::now_unix();
@@ -164,7 +170,7 @@ impl Widgets {
                 let t = super::remind::fmt_left(left);
                 let tw = ui.c.text_width(F::Bold, 13.0, &t) + 38.0;
                 let bx = x + W - 18.0 - tw;
-                ui.c.rrect(bx, y + 22.0, tw, 30.0, 15.0, p.chip);
+                ui.c.rrect(bx, y + 22.0, tw, 30.0, 13.0, p.surface);
                 icon(ui.c, Ic::Clock, bx + 9.0, y + 29.0, 16.0, p.accent);
                 ui.c.text(F::Bold, 13.0, bx + 29.0, y + 42.0, p.accent, &t);
             }
@@ -197,13 +203,13 @@ impl Widgets {
         ui.c.text(F::Extra, 34.0, x + 96.0, y + 52.0, p.ink, &w.temp);
         let tw = ui.c.text_width(F::Extra, 34.0, &w.temp);
         if !w.feels.is_empty() && w.feels != w.temp {
-            ui.c.text(F::Medium, 12.5, x + 102.0 + tw, y + 50.0, p.faint, &format!("ощущается {}", w.feels));
+            ui.c.text(F::Medium, 12.5, x + 102.0 + tw, y + 50.0, p.muted, &format!("ощущается {}", w.feels));
         }
         let cond = ui.c.ellipsize(F::Semi, 14.0, &text, W - 116.0);
         ui.c.text(F::Semi, 14.0, x + 98.0, y + 74.0, p.muted, &cond);
         if !w.place.is_empty() {
             let pl = ui.c.ellipsize(F::Medium, 12.5, &w.place, W - 116.0);
-            ui.c.text(F::Medium, 12.5, x + 98.0, y + 92.0, p.faint, &pl);
+            ui.c.text(F::Medium, 12.5, x + 98.0, y + 92.0, p.muted, &pl);
         }
         h + GAP
     }
@@ -270,6 +276,8 @@ impl Widgets {
 }
 
 impl View for Widgets {
+    fn dismiss(&mut self, _hwnd: HWND) {  }
+
     fn frame(&mut self, ui: &mut Ui) {
         let (x, mut y) = (PAD, PAD);
         y += self.clock(ui, x, y) + GAP;
@@ -324,6 +332,7 @@ impl View for Widgets {
     }
 
     fn message(&mut self, _hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if msg == MSG_REFETCH { host::later(move || fetch(_hwnd)); return Some(0); }
         // всегда под окнами: при щелчке система поднимает окно — опускаем обратно
         if msg == WM_WINDOWPOSCHANGING {
             let wp = unsafe { &mut *(lp as *mut WINDOWPOS) };

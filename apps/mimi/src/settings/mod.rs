@@ -6,7 +6,8 @@ mod pages2;
 pub mod sysopts;
 
 use crate::art;
-use crate::gfx::{Pal, DARK, F, LIGHT};
+use crate::gfx::{Pal, F};
+use crate::look;
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::icons::Loader;
 use crate::sys::{audio, display, info, net, startup};
@@ -26,7 +27,7 @@ enum Sub { None, App(String), Wifi(String), Adapter(String), Zone }
 
 /// какой выпадающий список сейчас открыт
 #[derive(Clone, Copy)]
-enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel }
+enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning }
 
 const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
@@ -62,6 +63,9 @@ pub struct Settings {
     // оформление
     wall: String,
     walls: Vec<PathBuf>,
+    walls_all: bool,
+    dock_size: f32,
+    who: (String, String),
     lock_cur: String,
     avatar_img: Option<std::rc::Rc<crate::gfx::Img>>,
     // экран
@@ -138,7 +142,7 @@ pub fn run(args: &[String]) {
         }
     }
     let s = Settings {
-        hwnd: std::ptr::null_mut(), page, sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()), wall: String::new(), walls: Vec::new(), mons: Vec::new(),
+        hwnd: std::ptr::null_mut(), page, sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()), wall: String::new(), walls: Vec::new(), walls_all: false, dock_size: (crate::shell::dock::zoom() - 0.8) / 0.5, who: (user_name(), env("COMPUTERNAME")), mons: Vec::new(),
         vol: 0.5, muted: false, devs: Vec::new(), adapters: Vec::new(), wifi: Vec::new(), has_wifi: false, pw: TextEdit { password: true, ..Default::default() },
         pw_for: None, net_msg: String::new(), apps: Vec::new(), apps_q: TextEdit::default(), starts: Vec::new(), feat: Vec::new(), busy: false, info: None,
         pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), upd: Default::default(), repo_edit: TextEdit::new(&crate::sys::update::repo()), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
@@ -146,11 +150,12 @@ pub fn run(args: &[String]) {
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
         in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), dbl_test: false, voice_vol: 1.0,
     };
-    let h = host::create(Spec::app("MimiSettings", "Mimi Settings", 1060.0, 720.0), Box::new(s));
+    let h = host::create(Spec::app("MimiSettings", "Mimi Settings", 1100.0, 760.0), Box::new(s));
     host::with_view(h, |v| {
         let s = unsafe { &mut *(v as *mut dyn View as *mut Settings) };
         s.hwnd = h;
         s.ld.set_hwnd(h);
+        s.reload_persona();
         s.load(s.page);
     });
     host::set_timer(h, 1, 2500);
@@ -179,14 +184,9 @@ pub fn apply_theme(dark: bool) {
     reg_set_dword(HKCU, pz, "AppsUseLightTheme", if dark { 0 } else { 1 });
     reg_set_dword(HKCU, pz, "SystemUsesLightTheme", if dark { 0 } else { 1 });
     reg_set_str(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Themes", "CurrentTheme", &windir().join(format!(r"resources\Themes\mimios_{}.theme", if dark { "dark" } else { "light" })).to_string_lossy());
-    reg_set_dword(HKCU, r"Software\Microsoft\Windows\DWM", "ColorizationColor", if dark { 0xC4E86A92 } else { 0xC45C54E6 });
-    reg_set_dword(HKCU, r"Software\Microsoft\Windows\DWM", "AccentColor", if dark { 0xFF926AE8 } else { 0xFFE6545C });
     set_setting("Theme", if dark { "dark" } else { "light" });
-    unsafe {
-        let s = wide("ImmersiveColorSet");
-        let mut r = 0usize;
-        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, s.as_ptr() as isize, SMTO_ABORTIFHUNG, 500, &mut r);
-    }
+    crate::look::windows_accent();
+    crate::look::tell_windows();
     broadcast_theme();
 }
 
@@ -256,16 +256,6 @@ fn run_uninstall(s: &str) {
     shell_open(&exe, if args.is_empty() { None } else { Some(&args) }, None, None);
 }
 
-fn mini_preview(c: &mut crate::gfx::Canvas, p: &Pal, x: f32, y: f32, w: f32, h: f32) {
-    c.rrect(x, y, w, h, 10.0, p.bg);
-    c.rrect(x + 10.0, y + 10.0, w * 0.28, h - 20.0, 7.0, p.surface);
-    c.rrect(x + w * 0.28 + 18.0, y + 10.0, w * 0.72 - 28.0, h * 0.45, 7.0, p.surface);
-    c.rrect(x + w * 0.28 + 18.0, y + h * 0.45 + 18.0, (w * 0.72 - 28.0) * 0.5, h * 0.55 - 28.0, 7.0, p.accent);
-    c.rrect(x + w * 0.28 + 18.0 + (w * 0.72 - 28.0) * 0.56, y + h * 0.45 + 18.0, (w * 0.72 - 28.0) * 0.44, h * 0.55 - 28.0, 7.0, p.voice);
-    c.rrect(x + 18.0, y + 20.0, w * 0.28 - 16.0, 7.0, 3.5, p.ink.a(150));
-    c.rrect(x + 18.0, y + 34.0, w * 0.28 - 28.0, 7.0, 3.5, p.muted.a(150));
-}
-
 /// классические окна Windows в разделе «Дополнительно»
 const ADVANCED: &[(&str, &[(&str, &str, &str)])] = &[
     ("Windows", &[
@@ -294,7 +284,7 @@ const ADVANCED: &[(&str, &[(&str, &str, &str)])] = &[
 ];
 
 /// ширина боковой панели
-const SIDE: f32 = 248.0;
+const SIDE: f32 = 260.0;
 /// высота строки с пояснением и без
 const ROW: f32 = 68.0;
 const ROW1: f32 = 54.0;
@@ -376,37 +366,10 @@ impl Settings {
 
     fn page_look(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
-        y += self.title(ui, x, y, w, "Оформление", "Тема окон и обои рабочего стола.");
-        y = group_title(ui, x, y, "Тема");
-        let pw = ((w - 60.0) / 2.0).min(240.0);
-        let ph = (pw * 0.56).round();
-        group(ui, x, y, w, ph + 76.0);
-        let dark = theme_dark();
-        for (i, (pal, name)) in [(&LIGHT, "Светлая"), (&DARK, "Тёмная")].iter().enumerate() {
-            let tx = x + 20.0 + i as f32 * (pw + 20.0);
-            let ty = y + 20.0;
-            let on = (i == 1) == dark;
-            let hov = ui.hover(tx, ty, pw, ph + 40.0);
-            if hov && !on { ui.cursor(Cursor::Hand); }
-            mini_preview(ui.c, pal, tx, ty, pw, ph);
-            let ring = ui.anim(idn("theme_ring", i), if on { 1.0 } else { 0.0 }, 0.05);
-            if ring > 0.01 { ui.c.rrect_stroke(tx - 3.0, ty - 3.0, pw + 6.0, ph + 6.0, 13.0, 2.0, p.accent.a((255.0 * ring) as u8)); }
-            else if hov { ui.c.rrect_stroke(tx - 3.0, ty - 3.0, pw + 6.0, ph + 6.0, 13.0, 1.0, p.faint); }
-            radio_mark(ui, tx, ty + ph + 14.0, on);
-            ui.c.text(if on { F::Bold } else { F::Semi }, 14.5, tx + 28.0, ty + ph + 29.0, p.ink, name);
-            if ui.clicked(tx, ty, pw, ph + 40.0) && !on { apply_theme(i == 1); host::set_dark(i == 1); host::later(host::redraw_all); }
-        }
-        y += ph + 76.0 + 28.0;
-
+        y += self.title(ui, x, y, w, "Оформление", "Обои, цвет и всё, что видно каждый день.");
+        let by = y - 4.0;
         y = group_title(ui, x, y, "Обои");
-        let cols = ((w - 40.0 + 12.0) / 168.0).floor().max(2.0) as usize;
-        let tw = (w - 40.0 - (cols - 1) as f32 * 12.0) / cols as f32;
-        let th = (tw * 9.0 / 16.0).round();
-        let rows = self.walls.len().div_ceil(cols);
-        let gh = ROW + rows as f32 * (th + 12.0) + 8.0;
-        group(ui, x, y, w, gh);
-        row_text(ui, x, y, w, ROW, "Текущие обои", &file_name(&self.wall), 180.0);
-        if button(ui, x + w - 176.0, y + 15.0, 156.0, 38.0, "Выбрать файл…", Btn::Outline) {
+        if button(ui, x + w - 140.0, by, 140.0, 36.0, "Свой файл…", Btn::Soft) {
             let h = self.hwnd;
             host::later(move || {
                 if let Some(f) = crate::dialogs::pick_file(h, "Обои рабочего стола", "Изображения", "*.jpg;*.jpeg;*.png;*.bmp;*.webp") {
@@ -416,33 +379,132 @@ impl Settings {
                 }
             });
         }
-        let gy = y + ROW;
-        for (i, wp) in self.walls.clone().iter().enumerate() {
-            let tx = x + 20.0 + (i % cols) as f32 * (tw + 12.0);
-            let ty = gy + (i / cols) as f32 * (th + 12.0);
+        y += 10.0;
+        // выбранные обои первыми, под ними остальные; лишние ряды прячутся за «Показать все»
+        let gap = 12.0;
+        let cols = ((w + gap) / 212.0).floor().max(2.0) as usize;
+        let tw = (w - (cols - 1) as f32 * gap) / cols as f32;
+        let th = (tw * 9.0 / 16.0).round();
+        let mut walls = self.walls.clone();
+        if !walls.iter().any(|q| q.to_string_lossy().eq_ignore_ascii_case(&self.wall)) && file_exists(&self.wall) { walls.insert(0, PathBuf::from(&self.wall)); }
+        let total = walls.len();
+        if !self.walls_all {
+            if let Some(i) = walls.iter().position(|q| q.to_string_lossy().eq_ignore_ascii_case(&self.wall)) { if i >= cols * 2 { let q = walls.remove(i); walls.insert(0, q); } }
+            walls.truncate(cols * 2);
+        }
+        for (i, wp) in walls.iter().enumerate() {
+            let tx = x + (i % cols) as f32 * (tw + gap);
+            let ty = y + (i / cols) as f32 * (th + gap);
             if ty > ui.h + 50.0 || ty + th < -50.0 { continue; }
             let on = wp.to_string_lossy().eq_ignore_ascii_case(&self.wall);
             let hov = ui.hover(tx, ty, tw, th);
-            ui.c.rrect(tx, ty, tw, th, 10.0, p.chip);
-            let px = ((tw * ui.c.s) as u32).next_power_of_two().clamp(128, 256);
-            if let Some(img) = self.ld.get(&wp.to_string_lossy(), px, true) {
-                ui.c.push_clip(tx, ty, tw, th);
-                let k = (tw / img.w() as f32).max(th / img.h() as f32);
-                let (dw, dh) = (img.w() as f32 * k, img.h() as f32 * k);
-                ui.c.image(&img, tx + (tw - dw) / 2.0, ty + (th - dh) / 2.0, dw, dh, 1.0);
-                ui.c.pop_clip();
+            let px = ((tw * ui.c.s) as u32).next_power_of_two().clamp(256, 512);
+            match self.ld.get(&wp.to_string_lossy(), px, true) {
+                Some(img) => ui.c.image_round(&img, tx, ty, tw, th, 16.0),
+                None => ui.c.rrect(tx, ty, tw, th, 16.0, p.press),
             }
             if on {
-                ui.c.rrect_stroke(tx - 3.0, ty - 3.0, tw + 6.0, th + 6.0, 13.0, 2.0, p.accent);
-                ui.c.circle(tx + tw - 14.0, ty + 14.0, 10.0, p.accent);
-                icon(ui.c, Ic::Check, tx + tw - 22.0, ty + 6.0, 16.0, p.on_accent);
+                ui.c.rrect_stroke(tx - 4.0, ty - 4.0, tw + 8.0, th + 8.0, 20.0, 3.0, p.accent);
             } else if hov {
-                ui.c.rrect_stroke(tx - 3.0, ty - 3.0, tw + 6.0, th + 6.0, 13.0, 1.0, p.faint);
+                ui.c.rrect_stroke(tx - 3.0, ty - 3.0, tw + 6.0, th + 6.0, 19.0, 2.0, p.faint);
                 ui.cursor(Cursor::Hand);
             }
             if ui.clicked(tx, ty, tw, th) && !on { set_wallpaper(&wp.to_string_lossy()); self.wall = current_wallpaper(); }
         }
-        y += gh + 28.0;
+        y += walls.len().div_ceil(cols) as f32 * (th + gap);
+        if total > cols * 2 {
+            let t = if self.walls_all { "Свернуть".to_string() } else { format!("Показать все: {total}") };
+            let bw = ui.c.text_width(F::Bold, 13.5, &t) + 36.0;
+            if button(ui, x, y + 2.0, bw, 36.0, &t, Btn::Soft) { self.walls_all = !self.walls_all; }
+            y += 42.0;
+        }
+        y += 24.0;
+
+        // цвет и тема
+        y = group_title(ui, x, y, "Цвет и тема");
+        let auto_color = look::from_wallpaper();
+        let mode = look::mode();
+        let rows = 2 + !auto_color as usize + (mode == look::Mode::Auto) as usize;
+        group(ui, x, y, w, ROW * rows as f32);
+        let mut ry = y;
+        row_text(ui, x, ry, w, ROW, "Цвет подбирать по обоям", "Кнопки, графики и отметки меняются вместе с картинкой", 90.0);
+        if toggle(ui, x + w - 64.0, ry + 22.0, auto_color) {
+            if auto_color { look::set_custom(look::accent()); } else { look::set_from_wallpaper(); }
+            host::set_dark(theme_dark());
+        }
+        ry += ROW;
+        if !auto_color {
+            hairline(ui, x, ry, w);
+            let cur = look::accent();
+            let n = look::SWATCHES.len() as f32;
+            let name = look::SWATCHES.iter().find(|s| s.1 == cur).map(|s| s.0).unwrap_or("Взят с обоев");
+            row_text(ui, x, ry, w, ROW, "Свой цвет", name, n * 44.0 + 10.0);
+            for (i, (_, c)) in look::SWATCHES.iter().enumerate() {
+                let cx = x + w - 20.0 - (n - i as f32) * 44.0 + 24.0;
+                let cy = ry + ROW / 2.0;
+                let on = *c == cur;
+                let hov = ui.hover(cx - 20.0, cy - 20.0, 40.0, 40.0);
+                if on || hov { ui.c.ring(cx, cy, 18.0, 2.5, if on { p.ink } else { p.off }); }
+                ui.c.circle(cx, cy, 13.0, look::tone(*c, if p.dark { 0.74 } else { 0.575 }, 0.08, if p.dark { 0.14 } else { 0.17 }));
+                if hov { ui.cursor(Cursor::Hand); }
+                if ui.clicked(cx - 20.0, cy - 20.0, 40.0, 40.0) && !on { look::set_custom(*c); host::set_dark(theme_dark()); }
+            }
+            ry += ROW;
+        }
+        hairline(ui, x, ry, w);
+        let segs = ["По времени суток", "Светлая", "Тёмная"];
+        let sw = segs.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).sum::<f32>() + 8.0;
+        let cur = match mode { look::Mode::Auto => 0, look::Mode::Light => 1, look::Mode::Dark => 2 };
+        row_text(ui, x, ry, w, ROW, "Тема", ["Днём светлая, вечером тёмная", "Светлая весь день", "Тёмная весь день"][cur], sw + 20.0);
+        if let Some(i) = segmented(ui, x + w - 20.0 - sw, ry + 16.0, &segs, cur) {
+            look::set_mode([look::Mode::Auto, look::Mode::Light, look::Mode::Dark][i]);
+            host::set_dark(theme_dark());
+            host::later(host::redraw_all);
+        }
+        ry += ROW;
+        if mode == look::Mode::Auto {
+            hairline(ui, x, ry, w);
+            let (e, m) = look::hours();
+            row_text(ui, x, ry, w, ROW, "Когда темнеет и светлеет", "Переключится сама, даже если окна открыты", 270.0);
+            for (k, (t, x0)) in [(format!("{e}:00"), x + w - 256.0), (format!("{m}:00"), x + w - 122.0)].into_iter().enumerate() {
+                icon(ui.c, if k == 0 { Ic::Moon } else { Ic::Sun }, x0 - 24.0, ry + 25.0, 18.0, p.muted);
+                if select(ui, x0, ry + 15.0, 92.0, &t) {
+                    self.menu_for = if k == 0 { MenuFor::Evening } else { MenuFor::Morning };
+                    let from = if k == 0 { 15 } else { 4 };
+                    let items = (from..from + 9).map(|h| MenuItem::new(&format!("{h}:00"), None)).collect();
+                    self.menu.show(x0, ry + 57.0, items, 40 + k);
+                }
+            }
+            ry += ROW;
+        }
+        y = ry + 28.0;
+
+        // док и окна
+        y = group_title(ui, x, y, "Док и окна");
+        group(ui, x, y, w, ROW * 4.0);
+        let sw = (w * 0.34).min(240.0);
+        row_text(ui, x, y, w, ROW, "Размер дока", "Высота панели и значков", sw + 80.0);
+        let was = ui.inp.active == 0x7D0C;
+        slider(ui, 0x7D0C, x + w - sw - 76.0, y + 22.0, sw, &mut self.dock_size);
+        let pct = ((80.0 + self.dock_size * 50.0) / 5.0).round() * 5.0;
+        if was && ui.inp.released { set_setting("DockSize", &format!("{pct:.0}")); broadcast_settings(); }
+        ui.c.text_right(F::Bold, 14.0, x + w - 20.0, y + 39.0, p.ink, &format!("{pct:.0}%"));
+        for (i, (t, d, key)) in [
+            ("Плеер в доке", "Что играет, пауза и следующая песня", "DockMedia"),
+            ("Раскладки у края экрана", "Поднесите окно к краю, и Mimi предложит, куда его поставить", "SnapLayouts"),
+            ("Игровая панель", "Win+G: нагрузка, громкость и снимок экрана поверх игры", "GamePanel"),
+        ].iter().enumerate() {
+            let ry = y + ROW * (i + 1) as f32;
+            hairline(ui, x, ry, w);
+            row_text(ui, x, ry, w, ROW, t, d, 90.0);
+            let on = flag(key, true);
+            if toggle(ui, x + w - 64.0, ry + 22.0, on) {
+                set_flag(key, !on);
+                if *key == "SnapLayouts" { crate::shell::snap::native(on); }
+                broadcast_settings();
+            }
+        }
+        y += ROW * 4.0 + 28.0;
         y = self.rotate_group(ui, x, y, w);
         self.persona_group(ui, x, y, w)
     }
@@ -506,13 +568,9 @@ impl Settings {
         group(ui, x, y, w, rh * 2.0 + ROW);
         // экран блокировки: превью 16:9
         let (pw, ph) = (112.0, 63.0);
-        ui.c.rrect(x + 20.0, y + (rh - ph) / 2.0, pw, ph, 10.0, p.chip);
-        if let Some(img) = self.ld.get(&self.lock_cur, 256, true) {
-            ui.c.push_clip(x + 20.0, y + (rh - ph) / 2.0, pw, ph);
-            let k = (pw / img.w() as f32).max(ph / img.h() as f32);
-            let (dw, dh) = (img.w() as f32 * k, img.h() as f32 * k);
-            ui.c.image(&img, x + 20.0 + (pw - dw) / 2.0, y + (rh - ph) / 2.0 + (ph - dh) / 2.0, dw, dh, 1.0);
-            ui.c.pop_clip();
+        match self.ld.get(&self.lock_cur, 256, true) {
+            Some(img) => ui.c.image_round(&img, x + 20.0, y + (rh - ph) / 2.0, pw, ph, 13.0),
+            None => ui.c.rrect(x + 20.0, y + (rh - ph) / 2.0, pw, ph, 13.0, p.press),
         }
         let lock_kind = if self.lock_cur.eq_ignore_ascii_case(persona::LOCK_DEFAULT) { 0 } else if setting("LockChoice").as_deref() == Some("wallpaper") { 1 } else { 2 };
         let segs = ["Mimi", "Как обои", "Своя…"];
@@ -539,14 +597,7 @@ impl Settings {
         let ay = y + rh;
         let r = 30.0;
         let (acx, acy) = (x + 20.0 + pw / 2.0, ay + rh / 2.0);
-        ui.c.circle(acx, acy, r + 2.0, p.line);
-        if let Some(img) = self.avatar_img.clone() {
-            ui.c.push_clip(acx - r, acy - r, r * 2.0, r * 2.0);
-            ui.c.image(&img, acx - r, acy - r, r * 2.0, r * 2.0, 1.0);
-            ui.c.pop_clip();
-            // скруглить углы квадратной картинки кольцом цвета группы
-            ui.c.ring(acx, acy, r + 7.0, 14.0, p.surface);
-        }
+        if let Some(img) = self.avatar_img.clone() { ui.c.image_round(&img, acx - r, acy - r, r * 2.0, r * 2.0, r); } else { ui.c.circle(acx, acy, r, p.press); }
         let av_kind = match setting("AvatarChoice").as_deref() { Some("mimi") => 1, Some("custom") => 2, _ => 0 };
         let segs = ["Astolfo", "Mimi", "Своя…"];
         let segw = segs.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).sum::<f32>() + 8.0;
@@ -600,6 +651,7 @@ impl Settings {
                     let it = MenuItem::new(&format!("{rw} × {rh}"), if *rw == m.cur.w && *rh == m.cur.h { Some(Ic::Check) } else { None });
                     if *rw == m.modes.iter().map(|md| md.w).max().unwrap_or(0) && *rh == m.modes.iter().filter(|md| md.w == *rw).map(|md| md.h).max().unwrap_or(0) { it.hint("наибольшее") } else { it }
                 }).collect();
+                self.menu_for = MenuFor::Modes;
                 self.menu.show(x + w - 236.0, y + 50.0, items, 1);
             }
             hairline(ui, x, y + ROW1, w);
@@ -610,6 +662,7 @@ impl Settings {
                 rates.dedup();
                 self.menu_modes = rates.iter().map(|hz| (m.device.clone(), display::Mode { w: m.cur.w, h: m.cur.h, hz: *hz })).collect();
                 let items = rates.iter().map(|hz| MenuItem::new(&format!("{hz} Гц"), if *hz == m.cur.hz { Some(Ic::Check) } else { None })).collect();
+                self.menu_for = MenuFor::Modes;
                 self.menu.show(x + w - 236.0, y + ROW1 + 50.0, items, 1);
             }
             y += ROW1 * 2.0 + 28.0;
@@ -641,7 +694,7 @@ impl Settings {
             let ry = y + i as f32 * ROW1;
             if i > 0 { hairline(ui, x, ry, w); }
             let hov = ui.hover(x, ry, w, ROW1);
-            if hov && !d.default { ui.c.rrect(x + 4.0, ry + 4.0, w - 8.0, ROW1 - 8.0, 10.0, p.hover); ui.cursor(Cursor::Hand); }
+            if hov && !d.default { ui.c.rrect(x + 6.0, ry + 6.0, w - 12.0, ROW1 - 12.0, 14.0, p.hover); ui.cursor(Cursor::Hand); }
             radio_mark(ui, x + 20.0, ry + 17.0, d.default);
             ui.c.text_fit(if d.default { F::Bold } else { F::Semi }, 15.0, x + 52.0, ry + 32.5, w - 80.0, p.ink, &d.name);
             if !d.default && ui.clicked(x, ry, w, ROW1) { audio::set_default(&d.id); self.devs = audio::devices(); }
@@ -669,7 +722,7 @@ impl Settings {
             if a.speed > 0 { det.push(format!("{} Мбит/с", a.speed / 1_000_000)); }
             let hov = ui.hover(x, ry, w, ROW);
             let k = ui.anim(idn("ad_row", i), if hov { 1.0 } else { 0.0 }, 0.04);
-            if k > 0.01 { ui.c.rrect(x + 4.0, ry + 4.0, w - 8.0, ROW - 8.0, 10.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
+            if k > 0.01 { ui.c.rrect(x + 6.0, ry + 6.0, w - 12.0, ROW - 12.0, 16.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
             if hov { ui.cursor(Cursor::Hand); }
             row_text(ui, x, ry, w, ROW, &a.name, &det.join(", "), 220.0);
             let (st, col) = if a.up { (if a.gateway { "В интернете" } else { "Подключено" }, p.ok) } else { ("Не подключено", p.muted) };
@@ -744,7 +797,7 @@ impl Settings {
             if i > 0 { hairline(ui, x + 44.0, ry, w - 44.0); }
             let hov = ui.hover(x, ry, w, ROW);
             let k = ui.anim(idn("app_row", i), if hov { 1.0 } else { 0.0 }, 0.04);
-            if k > 0.01 { ui.c.rrect(x + 4.0, ry + 4.0, w - 8.0, ROW - 8.0, 10.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
+            if k > 0.01 { ui.c.rrect(x + 6.0, ry + 6.0, w - 12.0, ROW - 12.0, 16.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
             if hov { ui.cursor(Cursor::Hand); }
             let ic = if !a.icon.is_empty() && file_exists(&a.icon) { crate::shell::apps::IconSrc::Shell(a.icon.clone()) } else { crate::shell::apps::IconSrc::Glyph(Ic::Apps) };
             crate::shell::apps::draw_icon(ui.c, &mut self.ld, &ic, &a.name, x + 18.0, ry + 18.0, 32.0, &p);
@@ -768,7 +821,7 @@ impl Settings {
             let ry = y + i as f32 * ROW;
             if i > 0 { hairline(ui, x + 44.0, ry, w - 44.0); }
             let locked = it.name == "MimiShell";
-            let ic = if it.exe.to_lowercase().ends_with(".exe") && file_exists(&it.exe) { crate::shell::apps::IconSrc::Shell(it.exe.clone()) } else { crate::shell::apps::IconSrc::Glyph(Ic::Rocket) };
+            let ic = if !locked && it.exe.to_lowercase().ends_with(".exe") && file_exists(&it.exe) { crate::shell::apps::IconSrc::Shell(it.exe.clone()) } else { crate::shell::apps::IconSrc::Glyph(Ic::Rocket) };
             crate::shell::apps::draw_icon(ui.c, &mut self.ld, &ic, &it.name, x + 18.0, ry + 18.0, 32.0, &p);
             let title = if locked { "Оболочка MimiOS".to_string() } else { it.name.clone() };
             let src = match it.src { startup::Src::UserRun | startup::Src::UserFolder => "Для этого пользователя", _ => "Для всех пользователей" };
@@ -849,7 +902,7 @@ impl Settings {
         let rows = [
             ("Система", format!("{} {}, сборка {}", inf.product, inf.version, inf.build)),
             ("Процессор", inf.cpu.clone()),
-            ("Ядра", format!("{} ядер, {} потоков", inf.cores, inf.threads)),
+            ("Ядра", format!("{}, {}", plural(inf.cores as usize, "ядро", "ядра", "ядер"), plural(inf.threads as usize, "поток", "потока", "потоков"))),
             ("Память", fmt_size(inf.ram)),
             ("Видеокарта", inf.gpus.join(", ")),
             ("Работает без перерыва", info::fmt_uptime(inf.uptime_s)),
@@ -1073,36 +1126,40 @@ fn radio_mark(ui: &mut Ui, x: f32, y: f32, on: bool) {
 impl Settings {
     /// боковая панель: название, поиск, разделы со скользящей подложкой
     fn sidebar(&mut self, ui: &mut Ui) {
-        let p = ui.p;
-        ui.c.text(F::Extra, 20.0, 28.0, 38.0, p.ink, "Настройки");
-        let r = edit(ui, 0x5EA4, &mut self.search, 14.0, 56.0, SIDE - 28.0, 38.0, "Найти настройку", Some(Ic::Search));
+        let base = ui.p;
+        let p = base.on_cocoa();
+        ui.p = p;
+        ui.c.rect(0.0, 0.0, SIDE, ui.h, p.side);
+        ui.caption(0.0, 0.0, SIDE, 74.0);
+        match self.avatar_img.clone() {
+            Some(img) => ui.c.image_round(&img, 20.0, 20.0, 46.0, 46.0, 23.0),
+            None => ui.c.image(&art::get(art::Pose::Head), 20.0, 20.0, 46.0, 46.0, 1.0),
+        }
+        ui.c.text_fit(F::Extra, 16.5, 78.0, 40.0, SIDE - 92.0, p.ink, &self.who.0);
+        ui.c.text_fit(F::Semi, 13.0, 78.0, 59.0, SIDE - 92.0, p.muted, &self.who.1);
+        let r = edit(ui, 0x5EA4, &mut self.search, 14.0, 84.0, SIDE - 28.0, 42.0, "Найти настройку", Some(Ic::Search));
         // Esc в пустом поиске — назад с подстраницы
         if r.cancel { if self.search.text.is_empty() && self.sub != Sub::None { self.go_back = true; } self.search.set(""); ui.inp.focus = 0; }
         if r.changed { self.sc.reset(); }
-        let (sx, sw, ih, step) = (14.0, SIDE - 28.0, 38.0, 40.0);
-        let top = 106.0;
+        let (sx, sw, ih, step) = (14.0, SIDE - 28.0, 42.0, 45.0);
+        let top = 136.0;
         let off = scroll_begin(ui, 0x51DD, &mut self.side_sc, 0.0, top, SIDE, ui.h - top);
         let y0 = top + 4.0 - off;
         let searching = !self.search.text.trim().is_empty();
         let sel = PAGES.iter().position(|pg| pg.0 == self.page).unwrap_or(0);
         // подложка выбранного раздела едет к нему (~200 мс); во время поиска её нет
         let ty = ui.anim(0x51DE, sel as f32 * step, 0.06) + y0;
-        if !searching {
-            if p.dark { ui.c.rrect(sx, ty, sw, ih, 10.0, p.hover); } else {
-                ui.c.shadow(sx, ty, sw, ih, 10.0, 6.0, p.shadow, 18);
-                ui.c.rrect(sx, ty, sw, ih, 10.0, p.surface);
-            }
-        }
+        if !searching { ui.c.rrect(sx, ty, sw, ih, 13.0, p.glow); }
         let mut pick = None;
         for (i, (pg, name, ic, _)) in PAGES.iter().enumerate() {
             let y = y0 + i as f32 * step;
             let on = self.page == *pg && !searching;
             let hov = ui.hover(sx, y, sw, ih) && ui.inside(0.0, top, SIDE, ui.h - top);
             let k = ui.anim(idn("nav_hov", i), if hov && !on { 1.0 } else { 0.0 }, 0.04);
-            if k > 0.01 { ui.c.rrect(sx, y, sw, ih, 10.0, p.ink.a(((if p.dark { 14.0 } else { 9.0 }) * k) as u8)); }
+            if k > 0.01 { ui.c.rrect(sx, y, sw, ih, 13.0, p.side_in.a((255.0 * k) as u8)); }
             if hov && !on { ui.cursor(Cursor::Hand); }
-            icon(ui.c, *ic, sx + 14.0 + k * 2.0, y + 9.0, 20.0, if on { p.accent } else { p.muted });
-            ui.c.text(if on { F::Bold } else { F::Semi }, 14.5, sx + 46.0 + k * 2.0, y + 24.5, p.ink, name);
+            icon(ui.c, *ic, sx + 14.0, y + 11.0, 20.0, if on { p.on_accent } else { p.muted });
+            ui.c.text(if on { F::Extra } else { F::Bold }, 14.5, sx + 46.0, y + 26.5, if on { p.on_accent } else { p.ink }, name);
             if ui.clicked(sx, y, sw, ih) && (!on || self.sub != Sub::None) { pick = Some(*pg); }
         }
         scroll_end(ui, 0x51DD, &mut self.side_sc, 0.0, top, SIDE, ui.h - top, PAGES.len() as f32 * step + 16.0);
@@ -1120,6 +1177,7 @@ impl Settings {
             let ny = sel_y(PAGES.iter().position(|e| e.0 == pg).unwrap_or(0), step);
             self.side_sc.reveal(ny, ny + ih + 8.0);
         }
+        ui.p = base;
     }
 }
 
@@ -1129,7 +1187,7 @@ impl View for Settings {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         ui.c.clear(p.bg);
-        chrome(ui, 0.0);
+        chrome(ui, SIDE);
         self.sidebar(ui);
         // страница: появляется с небольшим подъёмом (~200 мс) при каждой смене раздела
         let (cx, cy, cw, ch) = (SIDE, 48.0, ui.w - SIDE, ui.h - 48.0);
@@ -1169,7 +1227,7 @@ impl View for Settings {
         let age = (host::now() - self.shown_at) as f32;
         if age < 1.0 && !host::reduced_motion() {
             for (gx, gy, gw, gh, i) in groups_drawn() {
-                let k = host::ease_out(((age - 0.06 - i as f32 * 0.045) / 0.24).clamp(0.0, 1.0));
+                let k = host::ease_out(((age - 0.02 - i as f32 * 0.045) / 0.24).clamp(0.0, 1.0));
                 if k < 1.0 { ui.c.rect(gx, gy, gw, gh, p.bg.a(((1.0 - k) * 255.0) as u8)); ui.animate(); }
             }
         }
@@ -1190,6 +1248,8 @@ impl View for Settings {
                 MenuFor::Timeout(sub, set, bat) => { if let Some(t) = sysopts::TIMEOUTS.get(i) { sysopts::write(&sub, &set, bat, t.0); } }
                 MenuFor::Button(set) => { sysopts::write(&sysopts::SUB_BUTTONS, &set, false, i as u32); if sysopts::has_battery() { sysopts::write(&sysopts::SUB_BUTTONS, &set, true, i as u32); } }
                 MenuFor::Wheel => { if let Some(v) = self.menu_vals.get(i) { sysopts::set_wheel_lines(*v); } }
+                MenuFor::Evening => { set_setting("ThemeEvening", &format!("{}", i + 15)); look::set_mode(look::Mode::Auto); }
+                MenuFor::Morning => { set_setting("ThemeMorning", &format!("{}", i + 4)); look::set_mode(look::Mode::Auto); }
                 MenuFor::Modes => {}
             }
             if !matches!(self.menu_for, MenuFor::Modes) { self.menu_for = MenuFor::Modes; } else
@@ -1244,6 +1304,12 @@ impl View for Settings {
             }
         }
         None
+    }
+
+    fn closing(&mut self, _hwnd: HWND) -> bool {
+        // закрыли, не подтвердив разрешение, — вернуть прежнее
+        if let Modal::KeepMode { device, old, .. } = &self.modal { display::set_mode(device, *old); }
+        true
     }
 
     fn min_size(&self) -> (f32, f32) { (820.0, 520.0) }

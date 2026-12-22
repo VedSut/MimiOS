@@ -103,8 +103,26 @@ pub fn json_strings(json: &str, key: &str) -> Vec<String> {
         let Some(t) = t.strip_prefix('"') else { continue };
         let mut s = String::new();
         let mut esc = false;
-        for c in t.chars() {
-            if esc { s.push(match c { 'n' => '\n', 't' => '\t', c => c }); esc = false; }
+        let mut it = t.chars();
+        let mut high = 0u32;
+        while let Some(c) = it.next() {
+            if esc {
+                esc = false;
+                match c {
+                    'n' => s.push('\n'),
+                    't' => s.push('\t'),
+                    'r' | 'b' | 'f' => {}
+                    'u' => {
+                        let hex: String = it.by_ref().take(4).collect();
+                        let u = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
+                        if (0xD800..0xDC00).contains(&u) { high = u; continue; }
+                        let u = if (0xDC00..0xE000).contains(&u) && high != 0 { 0x10000 + ((high - 0xD800) << 10) + (u - 0xDC00) } else { u };
+                        high = 0;
+                        s.push(char::from_u32(u).unwrap_or('\u{FFFD}'));
+                    }
+                    c => s.push(c),
+                }
+            }
             else if c == '\\' { esc = true; }
             else if c == '"' { break; }
             else { s.push(c); }

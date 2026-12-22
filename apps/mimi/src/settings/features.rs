@@ -6,6 +6,7 @@ pub struct Feature { pub id: &'static str, pub title: &'static str, pub desc: &'
 
 /// (служба, исходный тип запуска, если в services_default.txt её нет)
 pub const ALL: &[Feature] = &[
+    Feature { id: "greet", title: "Экраны входа и блокировки от Mimi", desc: "Приветствие, часы на блокировке, выход из системы и меню Ctrl+Alt+Del. Пароль по-прежнему спрашивает Windows.", svcs: &[(crate::greet::SERVICE, 2)] },
     Feature { id: "print", title: "Печать", desc: "Принтеры и очередь печати. Нужна, чтобы печатать или сохранять в PDF.", svcs: &[("Spooler", 2), ("PrintNotify", 3), ("PrintWorkflowUserSvc", 3)] },
     Feature { id: "scan", title: "Сканеры и камеры", desc: "Загрузка снимков со сканеров и фотоаппаратов.", svcs: &[("StiSvc", 3)] },
     Feature { id: "notify", title: "Уведомления Windows", desc: "Всплывающие уведомления программ и центр уведомлений.", svcs: &[("WpnService", 2), ("WpnUserService", 2)] },
@@ -124,6 +125,7 @@ pub fn admin_apply(id: &str, on: bool) {
         "share" => {
             let _ = run_capture("netsh.exe", &["advfirewall", "firewall", "set", "rule", "group=@FirewallAPI.dll,-28502", "new", &format!("enable={}", if on { "yes" } else { "no" })]);
         }
+        "greet" => { crate::greet::admin_set(on); }
         _ => {}
     }
 }

@@ -7,6 +7,8 @@ use std::time::Instant;
 use tiny_skia::Pixmap;
 
 use crate::gfx::*;
+use crate::puppet::{Input, Kind, Life, Puppet};
+use crate::screens::{Cmd, Mon};
 use crate::sys::{self, Disk, Driver, LoadState, Progress, Shared};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -19,8 +21,10 @@ pub enum Screen { Welcome, Drivers, Disk, Account, Apps, Look, Confirm, Installi
 pub enum Act {
     Next, Back, Sound, AddDriver, Driver(usize), Disk(usize), Refresh, Field(usize),
     Install, Reboot, Cmd, Retry, Close, Layout,
-    App(usize), Theme(bool), Wall(usize), Avatar(usize), Rotate,
+    App(usize), Theme(u8), Wall(usize), Avatar(usize), Rotate,
     Repair, RShell, RReset, RRescue,
+    /// окно выбора экрана: открыть, выбрать экран, разрешение, найти ещё, закрыть; оставить или вернуть разрешение
+    Screens, Mon(usize), Res(usize), FindMon, ScreensOk, KeepRes, UndoRes,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,36 +124,34 @@ impl Thumbs {
 const WALL_H: f32 = 52.0;
 const AVA: f32 = 40.0;
 
-pub struct Images {
-    src: [Option<Pixmap>; 4],
-    scaled: [Option<Pixmap>; 4],
-    scaled_for: f32,
-}
+/// живая Mimi: по кукле на каждое лицо
+pub struct Images { dolls: Vec<Puppet>, life: Life, last: Option<Face>, at: Instant, changed: Instant }
 
 impl Images {
     pub fn load() -> Self {
-        let dec = |b: &[u8]| Pixmap::decode_png(b).ok();
-        Images {
-            src: [
-                dec(include_bytes!("../assets/img/mimi_hello.png")),
-                dec(include_bytes!("../assets/img/mimi_oops.png")),
-                dec(include_bytes!("../assets/img/mimi_work.png")),
-                dec(include_bytes!("../assets/img/mimi_happy.png")),
-            ],
-            scaled: [None, None, None, None],
-            scaled_for: 0.0,
-        }
+        let art: [(Kind, &[u8]); 4] = [
+            (Kind::Stand, include_bytes!("../assets/img/mimi_stand.png")), (Kind::Oops, include_bytes!("../assets/img/mimi_oops.png")),
+            (Kind::Work, include_bytes!("../assets/img/mimi_work.png")), (Kind::Happy, include_bytes!("../assets/img/mimi_happy.png")),
+        ];
+        Images { dolls: art.iter().filter_map(|(k, b)| {
+                let p = Puppet::new(*k, b)?;
+                Some(if *k == Kind::Stand { p.with_hand(include_bytes!("../assets/img/mimi_stand_hand.png")) } else { p })
+            }).collect(), life: Life::new(std::process::id()), last: None, at: Instant::now(), changed: Instant::now() }
     }
-    fn get(&mut self, f: Face, scale: f32) -> Option<&Pixmap> {
-        if (self.scaled_for - scale).abs() > 0.001 {
-            for i in 0..4 {
-                self.scaled[i] = self.src[i].as_ref().map(|p| scale_image(p, FACE_H[i].0 * scale));
-            }
-            self.scaled_for = scale;
-        }
-        let i = f as usize;
-        self.scaled[i].as_ref().or(self.scaled[0].as_ref())
-    }
+}
+fn kind(f: Face) -> Kind { match f { Face::Hello => Kind::Stand, Face::Oops => Kind::Oops, Face::Work => Kind::Work, Face::Happy => Kind::Happy } }
+
+/// окно-подсказка на экранах, где установщика сейчас нет
+pub fn draw_side(c: &mut Canvas) {
+    let f = Fonts::load();
+    c.clear(BG);
+    let (cx, cy) = (LW / 2.0, LH / 2.0);
+    c.soft_shadow(cx - 300.0, cy - 100.0, 600.0, 200.0, 32.0, 22.0, 34);
+    c.rrect(cx - 300.0, cy - 100.0, 600.0, 200.0, 32.0, CARD);
+    c.text_center(&f.extrabold, 30.0, cx, cy - 30.0, INK, "Установка идёт на другом экране");
+    c.text_center(&f.medium, 19.0, cx, cy + 6.0, MUTED, "Щёлкни здесь или нажми F8, чтобы перенести её сюда");
+    c.rrect(cx - 95.0, cy + 30.0, 190.0, 46.0, 23.0, ACCENT);
+    c.text_center(&f.semibold, 18.0, cx, cy + 59.0, CARD, "Перенести сюда");
 }
 
 const MIMI_H: f32 = 560.0;
@@ -179,14 +181,27 @@ pub struct App {
     pe_load: Arc<Mutex<Vec<(PathBuf, LoadState)>>>,
     hits: Vec<(f32, f32, f32, f32, Act)>,
     pub focus: usize,
+    want_focus: Option<Act>,
+    /// что в фокусе на этом кадре: список элементов во время рисования ещё собирается
+    in_focus: Option<Act>,
     focusables: Vec<Act>,
     done_at: Option<Instant>,
     pub quit: bool,
+    // экраны
+    mons: Vec<Mon>,
+    mon: usize,
+    panel: bool,
+    pub screen_cmd: Option<Cmd>,
+    /// новое разрешение на пробу: когда включили, что вернуть
+    trial: Option<(Instant, String, u32, u32)>,
+    panel_msg: String,
+    pub mouse: (f32, f32),
     imgs: Images,
     fonts: &'static Fonts,
     post_dir: PathBuf,
     apps: [bool; 18],
-    dark: bool,
+    /// 0 — по времени суток, 1 — светлая, 2 — тёмная
+    theme: u8,
     wall: usize,
     avatar: usize,
     rotate: bool,
@@ -217,14 +232,23 @@ impl App {
             pe_load: Arc::new(Mutex::new(Vec::new())),
             hits: Vec::new(),
             focus: 0,
+            want_focus: None,
+            in_focus: None,
             focusables: Vec::new(),
             done_at: None,
             quit: false,
+            mons: Vec::new(),
+            mon: 0,
+            panel: false,
+            screen_cmd: None,
+            trial: None,
+            panel_msg: String::new(),
+            mouse: (900.0, 360.0),
             imgs: Images::load(),
             fonts: Box::leak(Box::new(Fonts::load())),
             post_dir: PathBuf::from("C:\\Windows\\Setup\\MimiOS"),
             apps: [false; 18],
-            dark: true,
+            theme: 0,
             wall: 0,
             avatar: 0,
             rotate: false,
@@ -279,11 +303,40 @@ impl App {
 
     // ------------------------------------------------------------ переходы
 
+    // ------------------------------------------------------------ экраны
+
+    pub fn set_screens(&mut self, mons: Vec<Mon>, cur: &str) {
+        self.mon = mons.iter().position(|m| m.dev == cur).unwrap_or(0);
+        self.mons = mons;
+    }
+
+    /// экран не принял разрешение (или это демо, где экран не трогаем)
+    pub fn mode_failed(&mut self) {
+        self.trial = None;
+        self.panel_msg = if !crate::live(self.mode) { "В демо разрешение не меняется" } else { "Экран не принял это разрешение" }.into();
+    }
+
+    fn move_to(&mut self, i: usize) {
+        if let Some(m) = self.mons.get(i) { if i != self.mon { self.screen_cmd = Some(Cmd::MoveTo(m.dev.clone())); } }
+    }
+
+    /// Enter ведёт дальше, а не переключает первый пункт списка; перед стиранием диска в фокусе «Назад»:
+    /// нажатый по инерции Enter ничего не сотрёт
+    fn first_focus(s: Screen) -> Option<Act> {
+        match s {
+            Screen::Confirm => Some(Act::Back),
+            Screen::Drivers | Screen::Disk | Screen::Apps | Screen::Look => Some(Act::Next),
+            _ => None,
+        }
+    }
+
     fn enter(&mut self, s: Screen) {
         self.screen = s;
         self.t0 = Instant::now();
         self.skip_typing = false;
         self.focus = 0;
+        self.focusables.clear();
+        self.want_focus = Self::first_focus(s);
         self.msg.clear();
         match s {
             Screen::Drivers if !self.drivers_scanned => {
@@ -301,10 +354,15 @@ impl App {
     }
 
     fn refresh_disks(&mut self) {
+        // номер в списке мог сдвинуться (вынули или вставили флешку): ищем тот же самый диск
+        let was = self.sel_disk.and_then(|i| self.disks.get(i)).map(|d| (d.num, d.size, d.model.clone()));
         self.disks = sys::list_disks();
-        if let Some(i) = self.sel_disk {
-            if i >= self.disks.len() || self.disks[i].is_media { self.sel_disk = None; }
+        // показ без прав администратора дисков не видит: образцы, установка в нём всё равно ненастоящая
+        if self.mode == Mode::Demo && self.disks.is_empty() {
+            let d = |num: u32, model: &str, gb: u64, bus: &'static str, is_media: bool| sys::Disk { num, model: model.into(), size: gb << 30, bus, is_media };
+            self.disks = vec![d(0, "Samsung SSD 980", 931, "NVMe", false), d(1, "WDC WD10EZEX", 931, "SATA", false), d(2, "MimiOS USB", 29, "USB", true)];
         }
+        self.sel_disk = was.and_then(|w| self.disks.iter().position(|d| !d.is_media && (d.num, d.size, d.model.clone()) == w));
         if self.sel_disk.is_none() {
             self.sel_disk = self.disks.iter().position(|d| !d.is_media);
         }
@@ -346,7 +404,7 @@ impl App {
     /// выбор с экранов «Программы» и «Оформление» для первого входа (choices.txt)
     fn choices(&self) -> String {
         let apps: Vec<&str> = APPS.iter().zip(self.apps.iter()).filter(|(_, on)| **on).map(|(a, _)| a.1).collect();
-        format!("apps={}\ntheme={}\nwall={}\navatar={}\nrotate={}\n", apps.join(","), if self.dark { "dark" } else { "light" },
+        format!("apps={}\ntheme={}\nwall={}\navatar={}\nrotate={}\n", apps.join(","), ["auto", "light", "dark"][self.theme as usize],
                 WALLS[self.wall], if self.avatar == 0 { "astolfo" } else { "mimi" }, if self.rotate { 1 } else { 0 })
     }
 
@@ -364,6 +422,24 @@ impl App {
 
     pub fn act(&mut self, a: Act) {
         match a {
+            Act::Screens => { self.panel = true; self.panel_msg.clear(); self.want_focus = Some(Act::ScreensOk); }
+            Act::ScreensOk => { self.panel = false; self.focus = 0; self.want_focus = Self::first_focus(self.screen); }
+            Act::Mon(i) => { self.panel_msg.clear(); self.move_to(i); }
+            Act::Res(i) => {
+                let Some(m) = self.mons.get(self.mon) else { return };
+                let Some(&(w, h)) = m.modes.get(i) else { return };
+                if (w as i32, h as i32) == (m.w, m.h) { return; }
+                self.panel_msg.clear();
+                self.trial = Some((Instant::now(), m.dev.clone(), m.w as u32, m.h as u32));
+                self.want_focus = Some(Act::UndoRes);
+                self.screen_cmd = Some(Cmd::Mode(m.dev.clone(), w, h));
+            }
+            Act::KeepRes => { self.trial = None; self.want_focus = Some(Act::ScreensOk); }
+            Act::UndoRes => { if let Some((_, d, w, h)) = self.trial.take() { self.screen_cmd = Some(Cmd::Mode(d, w, h)); } self.want_focus = Some(Act::ScreensOk); }
+            Act::FindMon => {
+                self.panel_msg = "Экраны обновлены".into();
+                self.screen_cmd = Some(Cmd::Find);
+            }
             Act::Next => self.next(),
             Act::Back => self.back(),
             Act::Sound => {
@@ -399,13 +475,17 @@ impl App {
             Act::Refresh => self.refresh_disks(),
             Act::Field(i) => self.field = i,
             Act::Install => self.start_install(),
-            Act::Reboot => self.reboot(),
+            Act::Reboot => {
+                // во время спасения файлов или правки реестра перезагрузка оборвала бы работу на середине
+                if self.screen == Screen::Repair && self.rstate.lock().unwrap().busy.is_some() { self.msg = "Подождите: работа ещё идёт".into(); }
+                else { self.reboot(); }
+            }
             Act::Cmd => crate::open_cmd(),
             Act::Retry => self.enter(Screen::Disk),
             Act::Close => self.quit = true,
             Act::Layout => crate::next_layout(),
             Act::App(i) => { if let Some(a) = self.apps.get_mut(i) { *a = !*a; } }
-            Act::Theme(d) => self.dark = d,
+            Act::Theme(t) => self.theme = t,
             Act::Wall(i) => self.wall = i,
             Act::Avatar(i) => self.avatar = i,
             Act::Rotate => self.rotate = !self.rotate,
@@ -437,6 +517,7 @@ impl App {
                 if let Err(e) = sys::valid_user(&self.fields[0]) { self.msg = e.into(); return; }
                 let pc = self.fields[2].trim().to_uppercase();
                 if let Err(e) = sys::valid_pc(&pc) { self.msg = e.into(); return; }
+                if self.fields[0].trim().to_uppercase() == pc { self.msg = "Имя пользователя и имя компьютера должны отличаться".into(); return; }
                 self.enter(Screen::Apps);
             }
             Screen::Confirm => self.start_install(),
@@ -447,6 +528,12 @@ impl App {
                 }
             }
         }
+    }
+
+    /// выбрать диск и перевести на него фокус: иначе Enter вернул бы выбор на диск, где фокус остался
+    fn pick_disk(&mut self, i: usize) {
+        self.sel_disk = Some(i);
+        self.want_focus = Some(Act::Disk(i));
     }
 
     fn back(&mut self) {
@@ -463,7 +550,7 @@ impl App {
 
     pub fn click(&mut self, x: f32, y: f32) {
         // клик по карточке во время печати: показать текст целиком
-        if !self.typing_done() && x >= CX0 && x <= CX1 && y >= CY0 && y <= CY0 + 230.0 {
+        if !self.panel && !self.typing_done() && x >= CX0 && x <= CX1 && y >= CY0 && y <= CY0 + 230.0 {
             self.skip_typing = true;
         }
         let hit = self.hits.iter().rev().find(|h| x >= h.0 && x <= h.0 + h.2 && y >= h.1 && y <= h.1 + h.3).map(|h| h.4);
@@ -474,6 +561,8 @@ impl App {
     }
 
     pub fn wheel(&mut self, delta: i32) {
+        if self.panel { return; }
+        if self.screen == Screen::Disk && self.disks.len() > 4 && delta != 0 { self.key(if delta < 0 { 0x28 } else { 0x26 }, false); }
         if self.screen == Screen::Drivers {
             if delta < 0 && self.drv_scroll + 4 < self.drivers.len() { self.drv_scroll += 1; }
             if delta > 0 && self.drv_scroll > 0 { self.drv_scroll -= 1; }
@@ -485,6 +574,19 @@ impl App {
         const UP: u16 = 0x26; const DOWN: u16 = 0x28; const F10: u16 = 0x79;
         if vk == F10 && shift { crate::open_cmd(); return; }
         let n = self.focusables.len();
+        // F8 — на следующий экран с любого шага, даже если окна установщика не видно
+        if vk == 0x77 && self.mons.len() > 1 { self.move_to((self.mon + 1) % self.mons.len()); return; }
+        if self.panel {
+            match vk {
+                TAB if n > 0 => self.focus = if shift { (self.focus + n - 1) % n } else { (self.focus + 1) % n },
+                ENTER | SPACE => if let Some(a) = self.focusables.get(self.focus).copied() { self.act(a); },
+                ESC => self.act(if self.trial.is_some() { Act::UndoRes } else { Act::ScreensOk }),
+                0x25 if self.mon > 0 => self.move_to(self.mon - 1),
+                0x27 => self.move_to(self.mon + 1),
+                _ => {}
+            }
+            return;
+        }
         match vk {
             TAB if n > 0 => {
                 self.focus = if shift { (self.focus + n - 1) % n } else { (self.focus + 1) % n };
@@ -494,6 +596,7 @@ impl App {
                 if !self.typing_done() { self.skip_typing = true; }
                 match self.focusables.get(self.focus).copied() {
                     Some(Act::Field(_)) | None => self.next(),
+                    Some(Act::Disk(i)) if self.sel_disk == Some(i) => self.next(),
                     Some(a) => self.act(a),
                 }
             }
@@ -506,19 +609,26 @@ impl App {
                 loop {
                     i += if vk == UP { -1 } else { 1 };
                     if i < 0 || i >= self.disks.len() as i32 { break; }
-                    if !self.disks[i as usize].is_media { self.sel_disk = Some(i as usize); break; }
+                    if !self.disks[i as usize].is_media { self.pick_disk(i as usize); break; }
                 }
             }
             ESC => self.back(),
+            0x08 => self.backspace(),
             _ => {}
         }
     }
 
-    pub fn char(&mut self, c: char) {
+    /// стереть последний символ поля (Backspace приходит как клавиша, а не как символ)
+    fn backspace(&mut self) {
         if self.screen != Screen::Account { return; }
+        self.fields[self.field].pop();
+        self.msg.clear();
+    }
+
+    pub fn char(&mut self, c: char) {
+        if self.panel || self.screen != Screen::Account { return; }
         let f = &mut self.fields[self.field];
         match c {
-            '\u{8}' => { f.pop(); }
             c if !c.is_control() => {
                 let max = if self.field == 2 { 15 } else { 32 };
                 if f.chars().count() < max { f.push(c); }
@@ -544,6 +654,8 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        // не подтвердили новое разрешение — значит, экран его не показывает
+        if self.trial.as_ref().is_some_and(|t| t.0.elapsed().as_secs() >= 12) { self.act(Act::UndoRes); }
         if self.sound && crate::audio::poll() && !self.skip_typing {
             self.t0 = Instant::now();
         }
@@ -575,7 +687,7 @@ impl App {
     }
 
     fn focused(&self, a: Act) -> bool {
-        self.focusables.get(self.focus) == Some(&a)
+        self.in_focus == Some(a)
     }
 
     fn button(&mut self, c: &mut Canvas, x: f32, y: f32, label: &str, primary: bool, a: Act) -> f32 {
@@ -599,6 +711,7 @@ impl App {
         self.hits.clear();
         let prev_focus = self.focusables.get(self.focus).copied();
         self.focusables.clear();
+        self.in_focus = self.want_focus.or(prev_focus);
         let t = self.start.elapsed().as_secs_f32();
         c.clear(BG);
         // фон вне логической области тоже заливаем
@@ -611,27 +724,52 @@ impl App {
         if let Some(i) = ORDER.iter().position(|x| *x == self.screen) {
             for k in 0..ORDER.len() {
                 let x = 1224.0 - (ORDER.len() - k) as f32 * 54.0 + 12.0;
-                c.rrect(x, 52.0, 42.0, 8.0, 4.0, if k <= i { ACCENT } else { Rgba::rgb(214, 212, 230) });
+                c.rrect(x, 52.0, 42.0, 8.0, 4.0, if k <= i { ACCENT } else { Rgba::rgb(226, 211, 206) });
             }
+        }
+
+        // какой экран: щелчок открывает выбор
+        {
+            let label = if self.mons.len() > 1 { format!("Экран {} из {}", self.mon + 1, self.mons.len()) } else { "Экран".to_string() };
+            let w = c.text_width(&f.semibold, 15.0, &label) + 54.0;
+            if self.focused(Act::Screens) { c.rrect_stroke(CX0 - 3.0, 37.0, w + 6.0, 40.0, 20.0, 2.0, ACCENT.alpha(140)); }
+            c.rrect(CX0, 40.0, w, 34.0, 17.0, CHIP);
+            c.rrect_stroke(CX0 + 16.0, 49.0, 18.0, 12.0, 3.0, 1.8, ACCENT);
+            c.rrect(CX0 + 21.0, 63.5, 8.0, 2.0, 1.0, ACCENT);
+            c.text(&f.semibold, 15.0, CX0 + 42.0, 62.0, ACCENT, &label);
+            self.hits.push((CX0, 40.0, w, 34.0, Act::Screens));
         }
 
         // Mimi
         let fc = face(self.screen);
-        let bob = (t * 2.0).sin() * 5.0;
-        let scale = c.s;
         let (fh, cut) = FACE_H[fc as usize];
-        if let Some(img) = self.imgs.get(fc, scale) {
-            let lw = img.width() as f32 / scale;
-            let mx = 290.0 - lw / 2.0;
-            if cut {
-                // поясной арт выходит из-за нижнего края; ниже экрана уходит запас под покачивание
-                let my = LH - fh + 14.0 + bob;
-                c.image_phys(img, mx, my);
-            } else {
-                let my = LH - fh - 36.0 + bob;
-                c.rrect(mx + lw * 0.2, LH - 50.0, lw * 0.6, 14.0, 7.0, Rgba(70, 60, 140, 26));
-                c.image_phys(img, mx, my);
-            }
+        // Mimi выглядывает из розовой карточки, которая уходит за нижний край
+        c.rrect(56.0, 206.0, 420.0, LH - 206.0 + 60.0, 32.0, Rgba::rgb(248, 210, 218));
+        let talking = !self.typing_done() && t > 0.2;
+        let dt = self.imgs.at.elapsed().as_secs_f32();
+        self.imgs.at = Instant::now();
+        if self.imgs.last != Some(fc) { self.imgs.last = Some(fc); self.imgs.changed = Instant::now(); self.imgs.life.bump(1.0); }
+        let since = self.imgs.changed.elapsed().as_secs_f32();
+        let (hx, hy) = (290.0, LH - fh * 0.82);
+        let (dx, dy) = (self.mouse.0 - hx, self.mouse.1 - hy);
+        let on = self.mouse.0 > -200.0 && self.mouse.0 < LW + 200.0;
+        let inp = Input {
+            look: on.then(|| ((dx / 420.0).clamp(-1.0, 1.0), (dy / 320.0).clamp(-1.0, 1.0))),
+            talk: talking,
+            joy: match fc { Face::Happy => 1.0, Face::Hello => 0.6, Face::Work => 0.35, Face::Oops => 0.1 },
+            wave: matches!(fc, Face::Hello | Face::Happy) && since < 2.4,
+            ..Default::default()
+        };
+        let motion = self.imgs.life.step(dt, &inp);
+        // новая поза упруго встаёт на место
+        let e = if since < 0.6 { (-since * 8.0).exp() * (since * 22.0).cos() * 0.06 } else { 0.0 };
+        if let Some(d) = self.imgs.dolls.iter_mut().find(|d| d.kind == kind(fc)) {
+            d.prepare(fh * c.s);
+            let lw = d.size().0 * fh / 500.0;
+            // поясной арт выходит из-за нижнего края
+            let feet = if cut { LH + 14.0 } else { LH - 36.0 };
+            if !cut { c.rrect(290.0 - lw * 0.3, LH - 50.0, lw * 0.6, 14.0, 7.0, Rgba(74, 47, 40, 40)); }
+            c.doll(d, 290.0, feet, fh, (1.0 + e * 0.7, 1.0 - e), &motion);
         }
 
         // карточка
@@ -652,7 +790,7 @@ impl App {
             let n = ln.chars().count();
             let take = shown.saturating_sub(used).min(n);
             let part: String = ln.chars().take(take).collect();
-            c.text(&f.medium, 22.0, CX0 + 48.0, y, Rgba::rgb(62, 60, 82), &part);
+            c.text(&f.medium, 22.0, CX0 + 48.0, y, Rgba::rgb(82, 60, 53), &part);
             used += n + 1;
             y += 31.0;
         }
@@ -672,6 +810,9 @@ impl App {
             Screen::Error => self.draw_error(c, body_y),
         }
 
+        // последним в очереди Tab: первым в фокусе остаётся содержимое шага
+        self.focusables.push(Act::Screens);
+
         // сообщение под карточкой
         if !self.msg.is_empty() && self.screen != Screen::Error {
             let m = self.msg.clone();
@@ -681,13 +822,90 @@ impl App {
         }
         // подсказка
         if self.mode != Mode::FirstLogon {
-            c.text(&self.fonts.medium, 14.0, CX1 - 250.0, LH - 26.0, MUTED, "Shift+F10 — командная строка");
+            let hint = "Shift+F10 — командная строка";
+            let w = c.text_width(&self.fonts.medium, 14.0, hint);
+            c.text(&self.fonts.medium, 14.0, CX1 - w, LH - 26.0, MUTED, hint);
         }
 
-        if let Some(pf) = prev_focus {
+        if self.panel { self.draw_screens(c); }
+
+        if let Some(pf) = self.want_focus.take().or(prev_focus) {
             if let Some(i) = self.focusables.iter().position(|a| *a == pf) { self.focus = i; }
         }
         if self.focus >= self.focusables.len() { self.focus = 0; }
+    }
+
+    /// выбор экрана и разрешения поверх текущего шага
+    fn draw_screens(&mut self, c: &mut Canvas) {
+        self.hits.clear();
+        self.focusables.clear();
+        let f = self.fonts;
+        let (w, h) = (820.0, 508.0);
+        let (x, y) = ((LW - w) / 2.0, (LH - h) / 2.0);
+        c.rrect(-2000.0, -2000.0, LW + 4000.0, LH + 4000.0, 0.0, Rgba(51, 33, 28, 110));
+        c.soft_shadow(x, y, w, h, 32.0, 26.0, 60);
+        c.rrect(x, y, w, h, 32.0, CARD);
+        let many = self.mons.len() > 1;
+        c.text(&f.extrabold, 28.0, x + 44.0, y + 58.0, INK, if many { "Где показывать установку?" } else { "Экран" });
+        let sub = if many { "Щёлкни по экрану, и установщик переедет туда. Клавиша F8 делает то же самое." } else { "Сейчас виден один экран. Подключи второй и нажми «Найти экраны»." };
+        c.text(&f.medium, 16.0, x + 44.0, y + 86.0, MUTED, sub);
+        // экраны так, как они стоят на столе
+        let area = (x + 44.0, y + 108.0, w - 88.0, 190.0);
+        c.rrect(area.0, area.1, area.2, area.3, 22.0, BG);
+        let mons = self.mons.clone();
+        if !mons.is_empty() {
+            let (l, t) = (mons.iter().map(|m| m.x).min().unwrap(), mons.iter().map(|m| m.y).min().unwrap());
+            let (r, b) = (mons.iter().map(|m| m.x + m.w).max().unwrap(), mons.iter().map(|m| m.y + m.h).max().unwrap());
+            let k = ((area.2 - 60.0) / (r - l) as f32).min((area.3 - 40.0) / (b - t) as f32);
+            let (ox, oy) = (area.0 + (area.2 - (r - l) as f32 * k) / 2.0, area.1 + (area.3 - (b - t) as f32 * k) / 2.0);
+            for (i, m) in mons.iter().enumerate() {
+                let (mx, my, mw, mh) = (ox + (m.x - l) as f32 * k + 4.0, oy + (m.y - t) as f32 * k + 4.0, m.w as f32 * k - 8.0, m.h as f32 * k - 8.0);
+                let on = i == self.mon;
+                let a = Act::Mon(i);
+                if self.focused(a) { c.rrect_stroke(mx - 4.0, my - 4.0, mw + 8.0, mh + 8.0, 18.0, 2.0, ACCENT.alpha(140)); }
+                c.rrect(mx, my, mw, mh, 14.0, if on { ACCENT } else { CARD });
+                if !on { c.rrect_stroke(mx, my, mw, mh, 14.0, 1.5, LINE); }
+                let cx = mx + mw / 2.0;
+                c.text_center(&f.extrabold, 34.0, cx, my + mh / 2.0 + 2.0, if on { CARD } else { INK }, &(i + 1).to_string());
+                c.text_center(&f.semibold, 13.5, cx, my + mh / 2.0 + 25.0, if on { CARD } else { MUTED }, &format!("{} × {}", m.w, m.h));
+                if !m.name.is_empty() && mw > 150.0 { c.text_center(&f.medium, 12.0, cx, my + mh / 2.0 + 43.0, if on { CARD } else { MUTED }, &m.name); }
+                self.hit(mx, my, mw, mh, a);
+            }
+        }
+        // разрешение выбранного экрана
+        let ry = y + 326.0;
+        if let Some((at, ..)) = &self.trial {
+            let left = 12u64.saturating_sub(at.elapsed().as_secs());
+            c.text(&f.semibold, 17.0, x + 44.0, ry + 8.0, INK, "Всё хорошо видно?");
+            c.text(&f.medium, 15.0, x + 44.0, ry + 32.0, MUTED, &format!("Если не ответить, прежнее разрешение вернётся через {left} с"));
+            let bw = self.button(c, x + 44.0, ry + 50.0, "Оставить", true, Act::KeepRes);
+            self.button(c, x + 44.0 + bw + 14.0, ry + 50.0, "Вернуть", false, Act::UndoRes);
+            return;
+        }
+        if let Some(m) = mons.get(self.mon) {
+            c.text(&f.semibold, 15.0, x + 44.0, ry + 4.0, INK, "Разрешение");
+            let (mut rx, mut yy) = (x + 44.0, ry + 16.0);
+            for (i, (rw, rh)) in m.modes.iter().enumerate() {
+                let label = format!("{rw} × {rh}");
+                let tw = c.text_width(&f.semibold, 14.0, &label) + 28.0;
+                if rx + tw > x + w - 44.0 { rx = x + 44.0; yy += 40.0; }
+                let on = (*rw as i32, *rh as i32) == (m.w, m.h);
+                let a = Act::Res(i);
+                if self.focused(a) { c.rrect_stroke(rx - 3.0, yy - 3.0, tw + 6.0, 38.0, 19.0, 2.0, ACCENT.alpha(140)); }
+                c.rrect(rx, yy, tw, 32.0, 16.0, if on { ACCENT } else { BG });
+                c.text(&f.semibold, 14.0, rx + 14.0, yy + 21.0, if on { CARD } else { INK }, &label);
+                self.hit(rx, yy, tw, 32.0, a);
+                rx += tw + 8.0;
+            }
+        }
+        let by = y + h - 82.0;
+        let bw = self.button(c, x + 44.0, by, "Готово", true, Act::ScreensOk);
+        if crate::live(self.mode) { self.button(c, x + 44.0 + bw + 14.0, by, "Найти экраны", false, Act::FindMon); }
+        if !self.panel_msg.is_empty() {
+            let m = self.panel_msg.clone();
+            let tw = c.text_width(&f.medium, 15.0, &m);
+            c.text(&f.medium, 15.0, x + w - 44.0 - tw, by + 31.0, MUTED, &m);
+        }
     }
 
     fn bottom_buttons(&mut self, c: &mut Canvas, back: bool, next_label: &str, next: Act) {
@@ -708,7 +926,7 @@ impl App {
         let (lx, ly) = (CX1 - 48.0 - tw, y + 32.0);
         if self.focused(Act::Repair) { c.rrect_stroke(lx - 10.0, y + 6.0, tw + 20.0, 38.0, 19.0, 2.0, ACCENT.alpha(140)); }
         c.text(&f.semibold, 16.0, lx, ly, MUTED, t);
-        c.rrect(lx, ly + 5.0, tw, 1.2, 0.6, Rgba::rgb(200, 198, 220));
+        c.rrect(lx, ly + 5.0, tw, 1.2, 0.6, Rgba::rgb(214, 194, 188));
         self.hit(lx - 10.0, y + 6.0, tw + 20.0, 38.0, Act::Repair);
     }
 
@@ -722,7 +940,7 @@ impl App {
         }
         match self.repair.clone() {
             None => {
-                c.rrect(x, y0, w, 84.0, 16.0, Rgba::rgb(247, 246, 252));
+                c.rrect(x, y0, w, 84.0, 16.0, Rgba::rgb(251, 246, 245));
                 c.text(&f.semibold, 17.0, x + 20.0, y0 + 36.0, INK, "Установленная MimiOS не найдена");
                 c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Ищу папку Windows\\MimiOS на дисках этого компьютера");
             }
@@ -738,13 +956,13 @@ impl App {
                 for (k, (t, d, b, a)) in rows.iter().enumerate() {
                     let ry = y0 + 18.0 + k as f32 * (rh + 6.0);
                     let foc = self.focused(*a);
-                    c.rrect(x, ry, w, rh, 14.0, if foc { CHIP } else { Rgba::rgb(247, 246, 252) });
+                    c.rrect(x, ry, w, rh, 14.0, if foc { CHIP } else { Rgba::rgb(251, 246, 245) });
                     c.text(&f.semibold, 15.5, x + 18.0, ry + 22.0, INK, t);
                     c.text(&f.medium, 13.0, x + 18.0, ry + 41.0, MUTED, d);
                     let busy = st.busy.is_some();
                     let bw = c.text_width(&f.semibold, 14.5, b) + 32.0;
                     let bx = x + w - 10.0 - bw;
-                    c.rrect(bx, ry + 9.0, bw, 34.0, 17.0, if busy { Rgba::rgb(232, 230, 242) } else if *a == Act::RShell && !inst.shell_on { ACCENT } else { CARD });
+                    c.rrect(bx, ry + 9.0, bw, 34.0, 17.0, if busy { Rgba::rgb(238, 226, 223) } else if *a == Act::RShell && !inst.shell_on { ACCENT } else { CARD });
                     if !busy && !(*a == Act::RShell && !inst.shell_on) { c.rrect_stroke(bx + 0.5, ry + 9.5, bw - 1.0, 33.0, 16.5, 1.2, LINE); }
                     let fg = if busy { MUTED } else if *a == Act::RShell && !inst.shell_on { CARD } else { ACCENT };
                     c.text_center(&f.semibold, 14.5, bx + bw / 2.0, ry + 31.0, fg, b);
@@ -779,7 +997,7 @@ impl App {
         let rh = 42.0;
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         if self.drivers.is_empty() {
-            c.rrect(x, y0, w, rh * 2.0, 16.0, Rgba::rgb(247, 246, 252));
+            c.rrect(x, y0, w, rh * 2.0, 16.0, Rgba::rgb(251, 246, 245));
             c.text(&f.semibold, 17.0, x + 20.0, y0 + 36.0, INK, "Папка Drivers на флешке не найдена");
             c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Положи драйверы (.inf) в X:\\Drivers или выбери папку вручную");
         } else {
@@ -793,9 +1011,9 @@ impl App {
                 let d = self.drivers[i].clone();
                 let ry = y1 + k as f32 * rh;
                 let foc = self.focused(Act::Driver(i));
-                c.rrect(x, ry, w, rh - 6.0, 12.0, if foc { CHIP } else { Rgba::rgb(247, 246, 252) });
+                c.rrect(x, ry, w, rh - 6.0, 12.0, if foc { CHIP } else { Rgba::rgb(251, 246, 245) });
                 c.rrect(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, if d.checked { ACCENT } else { CARD });
-                if !d.checked { c.rrect_stroke(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, 1.5, Rgba::rgb(190, 188, 210)); }
+                if !d.checked { c.rrect_stroke(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, 1.5, Rgba::rgb(206, 186, 180)); }
                 if d.checked { c.check(x + 12.0, ry + 9.0, 20.0, CARD); }
                 let name: String = d.name.chars().take(52).collect();
                 c.text(&f.semibold, 16.0, x + 44.0, ry + 25.0, INK, &name);
@@ -831,14 +1049,20 @@ impl App {
             c.text(&self.fonts.semibold, 17.0, x + 20.0, y0 + 38.0, INK, "Не вижу ни одного диска");
             c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 66.0, MUTED, "Вернись назад и добавь драйвер контроллера (RAID, Intel RST, NVMe)");
         }
-        for (i, d) in self.disks.clone().iter().enumerate().take(4) {
-            let ry = y0 + i as f32 * (rh + 8.0);
+        // видно четыре диска; список едет за выбранным
+        let first = self.sel_disk.map(|i| (i + 1).saturating_sub(4)).unwrap_or(0);
+        if self.disks.len() > 4 {
+            let t = format!("Показаны {}–{} из {}, листать стрелками или колесом", first + 1, first + 4, self.disks.len());
+            c.text(&self.fonts.medium, 14.0, x + 4.0, y0 + 4.0 * (rh + 8.0) + 12.0, MUTED, &t);
+        }
+        for (i, d) in self.disks.clone().iter().enumerate().skip(first).take(4) {
+            let ry = y0 + (i - first) as f32 * (rh + 8.0);
             let sel = self.sel_disk == Some(i);
-            let bg = if d.is_media { Rgba::rgb(244, 243, 248) } else if sel { CHIP } else { Rgba::rgb(247, 246, 252) };
+            let bg = if d.is_media { Rgba::rgb(245, 239, 237) } else if sel { CHIP } else { Rgba::rgb(251, 246, 245) };
             c.rrect(x, ry, w, rh, 16.0, bg);
             if sel { c.rrect_stroke(x, ry, w, rh, 16.0, 2.0, ACCENT); }
             c.circle(x + 26.0, ry + rh / 2.0, 10.0, if sel { ACCENT } else { CARD });
-            if !sel { c.rrect_stroke(x + 16.0, ry + rh / 2.0 - 10.0, 20.0, 20.0, 10.0, 1.5, Rgba::rgb(190, 188, 210)); }
+            if !sel { c.rrect_stroke(x + 16.0, ry + rh / 2.0 - 10.0, 20.0, 20.0, 10.0, 1.5, Rgba::rgb(206, 186, 180)); }
             if sel { c.circle(x + 26.0, ry + rh / 2.0, 4.0, CARD); }
             let ink = if d.is_media { MUTED } else { INK };
             let model: String = d.model.chars().take(40).collect();
@@ -865,7 +1089,7 @@ impl App {
             let (fx, fy) = pos[i];
             c.text(&self.fonts.semibold, 15.0, fx + 4.0, fy + 14.0, MUTED, labels[i]);
             let active = self.field == i;
-            c.rrect(fx, fy + 24.0, fw, 50.0, 14.0, Rgba::rgb(247, 246, 252));
+            c.rrect(fx, fy + 24.0, fw, 50.0, 14.0, Rgba::rgb(251, 246, 245));
             c.rrect_stroke(fx, fy + 24.0, fw, 50.0, 14.0, if active { 2.0 } else { 1.2 }, if active { ACCENT } else { LINE });
             let shown = if i == 1 { "•".repeat(self.fields[i].chars().count()) } else { self.fields[i].clone() };
             let tw = c.text(&self.fonts.semibold, 19.0, fx + 18.0, fy + 56.0, INK, &shown);
@@ -897,7 +1121,7 @@ impl App {
             c.check(x + 14.0, y + 10.0, 18.0, CARD);
             c.text(&f.semibold, 16.0, x + 40.0, y + 25.0, CARD, label);
         } else {
-            c.rrect(x, y, w, h, 19.0, Rgba::rgb(247, 246, 252));
+            c.rrect(x, y, w, h, 19.0, Rgba::rgb(251, 246, 245));
             c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 19.0, 1.2, LINE);
             c.text(&f.semibold, 16.0, x + 18.0, y + 25.0, INK, label);
         }
@@ -930,21 +1154,22 @@ impl App {
         let f = self.fonts;
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         c.text(&f.semibold, 14.0, x + 2.0, y0 + 10.0, MUTED, "Тема");
-        let dark = self.dark;
+        let theme = self.theme;
         let mut cx = x;
-        cx += self.chip(c, cx, y0 + 20.0, "Тёмная", dark, Act::Theme(true)) + 8.0;
-        self.chip(c, cx, y0 + 20.0, "Светлая", !dark, Act::Theme(false));
+        cx += self.chip(c, cx, y0 + 20.0, "По времени суток", theme == 0, Act::Theme(0)) + 8.0;
+        cx += self.chip(c, cx, y0 + 20.0, "Светлая", theme == 1, Act::Theme(1)) + 8.0;
+        self.chip(c, cx, y0 + 20.0, "Тёмная", theme == 2, Act::Theme(2));
         // аватары кружками
-        let ax = x + w / 2.0 + 20.0;
+        let ax = x + w - 252.0;
         c.text(&f.semibold, 14.0, ax + 2.0, y0 + 10.0, MUTED, "Аватар");
         let scale = c.s;
         for k in 0..2 {
-            let bx = ax + k as f32 * 140.0;
+            let bx = ax + k as f32 * 130.0;
             let sel = self.avatar == k;
             let a = Act::Avatar(k);
-            let bw = 130.0;
+            let bw = 122.0;
             if self.focused(a) { c.rrect_stroke(bx - 3.0, y0 + 15.0, bw + 6.0, 54.0, 26.0, 2.0, ACCENT.alpha(140)); }
-            c.rrect(bx, y0 + 18.0, bw, 48.0, 24.0, if sel { CHIP } else { Rgba::rgb(247, 246, 252) });
+            c.rrect(bx, y0 + 18.0, bw, 48.0, 24.0, if sel { CHIP } else { Rgba::rgb(251, 246, 245) });
             if sel { c.rrect_stroke(bx, y0 + 18.0, bw, 48.0, 24.0, 2.0, ACCENT); }
             if let Some(img) = self.thumbs.get(6 + k, scale) { let img = img.clone(); c.image_phys(&img, bx + 4.0, y0 + 22.0); }
             c.text(&f.semibold, 16.0, bx + 54.0, y0 + 48.0, INK, if k == 0 { "Astolfo" } else { "Mimi" });
@@ -958,7 +1183,7 @@ impl App {
         let (rx, ry) = (x + w - rw, wy - 20.0);
         if self.focused(Act::Rotate) { c.rrect_stroke(rx - 3.0, ry - 3.0, rw + 6.0, 34.0, 17.0, 2.0, ACCENT.alpha(140)); }
         c.rrect(rx + 4.0, ry + 7.0, 16.0, 16.0, 5.0, if self.rotate { ACCENT } else { CARD });
-        if self.rotate { c.check(rx + 4.0, ry + 7.0, 16.0, CARD); } else { c.rrect_stroke(rx + 4.0, ry + 7.0, 16.0, 16.0, 5.0, 1.5, Rgba::rgb(190, 188, 210)); }
+        if self.rotate { c.check(rx + 4.0, ry + 7.0, 16.0, CARD); } else { c.rrect_stroke(rx + 4.0, ry + 7.0, 16.0, 16.0, 5.0, 1.5, Rgba::rgb(206, 186, 180)); }
         c.text(&f.semibold, 14.0, rx + 28.0, ry + 20.0, INK, rl);
         self.hit(rx, ry, rw, 28.0, Act::Rotate);
         let n = WALLS.len();
@@ -994,7 +1219,7 @@ impl App {
             let n = self.apps.iter().filter(|a| **a).count();
             let progs = if n == 0 { "без доп. программ".to_string() } else { format!("программ: {n}") };
             c.text(&self.fonts.medium, 15.0, x + 4.0, y0 + 140.0, MUTED, &format!("После установки: {progs} · тема {} · аватар {}",
-                if self.dark { "тёмная" } else { "светлая" }, if self.avatar == 0 { "Astolfo" } else { "Mimi" }));
+                ["по времени суток", "светлая", "тёмная"][self.theme as usize], if self.avatar == 0 { "Astolfo" } else { "Mimi" }));
         }
         let y = CY1 - 86.0;
         let w = self.button(c, CX0 + 48.0, y, "Стереть и установить", true, Act::Install);
@@ -1005,7 +1230,7 @@ impl App {
         let p = self.prog.lock().unwrap().clone();
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         let y = y0 + 6.0;
-        c.rrect(x, y, w, 14.0, 7.0, Rgba::rgb(236, 234, 248));
+        c.rrect(x, y, w, 14.0, 7.0, Rgba::rgb(240, 228, 225));
         c.rrect(x, y, (w * p.pct / 100.0).max(14.0), 14.0, 7.0, ACCENT);
         let pct = format!("{:.0}%", p.pct);
         c.text(&self.fonts.extrabold, 40.0, x, y + 72.0, INK, &pct);
@@ -1014,7 +1239,7 @@ impl App {
             for (i, st) in sys::STEPS.iter().enumerate() {
                 let done = i < p.step;
                 let cur = i == p.step;
-                let col = if done { OK } else if cur { ACCENT } else { Rgba::rgb(200, 198, 218) };
+                let col = if done { OK } else if cur { ACCENT } else { Rgba::rgb(216, 198, 192) };
                 let ry = y + 104.0 + i as f32 * 27.0;
                 c.circle(x + 8.0, ry, 8.0, col);
                 if done { c.check(x, ry - 8.0, 16.0, CARD); }

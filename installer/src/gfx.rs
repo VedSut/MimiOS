@@ -15,15 +15,15 @@ impl Rgba {
     pub fn alpha(self, a: u8) -> Self { Rgba(self.0, self.1, self.2, a) }
 }
 
-pub const BG: Rgba = Rgba::rgb(238, 237, 245);
+pub const BG: Rgba = Rgba::rgb(243, 235, 233);
 pub const CARD: Rgba = Rgba::rgb(255, 255, 255);
-pub const INK: Rgba = Rgba::rgb(30, 28, 46);
-pub const MUTED: Rgba = Rgba::rgb(120, 118, 140);
-pub const ACCENT: Rgba = Rgba::rgb(92, 84, 230);
-pub const CHIP: Rgba = Rgba::rgb(232, 230, 252);
-pub const LINE: Rgba = Rgba::rgb(226, 224, 238);
-pub const DANGER: Rgba = Rgba::rgb(226, 72, 96);
-pub const DANGER_CHIP: Rgba = Rgba::rgb(253, 232, 236);
+pub const INK: Rgba = Rgba::rgb(51, 33, 28);
+pub const MUTED: Rgba = Rgba::rgb(126, 100, 92);
+pub const ACCENT: Rgba = Rgba::rgb(203, 70, 115);
+pub const CHIP: Rgba = Rgba::rgb(251, 227, 234);
+pub const LINE: Rgba = Rgba::rgb(236, 222, 218);
+pub const DANGER: Rgba = Rgba::rgb(190, 44, 52);
+pub const DANGER_CHIP: Rgba = Rgba::rgb(253, 232, 226);
 pub const OK: Rgba = Rgba::rgb(46, 170, 110);
 
 pub struct Fonts {
@@ -126,7 +126,7 @@ impl Canvas {
             let e = spread * t;
             let alpha = ((a as f32) * (1.0 - t).powf(1.6) / 3.0) as u8;
             if alpha == 0 { continue; }
-            self.rrect(x - e, y - e + spread * 0.45, w + 2.0 * e, h + 2.0 * e, r + e, Rgba(70, 60, 140, alpha));
+            self.rrect(x - e, y - e + spread * 0.45, w + 2.0 * e, h + 2.0 * e, r + e, Rgba(74, 47, 40, alpha));
         }
     }
 
@@ -151,6 +151,13 @@ impl Canvas {
             st.line_join = tiny_skia::LineJoin::Round;
             self.pm.stroke_path(&p, &Self::paint(c), &st, tf, None);
         }
+    }
+
+    /// живая Mimi: ноги в точке (x, y), высота h; q — упругое сжатие по осям
+    pub fn doll(&mut self, d: &crate::puppet::Puppet, x: f32, y: f32, h: f32, q: (f32, f32), m: &crate::puppet::Motion) {
+        let u = h / 500.0 * self.s;
+        let tf = Transform::from_translate(self.ox + x * self.s, self.oy + y * self.s).pre_scale(u * q.0, u * q.1).pre_translate(-d.size().0 / 2.0, -500.0);
+        d.draw(&mut self.pm, tf, m, 1.0, None);
     }
 
     /// картинка уже отмасштабирована под текущий scale, рисуем в физических координатах

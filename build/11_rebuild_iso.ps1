@@ -23,6 +23,7 @@ try {
     & dism.exe /English /Cleanup-Wim | Out-Null
     Reset-MountDir "$B\mount"
     Reset-MountDir "$B\bmount"
+    Reset-MountDir "$B\srcmount"  # исходный образ, подключается только для чтения
     & "$PSScriptRoot\07_shell.ps1"
     & "$PSScriptRoot\03_boot.ps1"
     & "$PSScriptRoot\06_export.ps1"

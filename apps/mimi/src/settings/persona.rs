@@ -130,6 +130,23 @@ pub fn admin_avatar(arg: &str) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+/// размытый тёмный фон 960×540: сильно уменьшить и плавно растянуть обратно
+fn soft_back(src: &Pixmap) -> Option<Pixmap> {
+    let fit = |src: &Pixmap, w: u32, h: u32| -> Option<Pixmap> {
+        let k = (w as f32 / src.width() as f32).max(h as f32 / src.height() as f32);
+        let mut d = Pixmap::new(w, h)?;
+        let p = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+        d.draw_pixmap(0, 0, src.as_ref(), &p, Transform::from_scale(k, k).post_translate((w as f32 - src.width() as f32 * k) / 2.0, (h as f32 - src.height() as f32 * k) / 2.0), None);
+        Some(d)
+    };
+    let mut o = fit(&fit(&fit(src, 480, 270)?, 240, 135)?, 960, 540)?;
+    for p in o.data_mut().chunks_exact_mut(4) {
+        for (c, t) in p.iter_mut().zip([28.0f32, 18.0, 52.0]) { *c = (*c as f32 * 0.62 + t * 0.38) as u8; }
+        p[3] = 255;
+    }
+    Some(o)
+}
+
 pub fn admin_lock(arg: &str) -> i32 {
     let screen = windir().join(r"Web\Screen");
     // прежние свои картинки убрать; новое имя каждый раз, иначе Windows покажет старую из кэша
@@ -137,6 +154,11 @@ pub fn admin_lock(arg: &str) -> i32 {
         for e in rd.flatten() {
             if e.file_name().to_string_lossy().starts_with("mimios_lock_user_") { let _ = std::fs::remove_file(e.path()); }
         }
+    }
+    // фон экрана приветствия: та же картинка, размытая и затемнённая
+    let _ = std::fs::remove_file(crate::greet::back_user());
+    if arg != "default" {
+        if let Some(pm) = load_any(Path::new(arg), 1024).and_then(|p| soft_back(&p)) { let _ = pm.save_png(crate::greet::back_user()); }
     }
     let target = if arg == "default" { PathBuf::from(LOCK_DEFAULT) } else {
         let src = PathBuf::from(arg);
@@ -150,12 +172,14 @@ pub fn admin_lock(arg: &str) -> i32 {
     if ok { 0 } else { 1 }
 }
 
-/// `--apply-look theme=dark wall="…" avatar=mimi rotate=1`: выбор из установщика при первом входе
+/// `--apply-look theme=auto|light|dark wall="…" avatar=mimi rotate=1`: выбор из установщика при первом входе
 pub fn apply_look(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().find_map(|a| a.strip_prefix(&format!("{k}="))).map(|v| v.trim_matches('"').to_string()).unwrap_or_default();
-    super::apply_theme(get("theme") != "light");
     let wall = get("wall");
     if !wall.is_empty() && Path::new(&wall).exists() { super::set_wallpaper(&wall); }
+    use crate::look::{set_mode, Mode};
+    let mode = match get("theme").as_str() { "light" => Mode::Light, "dark" => Mode::Dark, _ => Mode::Auto };
+    set_mode(mode);
     set_flag("WallRotate", get("rotate") == "1");
     crate::shell::mark_rotated();
     if get("avatar") == "astolfo" && setting("AvatarChoice").as_deref() == Some("mimi") {

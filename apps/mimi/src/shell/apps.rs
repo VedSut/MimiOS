@@ -7,26 +7,26 @@ use crate::widgets::{icon, Ic};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MimiApp { Files, Settings, Monitor, Store }
+pub enum MimiApp { Files, Settings, Monitor, Store, Terminal }
 
 impl MimiApp {
     pub fn key(self) -> &'static str {
-        match self { MimiApp::Files => "mimi:files", MimiApp::Settings => "mimi:settings", MimiApp::Monitor => "mimi:monitor", MimiApp::Store => "mimi:store" }
+        match self { MimiApp::Files => "mimi:files", MimiApp::Settings => "mimi:settings", MimiApp::Monitor => "mimi:monitor", MimiApp::Store => "mimi:store", MimiApp::Terminal => "mimi:terminal" }
     }
     pub fn class(self) -> &'static str {
-        match self { MimiApp::Files => "MimiFiles", MimiApp::Settings => "MimiSettings", MimiApp::Monitor => "MimiMonitor", MimiApp::Store => "MimiStore" }
+        match self { MimiApp::Files => "MimiFiles", MimiApp::Settings => "MimiSettings", MimiApp::Monitor => "MimiMonitor", MimiApp::Store => "MimiStore", MimiApp::Terminal => "MimiTerminal" }
     }
     pub fn arg(self) -> &'static str {
-        match self { MimiApp::Files => "--files", MimiApp::Settings => "--settings", MimiApp::Monitor => "--monitor", MimiApp::Store => "--store" }
+        match self { MimiApp::Files => "--files", MimiApp::Settings => "--settings", MimiApp::Monitor => "--monitor", MimiApp::Store => "--store", MimiApp::Terminal => "--terminal" }
     }
     pub fn name(self) -> &'static str {
-        match self { MimiApp::Files => "Mimi Files", MimiApp::Settings => "Mimi Settings", MimiApp::Monitor => "Mimi Monitor", MimiApp::Store => "Mimi Store" }
+        match self { MimiApp::Files => "Mimi Files", MimiApp::Settings => "Mimi Settings", MimiApp::Monitor => "Mimi Monitor", MimiApp::Store => "Mimi Store", MimiApp::Terminal => "Mimi Terminal" }
     }
     pub fn from_class(c: &str) -> Option<MimiApp> {
-        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store].into_iter().find(|m| m.class() == c)
+        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal].into_iter().find(|m| m.class() == c)
     }
     pub fn from_key(k: &str) -> Option<MimiApp> {
-        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store].into_iter().find(|m| m.key() == k)
+        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal].into_iter().find(|m| m.key() == k)
     }
 }
 
@@ -44,6 +44,8 @@ pub struct App {
     pub icon: IconSrc,
     pub kw: String,
     pub system: bool,
+    /// у ярлыка есть параметры запуска
+    pub has_args: bool,
 }
 
 /// ключ приложения по пути exe
@@ -53,18 +55,19 @@ fn sys32(n: &str) -> String { windir().join("System32").join(n).to_string_lossy(
 
 fn builtins() -> Vec<App> {
     let mut v = Vec::new();
-    for m in [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store] {
+    for m in [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal] {
         let kw = match m {
             MimiApp::Files => "файлы проводник explorer папки files менеджер",
             MimiApp::Settings => "параметры настройки settings панель управления",
             MimiApp::Monitor => "диспетчер задач процессы task manager монитор",
             MimiApp::Store => "магазин store программы установить скачать браузер игры",
+            MimiApp::Terminal => "терминал консоль командная строка powershell cmd wt",
         };
-        v.push(App { name: m.name().into(), key: m.key().into(), launch: Launch::Mimi(m), icon: IconSrc::Mimi(m), kw: kw.into(), system: false });
+        v.push(App { name: m.name().into(), key: m.key().into(), launch: Launch::Mimi(m), icon: IconSrc::Mimi(m), kw: kw.into(), system: false, has_args: false });
     }
     let mut add = |name: &str, exe: String, args: &str, kw: &str| {
         if Path::new(&exe).exists() {
-            v.push(App { name: name.into(), key: exe_key(&exe), launch: Launch::Exe(exe.clone(), args.into()), icon: IconSrc::Shell(exe), kw: kw.into(), system: true });
+            v.push(App { name: name.into(), key: exe_key(&exe), launch: Launch::Exe(exe.clone(), args.into()), icon: IconSrc::Shell(exe), kw: kw.into(), system: true, has_args: false });
         }
     };
     add("Блокнот", sys32("notepad.exe"), "", "notepad текст");
@@ -80,7 +83,7 @@ fn builtins() -> Vec<App> {
 }
 
 /// путь цели ярлыка .lnk
-pub fn lnk_target(p: &Path) -> Option<String> {
+pub fn lnk_target(p: &Path) -> Option<(String, bool)> {
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -92,7 +95,9 @@ pub fn lnk_target(p: &Path) -> Option<String> {
         let mut buf = [0u16; 1024];
         sl.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
         let s = from_wide(&buf);
-        if s.is_empty() { None } else { Some(expand_env(&s)) }
+        let mut args = [0u16; 512];
+        let has_args = sl.GetArguments(&mut args).is_ok() && !from_wide(&args).trim().is_empty();
+        if s.is_empty() { None } else { Some((expand_env(&s), has_args)) }
     }
 }
 
@@ -109,7 +114,7 @@ fn scan(dir: &Path, depth: u32, out: &mut Vec<App>) {
         let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let ln = name.to_lowercase();
         if ln.contains("uninstall") || ln.contains("удалить") || ln.contains("удаление") || ln == "desktop" || ln.starts_with("readme") || ln.contains("справка") || ln.contains(" help") { continue; }
-        let target = if ext == "lnk" { lnk_target(&p) } else { None };
+        let (target, has_args) = match if ext == "lnk" { lnk_target(&p) } else { None } { Some((t, a)) => (Some(t), a), None => (None, false) };
         if let Some(t) = &target {
             let tl = t.to_lowercase();
             if tl.ends_with(".txt") || tl.ends_with(".chm") || tl.ends_with(".pdf") || tl.ends_with(".html") || tl.ends_with(".htm") || tl.contains("unins") { continue; }
@@ -124,6 +129,7 @@ fn scan(dir: &Path, depth: u32, out: &mut Vec<App>) {
             icon: IconSrc::Shell(p.to_string_lossy().to_string()),
             kw: folder,
             system,
+            has_args,
         });
     }
 }
@@ -135,15 +141,32 @@ pub fn catalog() -> Vec<App> {
     let ad = PathBuf::from(env("APPDATA")).join(r"Microsoft\Windows\Start Menu\Programs");
     scan(&pd, 0, &mut found);
     scan(&ad, 0, &mut found);
-    for a in found {
-        if v.iter().any(|b| b.key == a.key || b.name.eq_ignore_ascii_case(&a.name)) { continue; }
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    for mut a in found {
+        if v.iter().any(|b| same(&b.name, &a.name)) { continue; }
+        if v.iter().any(|b| b.key == a.key) {
+            // та же программа с другими параметрами (веб-приложения браузера, консоли разработчика) —
+            // отдельная запись, ключ — сам ярлык
+            let Launch::Path(p) = &a.launch else { continue };
+            if !a.has_args { continue; }
+            a.key = exe_key(p);
+        }
         v.push(a);
     }
     v.sort_by_key(|a| a.name.to_lowercase());
     v
 }
 
+/// командная строка и PowerShell открываются в Mimi Terminal
+fn console(a: &App) -> Option<bool> {
+    let Launch::Exe(e, args) = &a.launch else { return None };
+    if !args.is_empty() { return None; }
+    let e = e.to_lowercase();
+    if e.ends_with("\\cmd.exe") { Some(true) } else if e.ends_with("\\powershell.exe") { Some(false) } else { None }
+}
+
 pub fn launch(a: &App) {
+    if let Some(cmd) = console(a) { crate::term::open(if cmd { &["cmd"] } else { &[] }); return; }
     match &a.launch {
         Launch::Path(p) => { shell_open(p, None, None, None); }
         Launch::Exe(e, args) => { shell_open(e, if args.is_empty() { None } else { Some(args) }, None, Some(&home().to_string_lossy())); }
@@ -152,6 +175,7 @@ pub fn launch(a: &App) {
 }
 
 pub fn launch_admin(a: &App) {
+    if let Some(cmd) = console(a) { crate::term::open_admin(cmd); return; }
     match &a.launch {
         Launch::Path(p) => { shell_open(p, None, Some("runas"), None); }
         Launch::Exe(e, args) => { shell_open(e, if args.is_empty() { None } else { Some(args) }, Some("runas"), None); }
@@ -171,7 +195,7 @@ pub fn default_dock(apps: &[App]) -> Vec<String> {
 
 pub fn default_start(apps: &[App]) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    let want = ["firefox.exe", "mimi:files", "mimi:settings", "mimi:store", "mimi:monitor", "notepad.exe", "7zfm.exe", "cmd.exe", "powershell.exe", "mspaint.exe", "control.exe"];
+    let want = ["firefox.exe", "mimi:files", "mimi:settings", "mimi:store", "mimi:monitor", "notepad.exe", "7zfm.exe", "mimi:terminal", "mspaint.exe", "control.exe"];
     for w in want {
         if let Some(a) = apps.iter().find(|a| a.key.ends_with(w)) { if !v.contains(&a.key) { v.push(a.key.clone()); } }
     }
@@ -193,10 +217,11 @@ pub fn save_pins(name: &str, v: &[String]) {
 /// значок приложения MimiOS: цветная плитка с символом
 pub fn mimi_tile(c: &mut Canvas, m: MimiApp, x: f32, y: f32, s: f32) {
     let (bg, ic, fg) = match m {
-        MimiApp::Files => (Rgba::rgb(92, 84, 230), Ic::Folder, Rgba::rgb(255, 255, 255)),
-        MimiApp::Settings => (Rgba::rgb(232, 106, 146), Ic::Sliders, Rgba::rgb(255, 255, 255)),
-        MimiApp::Monitor => (Rgba::rgb(36, 33, 56), Ic::Task, Rgba::rgb(240, 122, 160)),
-        MimiApp::Store => (Rgba::rgb(255, 196, 92), Ic::Download, Rgba::rgb(60, 40, 30)),
+        MimiApp::Files => (Rgba::rgb(241, 160, 186), Ic::Folder, Rgba::rgb(74, 47, 40)),
+        MimiApp::Settings => (Rgba::rgb(247, 232, 224), Ic::Sliders, Rgba::rgb(74, 47, 40)),
+        MimiApp::Monitor => (Rgba::rgb(203, 70, 115), Ic::Task, Rgba::rgb(255, 255, 255)),
+        MimiApp::Store => (Rgba::rgb(240, 184, 96), Ic::Download, Rgba::rgb(74, 47, 40)),
+        MimiApp::Terminal => (Rgba::rgb(150, 208, 186), Ic::Terminal, Rgba::rgb(74, 47, 40)),
     };
     c.rrect(x + s * 0.06, y + s * 0.06, s * 0.88, s * 0.88, s * 0.26, bg);
     let is = s * 0.52;

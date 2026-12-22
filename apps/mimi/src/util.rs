@@ -316,7 +316,29 @@ pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Opt
 }
 
 /// запустить с повышением прав и дождаться; Some(код выхода)
-pub fn run_elevated_wait(exe: &str, args: &str) -> Option<u32> {
+pub fn run_elevated_wait(exe: &str, args: &str) -> Option<u32> { elevated(exe, args, false) }
+
+/// то же, но окно программы видно: у установщика есть свой мастер
+pub fn run_elevated_visible(exe: &str, args: &str) -> Option<u32> { elevated(exe, args, true) }
+
+/// ждать процесс; если у потока есть окна, они продолжают перерисовываться
+unsafe fn wait_process(h: HANDLE) {
+    use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if crate::host::window_count() == 0 { WaitForSingleObject(h, INFINITE); return; }
+    let what = QS_PAINT | QS_TIMER | QS_SENDMESSAGE | QS_POSTMESSAGE;
+    loop {
+        if MsgWaitForMultipleObjects(1, &h, 0, INFINITE, what) == WAIT_OBJECT_0 { return; }
+        let mut m: MSG = std::mem::zeroed();
+        // ввод не трогаем: щелчки по ждущему окну не должны запустить второе такое же действие
+        while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE | (what << 16)) != 0 {
+            if m.message == WM_QUIT { PostQuitMessage(m.wParam as i32); return; }
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+fn elevated(exe: &str, args: &str, visible: bool) -> Option<u32> {
     use windows_sys::Win32::System::Threading::*;
     unsafe {
         let t = wide(exe);
@@ -328,9 +350,9 @@ pub fn run_elevated_wait(exe: &str, args: &str) -> Option<u32> {
         sei.lpVerb = v.as_ptr();
         sei.lpFile = t.as_ptr();
         sei.lpParameters = a.as_ptr();
-        sei.nShow = SW_HIDE as i32;
+        sei.nShow = if visible { SW_SHOWNORMAL } else { SW_HIDE as i32 };
         if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() { return None; }
-        WaitForSingleObject(sei.hProcess, INFINITE);
+        wait_process(sei.hProcess);
         let mut code = 0u32;
         GetExitCodeProcess(sei.hProcess, &mut code);
         CloseHandle(sei.hProcess);
@@ -359,29 +381,22 @@ pub fn spawn_mimi(args: &[&str]) -> bool { spawn_detached(&mimi_exe(), args) }
 
 // ------------------------------------------------------------------ буфер обмена
 
-pub fn clipboard_set_text(s: &str) {
-    use windows_sys::Win32::System::DataExchange::*;
-    use windows_sys::Win32::System::Memory::*;
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
-        EmptyClipboard();
-        let w = wide(s);
-        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
-        if !h.is_null() {
-            let p = GlobalLock(h) as *mut u16;
-            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-            GlobalUnlock(h);
-            SetClipboardData(13, h);
-        }
-        CloseClipboard();
+/// открыть буфер; другая программа могла занять его на миг, поэтому несколько попыток (до ~120 мс)
+pub fn clipboard_open() -> bool {
+    for i in 0..12 {
+        if unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut()) } != 0 { return true; }
+        if i < 11 { std::thread::sleep(std::time::Duration::from_millis(10)); }
     }
+    false
 }
+
+pub fn clipboard_set_text(s: &str) { set_clipboard(s); }
 
 pub fn clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        if !clipboard_open() { return None; }
         let h = GetClipboardData(13);
         let r = if h.is_null() { None } else {
             let p = GlobalLock(h) as *const u16;
@@ -395,12 +410,13 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 /// файлы в буфер обмена (CF_HDROP + «Preferred DropEffect»: копировать или вырезать)
-pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) {
+pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
+        if !clipboard_open() { return false; }
         EmptyClipboard();
+        let mut ok = false;
         let mut list: Vec<u16> = Vec::new();
         for p in paths { list.extend(p.to_string_lossy().encode_utf16()); list.push(0); }
         list.push(0);
@@ -413,7 +429,7 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) {
             (*df).fWide = 1;
             std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, p.add(head), list.len() * 2);
             GlobalUnlock(h);
-            SetClipboardData(15, h);
+            ok = !SetClipboardData(15, h).is_null();
         }
         let fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
         let h2 = GlobalAlloc(GMEM_MOVEABLE, 4);
@@ -424,6 +440,7 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) {
             SetClipboardData(fmt, h2);
         }
         CloseClipboard();
+        ok
     }
 }
 
@@ -434,7 +451,7 @@ pub fn clipboard_files() -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
     let mut cut = false;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return (out, cut); }
+        if !clipboard_open() { return (out, cut); }
         let h = GetClipboardData(15);
         if !h.is_null() {
             let hd = h as HDROP;
@@ -570,7 +587,7 @@ pub fn set_clipboard(s: &str) -> bool {
     use windows_sys::Win32::System::Memory::*;
     let w = wide(s);
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+        if !clipboard_open() { return false; }
         EmptyClipboard();
         let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
         let mut ok = false;

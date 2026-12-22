@@ -159,7 +159,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if n.chars().any(|c| "\\/:*?\"<>|".contains(c)) { return Err("В имени нельзя использовать \\ / : * ? \" < > |".into()); }
     let to = path.with_file_name(n);
     if to == path { return Ok(to); }
-    if to.exists() && !to.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()) { return Err("Объект с таким именем уже есть.".into()); }
+    if to.exists() && to.to_string_lossy().to_lowercase() != path.to_string_lossy().to_lowercase() { return Err("Объект с таким именем уже есть.".into()); }
     std::fs::rename(path, &to).map(|_| to.clone()).map_err(|e| match e.raw_os_error() {
         Some(5) => "Нет доступа.".into(),
         Some(32) => "Файл открыт в другой программе.".into(),
@@ -178,9 +178,28 @@ pub fn free_name(dir: &Path, base: &str, ext: &str) -> PathBuf {
 }
 
 pub fn properties(paths: &[PathBuf]) {
+    if paths.len() > 1 && multi_properties(paths) { return; }
     if let Some(p) = paths.first() {
         let w = wide(&p.to_string_lossy());
         unsafe { SHObjectProperties(std::ptr::null_mut(), SHOP_FILEPATH as u32, w.as_ptr(), std::ptr::null()); }
+    }
+}
+
+/// общие свойства нескольких файлов: суммарный размер и число, как в Проводнике
+fn multi_properties(paths: &[PathBuf]) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let mut ids = Vec::new();
+        for p in paths {
+            let w = wide(&p.to_string_lossy());
+            let id = ILCreateFromPathW(PCWSTR(w.as_ptr()));
+            if !id.is_null() { ids.push(id as *const _); }
+        }
+        let r = SHCreateShellItemArrayFromIDLists(&ids).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)).and_then(|d| SHMultiFileProperties(&d, 0));
+        for id in ids { ILFree(Some(id)); }
+        r.is_ok()
     }
 }
 
@@ -363,7 +382,7 @@ pub fn recent(limit: usize) -> Vec<Entry> {
     for (_, l) in links {
         if out.len() >= limit { break; }
         if let Some(t) = crate::shell::apps::lnk_target(&l) {
-            let p = PathBuf::from(t);
+            let p = PathBuf::from(t.0);
             if let Some(e) = Entry::from_path(&p) { if !e.dir { out.push(e); } }
         }
     }

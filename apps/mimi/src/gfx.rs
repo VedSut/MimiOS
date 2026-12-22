@@ -44,59 +44,78 @@ pub struct Pal {
     /// «голос Mimi»: фон её реплик и подсказок (какао, как её худи) и текст на нём
     pub voice: Rgba,
     pub on_voice: Rgba,
-    /// поверхность групп настроек (на светлой теме — белая, на тёмной — чуть светлее фона)
+    /// поверхность карточек и групп
     pub surface: Rgba,
+    /// боковая панель и док: какао
+    pub side: Rgba,
+    pub side_in: Rgba,
+    pub side_hover: Rgba,
+    pub on_side: Rgba,
+    pub side_muted: Rgba,
+    /// светлая карточка-обложка страницы и отмеченный пункт боковой панели
+    pub hero: Rgba,
+    /// светлый тон акцента для контуров и отметок на какао
+    pub glow: Rgba,
+    pub on_hero: Rgba,
+    /// выбранная вкладка
+    pub nav: Rgba,
+    pub on_nav: Rgba,
+    /// выключенный переключатель, пустая часть шкалы
+    pub off: Rgba,
+    /// графики: память, диск, сеть (процессор — цвет акцента)
+    pub g_mem: Rgba,
+    pub g_disk: Rgba,
+    pub g_net: Rgba,
 }
 
-pub const LIGHT: Pal = Pal {
-    dark: false,
-    bg: Rgba::rgb(243, 242, 249),
-    card: Rgba::rgb(255, 255, 255),
-    hover: Rgba::rgb(240, 238, 251),
-    press: Rgba::rgb(228, 225, 250),
-    ink: Rgba::rgb(36, 27, 41),
-    muted: Rgba::rgb(102, 92, 112),
-    faint: Rgba::rgb(160, 152, 170),
-    accent: Rgba::rgb(92, 84, 230),
-    on_accent: Rgba::rgb(255, 255, 255),
-    chip: Rgba::rgb(234, 232, 252),
-    line: Rgba::rgb(228, 226, 240),
-    pink: Rgba::rgb(232, 106, 146),
-    danger: Rgba::rgb(222, 64, 92),
-    ok: Rgba::rgb(40, 164, 104),
-    warn: Rgba::rgb(226, 150, 40),
-    sel: Rgba::rgb(226, 223, 253),
-    shadow: Rgba::rgb(70, 60, 140),
-    glass: Rgba(250, 249, 255, 246),
-    voice: Rgba::rgb(78, 52, 46),
-    on_voice: Rgba::rgb(252, 243, 234),
-    surface: Rgba::rgb(255, 255, 255),
-};
+/// палитра «Какао»: нейтральные цвета постоянны, акцент приходит из обоев или настроек
+pub fn palette(dark: bool, accent: Rgba) -> Pal {
+    use crate::look::tone;
+    let c = Rgba::rgb;
+    if !dark {
+        let ac = tone(accent, 0.575, 0.08, 0.17);
+        let white = c(255, 255, 255);
+        Pal {
+            dark, bg: c(247, 241, 240), card: white, surface: white,
+            hover: c(246, 238, 236), press: c(236, 224, 221),
+            ink: c(51, 33, 28), muted: c(122, 96, 88), faint: c(172, 150, 143),
+            accent: ac, on_accent: white, chip: white.mix(ac, 0.13), sel: white.mix(ac, 0.15),
+            line: c(240, 229, 227), pink: ac, danger: c(196, 48, 56), ok: c(54, 138, 110), warn: c(196, 128, 28),
+            shadow: c(74, 47, 40), glass: Rgba(255, 252, 251, 250), voice: c(74, 47, 40), on_voice: c(252, 243, 238),
+            side: c(74, 47, 40), side_in: c(94, 64, 55), side_hover: c(88, 59, 50), on_side: c(247, 234, 229), side_muted: c(206, 180, 170),
+            glow: tone(accent, 0.86, 0.06, 0.10), hero: tone(accent, 0.875, 0.05, 0.075), on_hero: c(74, 47, 40), nav: c(74, 47, 40), on_nav: white, off: c(228, 213, 209),
+            g_mem: c(138, 90, 68), g_disk: c(66, 146, 124), g_net: c(196, 136, 40),
+        }
+    } else {
+        let ac = tone(accent, 0.74, 0.08, 0.14);
+        let sf = c(45, 32, 28);
+        Pal {
+            dark, bg: c(32, 22, 19), card: c(50, 36, 31), surface: sf,
+            hover: c(60, 44, 38), press: c(72, 53, 46),
+            ink: c(250, 239, 234), muted: c(196, 170, 160), faint: c(142, 116, 107),
+            accent: ac, on_accent: c(44, 24, 20), chip: sf.mix(ac, 0.18), sel: sf.mix(ac, 0.24),
+            line: c(66, 49, 43), pink: ac, danger: c(238, 108, 108), ok: c(112, 196, 162), warn: c(232, 172, 84),
+            shadow: c(0, 0, 0), glass: Rgba(44, 31, 27, 250), voice: c(247, 232, 224), on_voice: c(74, 47, 40),
+            side: c(24, 16, 14), side_in: c(48, 34, 29), side_hover: c(42, 30, 26), on_side: c(247, 234, 229), side_muted: c(178, 151, 141),
+            glow: tone(accent, 0.84, 0.06, 0.11), hero: tone(accent, 0.40, 0.05, 0.075), on_hero: c(255, 242, 238), nav: c(247, 232, 224), on_nav: c(58, 37, 31), off: c(84, 64, 56),
+            g_mem: c(210, 160, 132), g_disk: c(116, 194, 172), g_net: c(228, 178, 92),
+        }
+    }
+}
 
-pub const DARK: Pal = Pal {
-    dark: true,
-    bg: Rgba::rgb(22, 21, 30),
-    card: Rgba::rgb(33, 31, 45),
-    hover: Rgba::rgb(44, 41, 60),
-    press: Rgba::rgb(54, 50, 76),
-    ink: Rgba::rgb(242, 237, 244),
-    muted: Rgba::rgb(166, 158, 176),
-    faint: Rgba::rgb(108, 105, 130),
-    accent: Rgba::rgb(132, 122, 255),
-    on_accent: Rgba::rgb(255, 255, 255),
-    chip: Rgba::rgb(52, 47, 84),
-    line: Rgba::rgb(50, 47, 66),
-    pink: Rgba::rgb(240, 122, 160),
-    danger: Rgba::rgb(240, 94, 118),
-    ok: Rgba::rgb(70, 200, 130),
-    warn: Rgba::rgb(240, 170, 60),
-    sel: Rgba::rgb(58, 52, 100),
-    shadow: Rgba::rgb(0, 0, 0),
-    glass: Rgba(30, 28, 42, 246),
-    voice: Rgba::rgb(246, 232, 218),
-    on_voice: Rgba::rgb(70, 46, 40),
-    surface: Rgba::rgb(31, 29, 41),
-};
+impl Pal {
+    /// палитра для всего, что лежит на какао: док, боковая панель, игровая панель
+    pub fn on_cocoa(&self) -> Pal {
+        let ac = self.glow;
+        Pal { dark: true, bg: self.side, card: self.side, surface: self.side_in, hover: self.side_hover, press: self.side_in, ink: self.on_side, muted: self.side_muted,
+              faint: self.side_muted.mix(self.side, 0.35), line: self.side_in, chip: self.side_in, off: self.side_in.mix(self.on_side, 0.12), sel: self.side_in, accent: ac, on_accent: self.nav_dark(), ..*self }
+    }
+    fn nav_dark(&self) -> Rgba { Rgba::rgb(74, 47, 40) }
+    /// док одинаковый в обеих темах: какао со светлым рядом приложений
+    pub fn dock(&self) -> (Rgba, Rgba) {
+        if self.dark { (Rgba(42, 28, 24, 250), Rgba::rgb(62, 44, 38)) } else { (Rgba(74, 47, 40, 250), Rgba::rgb(98, 67, 58)) }
+    }
+}
 
 pub struct Fonts {
     pub medium: FontRef<'static>,
@@ -407,6 +426,19 @@ impl Canvas {
     }
 
     /// залить всё, кроме скруглённого «окошка» (затемнение с подсветкой)
+    /// закрасить уголки прямоугольника снаружи скругления (обрезать содержимое карточки по её форме)
+    pub fn corners(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        for (cx, cy, sx, sy) in [(x, y, 1.0, 1.0), (x + w, y, -1.0, 1.0), (x, y + h, 1.0, -1.0), (x + w, y + h, -1.0, -1.0)] {
+            let k = 0.5523 * r;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy);
+            pb.line_to(cx + sx * r, cy);
+            pb.cubic_to(cx + sx * (r - k), cy, cx, cy + sy * (r - k), cx, cy + sy * r);
+            pb.close();
+            if let Some(p) = pb.finish() { self.path_fill(&p, c); }
+        }
+    }
+
     pub fn fill_except(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
         let (cw, ch) = (self.w(), self.h());
         let Some(hole) = rrect_path(x, y, w, h, r) else { self.rect(0.0, 0.0, cw, ch, c); return };
@@ -440,6 +472,23 @@ impl Canvas {
             let p = PixmapPaint { opacity, ..Default::default() };
             self.pm.draw_pixmap(px, py, spm.as_ref(), &p, Transform::identity(), self.mask.as_ref());
         }
+    }
+
+    /// картинка со скруглёнными углами, заполняет прямоугольник целиком (лишнее обрезается)
+    pub fn image_round(&mut self, img: &Img, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let k = (w / img.w() as f32).max(h / img.h() as f32);
+        let (dw, dh) = (img.w() as f32 * k, img.h() as f32 * k);
+        let (cw, ch) = (((w * self.s).round() as u32).max(1), ((h * self.s).round() as u32).max(1));
+        let Some(mut tmp) = Pixmap::new(cw, ch) else { return };
+        let (sw, sh) = ((dw * self.s).round().max(1.0), (dh * self.s).round().max(1.0));
+        if let Some((_, _, spm)) = img.scaled(sw as u32, sh as u32).as_ref() {
+            tmp.draw_pixmap(((cw as f32 - sw) / 2.0).round() as i32, ((ch as f32 - sh) / 2.0).round() as i32, spm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        let mut m = Mask::new(cw, ch).unwrap();
+        if let Some(p) = rrect_path(0.0, 0.0, cw as f32, ch as f32, r * self.s) { m.fill_path(&p, FillRule::Winding, true, Transform::identity()); }
+        tmp.apply_mask(&m);
+        let mask = self.mask.as_ref();
+        self.pm.draw_pixmap((x * self.s).round() as i32, (y * self.s).round() as i32, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), mask);
     }
 
     /// картинка с произвольным преобразованием (для питомца: отражение, сжатие)

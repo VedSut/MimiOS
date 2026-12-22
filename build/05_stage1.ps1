@@ -126,8 +126,9 @@ try {
     'MixedRealityOpenXRSvc', 'spectrum', 'perceptionsimulation', 'SharedRealitySvc', 'NaturalAuthentication',
     'wcncsvc', 'WFDSConMgrSvc', 'embeddedmode', 'EntAppSvc', 'DmEnrollmentSvc', 'DialogBlockingService',
     'uhssvc', 'WMPNetworkSvc', 'AppVClient', 'UevAgentService', 'WarpJITSvc', 'tzautoupdate', 'MsKeyboardFilter',
-    # сенсорная клавиатура и панель эмодзи (TextInputHost), режим «в самолёте»
-    'TabletInputService', 'RmSvc'
+    # сенсорная клавиатура и панель эмодзи (TextInputHost). RmSvc не трогаем: без неё
+    # не работают переключатели Wi-Fi, Bluetooth и режима полёта в быстрых настройках, а сама она запускается по требованию
+    'TabletInputService'
   )
   # то же, что отключает 02_install.ps1: там защищённые ключи молча не записывались
   $off02 = 'WinDefend', 'WdNisSvc', 'WdNisDrv', 'WdFilter', 'WdBoot', 'Sense', 'SecurityHealthService', 'wscsvc',

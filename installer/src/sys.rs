@@ -250,10 +250,22 @@ pub fn drvload(inf: &Path) -> bool {
 
 // ---------------------------------------------------------------- процессы
 
+/// вывод консольных программ: UTF-8, а если это не он — кодировка OEM (diskpart и DISM пишут по-русски в cp866)
+fn decode(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) { return s.to_string(); }
+    #[link(name = "kernel32")] extern "system" { fn MultiByteToWideChar(cp: u32, fl: u32, s: *const u8, n: i32, w: *mut u16, wn: i32) -> i32; }
+    unsafe {
+        let n = MultiByteToWideChar(1, 0, b.as_ptr(), b.len() as i32, std::ptr::null_mut(), 0).max(0);
+        let mut w = vec![0u16; n as usize];
+        MultiByteToWideChar(1, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+        String::from_utf16_lossy(&w)
+    }
+}
+
 pub fn run_quiet(exe: &str, args: &[&str]) -> std::io::Result<(i32, String)> {
     let out = Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    let mut s = decode(&out.stdout);
+    s.push_str(&decode(&out.stderr));
     Ok((out.status.code().unwrap_or(-1), s))
 }
 
@@ -278,11 +290,11 @@ fn run_progress(exe: &str, args: &[String], mut on_pct: impl FnMut(f32)) -> std:
         }
         if tail.len() > 4096 { tail.clear(); }
     }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() { let _ = e.read_to_string(&mut err); }
+    let mut err = Vec::new();
+    if let Some(mut e) = child.stderr.take() { let _ = e.read_to_end(&mut err); }
     let code = child.wait()?.code().unwrap_or(-1);
-    let mut s = String::from_utf8_lossy(&all).into_owned();
-    s.push_str(&err);
+    let mut s = decode(&all);
+    s.push_str(&decode(&err));
     Ok((code, s))
 }
 
@@ -549,6 +561,7 @@ pub fn valid_user(u: &str) -> Result<(), &'static str> {
     if t.is_empty() { return Err("Напиши имя пользователя"); }
     if t.chars().count() > 20 { return Err("Имя длиннее 20 символов"); }
     if t.chars().any(|c| "/\\[]:;|=,+*?<>\"@".contains(c)) { return Err("В имени есть запрещённые символы"); }
+    if t.ends_with('.') { return Err("Имя не может заканчиваться точкой"); }
     let l = t.to_lowercase();
     if ["administrator", "администратор", "guest", "гость", "system", "defaultaccount"].contains(&l.as_str()) {
         return Err("Это имя занято системой, придумай другое");
@@ -592,7 +605,7 @@ pub fn choice_steps(t: &str) -> Vec<PostStep> {
         cmd: format!("{mimi} --apply-look theme={} wall=\"{}\" avatar={} rotate={}", get("theme"), get("wall"), get("avatar"), get("rotate")),
     });
     for name in get("apps").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        v.push(PostStep { label: format!("Ставлю {name}"), cmd: format!("{mimi} --store-install \"{name}\"") });
+        v.push(PostStep { label: format!("Ставлю {name}"), cmd: format!("{mimi} --store-install \"{name}\" --first") });
     }
     v
 }
@@ -610,7 +623,7 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
             .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output();
         match r {
             Ok(o) => logtxt.push_str(&format!("[{}] {} -> {:?}\n{}{}\n", i, s.label, o.status.code(),
-                                              String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+                                              decode(&o.stdout), decode(&o.stderr))),
             Err(e) => logtxt.push_str(&format!("[{}] {} -> error {e}\n", i, s.label)),
         }
         let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);

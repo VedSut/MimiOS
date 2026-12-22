@@ -1,6 +1,6 @@
 //! MimiSetup — установщик MimiOS с помощницей Mimi.
 //!   (без аргументов)   в WinPE: настоящая установка; в обычной Windows: демо без записи на диск
-//!   --demo             демо-режим в окне
+//!   --demo             демо-режим в окне; с --full — во весь экран, с настоящей сменой экрана и разрешения
 //!   --firstlogon       первый вход в установленную систему: программы, оформление, приветствие
 //!   --shot <экран> <файл.png> [ширина высота]   отрисовать экран в PNG (для проверки вёрстки)
 #![windows_subsystem = "windows"]
@@ -8,6 +8,9 @@
 mod app;
 mod audio;
 mod gfx;
+#[path = "../../apps/mimi/src/puppet.rs"]
+mod puppet;
+mod screens;
 mod sys;
 
 use std::cell::RefCell;
@@ -26,8 +29,13 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
     static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SIDES: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static MOVE_TO: RefCell<Option<String>> = const { RefCell::new(None) };
     static HWND_MAIN: RefCell<HWND> = const { RefCell::new(std::ptr::null_mut()) };
 }
+
+const MSG_MOVE: u32 = WM_APP + 1;
+const MSG_SCREENS: u32 = WM_APP + 2;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -105,7 +113,9 @@ unsafe fn key_char(vk: u16, lp: LPARAM) -> Option<char> {
 
 fn run_window(mode: Mode) {
     unsafe {
-        SetProcessDPIAware();
+        // у каждого экрана свой масштаб: без этого на втором мониторе окно было бы размытым
+        use windows_sys::Win32::UI::HiDpi::*;
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 { SetProcessDPIAware(); }
         hkls();
         audio::log(&format!("start mode={mode:?}"));
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -123,8 +133,10 @@ fn run_window(mode: Mode) {
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
+        let side = wide("MimiSetupSide");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(side_proc), lpszClassName: side.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_HAND), ..wc });
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let full = mode != Mode::Demo;
+        let full = live(mode);
         let (style, ex, x, y, w, h) = if full {
             (WS_POPUP | WS_VISIBLE, if mode == Mode::FirstLogon { WS_EX_TOPMOST } else { 0 }, 0, 0, sw, sh)
         } else {
@@ -137,6 +149,7 @@ fn run_window(mode: Mode) {
                                    std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
         HWND_MAIN.with(|m| *m.borrow_mut() = hwnd);
         SetTimer(hwnd, 1, 33, None);
+        screens_changed(hwnd);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -162,14 +175,123 @@ unsafe fn after_input(hwnd: HWND) {
     if with_app(|a| a.quit).unwrap_or(false) {
         DestroyWindow(hwnd);
     } else {
+        if let Some(c) = with_app(|a| a.screen_cmd.take()).flatten() { run_screen_cmd(hwnd, c); }
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
+}
+
+/// установщик управляет экранами по-настоящему (не демо в окне)
+pub fn live(mode: Mode) -> bool { mode != Mode::Demo || std::env::args().any(|a| a == "--full") }
+
+/// окна-подсказки на остальных экранах: щелчок по такому окну переносит установщик туда
+fn side_windows(hwnd: HWND, mons: &[screens::Mon], cur: &str) {
+    unsafe {
+        for h in SIDES.with(|s| std::mem::take(&mut *s.borrow_mut())) { DestroyWindow(h); }
+        if mons.len() < 2 || with_app(|a| !live(a.mode)).unwrap_or(true) { return; }
+        let class = wide("MimiSetupSide");
+        for m in mons.iter().filter(|m| m.dev != cur) {
+            let t = wide(&m.dev);
+            let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), t.as_ptr(), WS_POPUP | WS_VISIBLE, m.x, m.y, m.w, m.h,
+                                    std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            SIDES.with(|s| s.borrow_mut().push(h));
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// экраны добавились, пропали или сменили размер: окно остаётся во весь свой экран
+fn screens_changed(hwnd: HWND) {
+    let mons = screens::list();
+    let mut cur = screens::of_window(hwnd);
+    if !mons.iter().any(|m| m.dev == cur) { if let Some(m) = mons.first() { cur = m.dev.clone(); } }
+    let full = with_app(|a| live(a.mode)).unwrap_or(false);
+    if let Some(m) = mons.iter().find(|m| m.dev == cur) {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(hwnd, &mut rc); }
+        if full && (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top) != (m.x, m.y, m.w, m.h) { screens::place(hwnd, m, true); }
+    }
+    side_windows(hwnd, &mons, &cur);
+    with_app(|a| a.set_screens(mons, &cur));
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+}
+
+fn run_screen_cmd(hwnd: HWND, c: screens::Cmd) {
+    use screens::Cmd;
+    let mode = with_app(|a| a.mode).unwrap_or(Mode::Demo);
+    match c {
+        Cmd::MoveTo(dev) => {
+            // при первом входе выбранный экран становится основным: на нём будут рабочий стол и док
+            if mode == Mode::FirstLogon { screens::set_primary(&dev); }
+            if let Some(m) = screens::list().iter().find(|m| m.dev == dev) { screens::place(hwnd, m, live(mode)); }
+        }
+        Cmd::Mode(dev, w, h) => {
+            let ok = live(mode) && screens::set_mode(&dev, w, h, mode == Mode::FirstLogon);
+            if !ok { with_app(|a| a.mode_failed()); }
+        }
+        Cmd::Find => screens::extend(),
+    }
+    screens_changed(hwnd);
+}
+
+/// перенести установщик на экран с этим устройством (щелчок по окну-подсказке)
+fn move_here(dev: String) {
+    let hwnd = HWND_MAIN.with(|m| *m.borrow());
+    MOVE_TO.with(|m| *m.borrow_mut() = Some(dev));
+    unsafe { PostMessageW(hwnd, MSG_MOVE, 0, 0); }
+}
+
+unsafe extern "system" fn side_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
+        WM_LBUTTONUP => {
+            let mut t = [0u16; 64];
+            let n = GetWindowTextW(hwnd, t.as_mut_ptr(), 64) as usize;
+            move_here(String::from_utf16_lossy(&t[..n]));
+            0
+        }
+        WM_PAINT => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let mut c = Canvas::new(rc.right.max(1) as u32, rc.bottom.max(1) as u32);
+            app::draw_side(&mut c);
+            let mut b = Vec::new();
+            c.to_bgra(&mut b);
+            blit(hwnd, &b, c.width(), c.height());
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn blit(hwnd: HWND, b: &[u8], w: u32, h: u32) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w as i32;
+    bmi.bmiHeader.biHeight = -(h as i32);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(hdc, 0, 0, w, h, 0, 0, 0, h, b.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+    EndPaint(hwnd, &ps);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        // смена экранов приходит посреди других вызовов: разбираем её, когда они закончатся
+        WM_DISPLAYCHANGE => { PostMessageW(hwnd, MSG_SCREENS, 0, 0); 0 }
+        WM_EXITSIZEMOVE => { PostMessageW(hwnd, MSG_SCREENS, 0, 0); 0 }
+        MSG_SCREENS => { screens_changed(hwnd); 0 }
+        MSG_MOVE => {
+            if let Some(d) = MOVE_TO.with(|m| m.borrow_mut().take()) { run_screen_cmd(hwnd, screens::Cmd::MoveTo(d)); }
+            0
+        }
         WM_TIMER => {
+            let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 { let m = logical(pt.x, pt.y); with_app(|a| a.mouse = m); }
             if with_app(|a| a.tick()).is_some() { after_input(hwnd); }
             0
         }
@@ -192,6 +314,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if wp as u16 == VK_SHIFT && GetKeyState(VK_MENU as i32) < 0 {
                 next_layout();
                 after_input(hwnd);
+                return 0;
+            }
+            // удержание Enter, пробела и Esc не должно пролистывать экраны: за ними стирание диска
+            let repeat = lp & (1 << 30) != 0;
+            if repeat && matches!(wp as u16, 0x0D | 0x20 | 0x1B) {
+                if wp as u16 == 0x20 { with_app(|a| a.char(' ')); after_input(hwnd); }
                 return 0;
             }
             with_app(|a| a.key(wp as u16, shift));
@@ -234,20 +362,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 true
             });
             if !drawn { return DefWindowProcW(hwnd, msg, wp, lp); }
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w as i32;
-            bmi.bmiHeader.biHeight = -(h as i32);
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            BUF.with(|b| {
-                let b = b.borrow();
-                SetDIBitsToDevice(hdc, 0, 0, w, h, 0, 0, 0, h, b.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
-            });
-            EndPaint(hwnd, &ps);
+            BUF.with(|b| blit(hwnd, &b.borrow(), w, h));
             0
         }
         WM_CLOSE => {

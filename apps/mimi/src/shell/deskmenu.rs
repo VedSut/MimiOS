@@ -305,13 +305,17 @@ fn run(act: Act, index: i32, files: Vec<String>, at: (i32, i32)) {
 fn rename_when_shown(name: String, tries: u32) {
     let done = Desk::open().map(|d| d.edit_name(&name)).unwrap_or(true);
     if !done && tries < 20 {
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let d = with(|s| s.dock);
-            host::later(move || rename_when_shown(name, tries + 1));
-            host::redraw(d);
-        });
+        // повтор — таймером дока: состояние оболочки живёт только в её потоке
+        RENAME.with(|r| *r.borrow_mut() = Some((name, tries + 1)));
+        host::set_timer(with(|s| s.dock), 7, 100);
     }
+}
+
+thread_local! { static RENAME: std::cell::RefCell<Option<(String, u32)>> = const { std::cell::RefCell::new(None) }; }
+
+/// из таймера дока
+pub fn rename_tick() {
+    if let Some((n, t)) = RENAME.with(|r| r.borrow_mut().take()) { rename_when_shown(n, t); }
 }
 
 impl DeskMenu {
@@ -413,10 +417,12 @@ fn card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
     let p = ui.p;
     ui.c.shadow(x, y, w, h, 14.0, 14.0, p.shadow, if p.dark { 150 } else { 64 });
     ui.c.rrect(x, y, w, h, 14.0, p.glass);
-    ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(60, 50, 120, 24) });
+    ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(74, 47, 40, 24) });
 }
 
 impl View for DeskMenu {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         self.keys(ui);

@@ -506,12 +506,14 @@ impl Popup {
 }
 
 impl View for Popup {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let (x, y, w, h) = (PAD, PAD, ui.w - PAD * 2.0, ui.h - PAD * 2.0);
         ui.c.shadow(x, y, w, h, 20.0, 14.0, p.shadow, if p.dark { 160 } else { 70 });
         ui.c.rrect(x, y, w, h, 20.0, p.glass);
-        ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 20.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(60, 50, 120, 24) });
+        ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 20.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(74, 47, 40, 24) });
         match self.kind.clone() {
             Kind::AppMenu { .. } => self.app_menu(ui, x, y, w),
             Kind::Tray => self.tray(ui, x, y, w),

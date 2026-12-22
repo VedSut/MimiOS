@@ -3,12 +3,12 @@
 //! засыпает, когда вы отошли, и замечает, что творится в системе (флешка, зарядка,
 //! интернет, поздний час, долгая работа). Её можно взять мышью и уронить.
 
-use crate::gfx::{Img, Rgba, F};
+use crate::gfx::{Rgba, F};
+use crate::puppet::{self, Kind, Life, Puppet};
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::util::*;
 use crate::widgets::*;
-use std::rc::Rc;
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::Transform;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -17,9 +17,6 @@ const WIN_W: f32 = 270.0;
 const WIN_H: f32 = 290.0;
 const PET_H: f32 = 150.0;
 const SIT_H: f32 = 118.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-enum Pose { Stand, Happy, Oops, Work, Sit }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
@@ -69,7 +66,20 @@ const CHAT: &[(&str, &str)] = &[
 pub struct Pet {
     hwnd: HWND,
     last_pos: (i32, i32),
-    imgs: std::collections::HashMap<Pose, Rc<Img>>,
+    dolls: Vec<Puppet>,
+    /// движения: дыхание, веки, взгляд, пружины волос и хвоста
+    life: Life,
+    drawn_at: f64,
+    /// где Mimi была на прошлом кадре: по скорости отлетают волосы и уши
+    drawn_xy: (f32, f32),
+    last_kind: Kind,
+    /// когда сменилась поза: новая поза упруго подпрыгивает
+    kind_at: f64,
+    /// пока идёт речь — рот двигается
+    talk_until: f64,
+    winked: f64,
+    /// фаза шага: растёт с пройденным путём, а не со временем
+    gait: f32,
     scale: f32,
     /// размер из настроек: 0.8 / 1 / 1.25
     size: f32,
@@ -119,16 +129,6 @@ pub struct Pet {
     danced_at: f64,
 }
 
-fn load(bytes: &[u8], h_px: f32) -> Rc<Img> {
-    let src = Pixmap::decode_png(bytes).expect("png");
-    let k = h_px / src.height() as f32;
-    let (w, h) = ((src.width() as f32 * k).round().max(1.0) as u32, h_px.round().max(1.0) as u32);
-    let mut dst = Pixmap::new(w, h).unwrap();
-    let p = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-    dst.draw_pixmap(0, 0, src.as_ref(), &p, Transform::from_scale(k, k), None);
-    Rc::new(Img::new(dst))
-}
-
 fn size_setting() -> f32 {
     match setting("PetSize").as_deref() { Some("small") => 0.8, Some("big") => 1.25, _ => 1.0 }
 }
@@ -149,7 +149,7 @@ pub fn create() -> HWND {
     let now = host::now();
     let pet = Pet {
         last_pos: (i32::MIN, i32::MIN),
-        hwnd: std::ptr::null_mut(), imgs: Default::default(), scale: 1.0, size: size_setting(), x: 0.0, ground: 0.0, y: 0.0, face_left: false,
+        hwnd: std::ptr::null_mut(), dolls: Vec::new(), life: Life::new(rand_u32()), drawn_at: now, drawn_xy: (0.0, 0.0), last_kind: Kind::Stand, kind_at: -1.0, talk_until: 0.0, winked: 0.0, gait: 0.0, scale: 1.0, size: size_setting(), x: 0.0, ground: 0.0, y: 0.0, face_left: false,
         state: State::Idle, goal: Goal::None,
         next_think: now + 6.0, last_tick: now, bubble: None, press: None, drag_hist: Vec::new(), cpu: crate::sys::procs::CpuTotal::new(),
         cpu_avg: 0.0, cpu_at: 0.0, menu: Menu::default(), next_chat: now + chat_every().map(|c| c.0).unwrap_or(1e9),
@@ -289,12 +289,18 @@ impl Pet {
         self.scale = host::dpi_scale(self.hwnd);
         self.size = size_setting();
         let s = self.scale * self.size;
-        self.imgs.clear();
-        self.imgs.insert(Pose::Stand, load(include_bytes!("../assets/img/mimi_hello.png"), PET_H * s));
-        self.imgs.insert(Pose::Happy, load(include_bytes!("../assets/img/mimi_happy.png"), PET_H * s));
-        self.imgs.insert(Pose::Oops, load(include_bytes!("../assets/img/mimi_oops.png"), PET_H * s));
-        self.imgs.insert(Pose::Work, load(include_bytes!("../assets/img/mimi_work.png"), PET_H * s));
-        self.imgs.insert(Pose::Sit, load(include_bytes!("../assets/img/mimi_sit.png"), SIT_H * s));
+        if self.dolls.is_empty() {
+            let art: [(Kind, &[u8]); 5] = [
+                (Kind::Stand, include_bytes!("../assets/img/mimi_stand.png")), (Kind::Work, include_bytes!("../assets/img/mimi_work.png")),
+                (Kind::Sit, include_bytes!("../assets/img/mimi_sit.png")), (Kind::Happy, include_bytes!("../assets/img/mimi_happy.png")),
+                (Kind::Oops, include_bytes!("../assets/img/mimi_oops.png")),
+            ];
+            self.dolls = art.iter().filter_map(|(k, b)| {
+                let p = Puppet::new(*k, b)?;
+                Some(if *k == Kind::Stand { p.with_hand(include_bytes!("../assets/img/mimi_stand_hand.png")) } else { p })
+            }).collect();
+        }
+        for d in &mut self.dolls { d.prepare(if d.kind == Kind::Sit { SIT_H } else { PET_H } * s); }
         let wa = crate::util::work_area().0;
         self.ground = wa.3 as f32 + 4.0 * self.scale;
         if !matches!(self.state, State::Drag { .. } | State::Fall { .. }) { self.y = self.ground; }
@@ -302,16 +308,18 @@ impl Pet {
 
     fn say(&mut self, text: &str, voice: Option<&str>) {
         self.bubble = Some((text.to_string(), host::now()));
+        self.talk_until = host::now() + (text.chars().count() as f64 * 0.062).clamp(0.5, 3.4);
         if let Some(v) = voice { crate::sounds::play(v); }
     }
 
-    fn pose(&self) -> Pose {
+    fn pose(&self) -> Kind {
         match self.state {
-            State::Hop { .. } | State::Eat { .. } | State::Pat { .. } | State::Dance { .. } => Pose::Happy,
-            State::Drag { .. } | State::Fall { .. } | State::Stretch { .. } => Pose::Oops,
-            State::Sit { .. } | State::Sleep | State::Perch { .. } => Pose::Sit,
-            State::Work => Pose::Work,
-            _ => Pose::Stand,
+            State::Hop { .. } | State::Eat { .. } | State::Pat { .. } | State::Dance { .. } => Kind::Happy,
+            State::Drag { .. } | State::Fall { .. } | State::Stretch { .. } => Kind::Oops,
+            State::Sit { .. } | State::Sleep | State::Perch { .. } => Kind::Sit,
+            // идёт в позе, где ноги стоят врозь: ими и шагает
+            State::Work | State::Walk { .. } | State::Chase { .. } => Kind::Work,
+            _ => Kind::Stand,
         }
     }
 
@@ -507,7 +515,7 @@ impl Pet {
         let was_perched = self.perched();
         match self.state {
             State::Walk { to } => {
-                let sp = 70.0 * s * dt;
+                let sp = 56.0 * self.size * s * dt;
                 if (to - self.x).abs() <= sp {
                     self.x = to;
                     if self.goal == Goal::Dock {
@@ -597,13 +605,55 @@ impl Pet {
         if let Some((_, at)) = &self.bubble { if now - at > 4.0 { self.bubble = None; } }
         if let Some((_, at)) = &self.open_drive { if now - at > 12.0 { self.open_drive = None; } }
         if !matches!(self.state, State::Drag { .. } | State::Fall { .. } | State::Land { .. }) && (self.y - self.ground).abs() > 0.5 { self.y = self.ground; }
-        // дыхание в покое плавное и медленное — 10 кадров/с хватает; во сне ещё реже
+        // в покое 25 кадров/с, без человека за компьютером и во сне — реже
         let iv = match self.state {
-            State::Sleep => 200,
-            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work if self.bubble.is_none() => 100,
+            State::Sleep => 100,
+            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work if self.bubble.is_none() => if idle_s > 60 { 90 } else { 40 },
             _ => 33,
         };
         host::set_timer(self.hwnd, 1, iv);
+    }
+
+    /// движения на этот кадр. head — где голова в окне (логические точки), unit — точек в единице рисунка
+    fn motion(&mut self, now: f64, flip: f32, head: (f32, f32), s: f32, unit: f32, hwnd: HWND) -> puppet::Motion {
+        let dt = (now - self.drawn_at) as f32;
+        self.drawn_at = now;
+        let at = (self.x, self.y);
+        let v = if dt > 0.001 && dt < 0.3 { ((at.0 - self.drawn_xy.0) / dt / s / unit * flip, (at.1 - self.drawn_xy.1) / dt / s / unit) } else { (0.0, 0.0) };
+        self.gait = (self.gait + (v.0.abs() * dt / puppet::STRIDE).min(0.3) * std::f32::consts::TAU) % (std::f32::consts::TAU * 64.0);
+        self.drawn_xy = at;
+        if host::reduced_motion() { return puppet::Motion { lids: if self.state == State::Sleep { [1.0; 2] } else { [0.0; 2] }, ..Default::default() }; }
+        // курсор: рядом — смотрит на него, далеко — занята своим
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetCursorPos(&mut pt); GetWindowRect(hwnd, &mut rc); }
+        let (dx, dy) = ((pt.x - rc.left) as f32 / s - head.0, (pt.y - rc.top) as f32 / s - head.1);
+        let far = (dx * dx + dy * dy).sqrt();
+        let idle = unsafe {
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            GetLastInputInfo(&mut li);
+            windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime)
+        };
+        let look = (far < 620.0 && idle < 6000).then(|| ((dx / (far * 0.35 + 70.0)).clamp(-1.0, 1.0) * flip, (dy / (far * 0.35 + 90.0)).clamp(-1.0, 1.0)));
+        let mut i = puppet::Input { look, vel: v, talk: now < self.talk_until, ..Default::default() };
+        match self.state {
+            State::Sleep => i.asleep = true,
+            State::Walk { .. } => { i.walk = Some(self.gait); i.joy = 0.45; i.look = Some((0.6, 0.0)); }
+            State::Chase { .. } => { i.walk = Some(self.gait * 0.6); i.joy = 1.0; }
+            State::Dance { t0 } => { i.dance = Some((now - t0) as f32 * std::f32::consts::PI * 2.1); i.joy = 1.0; }
+            State::Pat { .. } => { i.squint = true; i.joy = 1.0; i.look = None; }
+            State::Eat { .. } => { i.talk = true; i.joy = 0.8; }
+            State::Hop { .. } => i.joy = 1.0,
+            State::Wave { t0 } => {
+                i.wave = true; i.joy = 0.9;
+                if now - t0 > 0.35 && self.winked != t0 { self.winked = t0; self.life.wink(); }
+            }
+            State::Stretch { .. } => i.squint = true,
+            State::Land { t0 } if self.winked != t0 => { self.winked = t0; self.life.bump(2.2); }
+            _ if far < 130.0 => i.joy = 0.7,
+            _ => {}
+        }
+        self.life.step(dt, &i)
     }
 
     /// слезть с дока: сойти за его ближний край
@@ -627,15 +677,20 @@ impl Pet {
 }
 
 impl View for Pet {
+    fn dismiss(&mut self, _hwnd: HWND) {  }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let now = host::now() as f32;
         let nowd = host::now();
         let pose = self.pose();
-        let Some(img) = self.imgs.get(&pose).cloned() else { return };
+        let Some(di) = self.dolls.iter().position(|d| d.kind == pose) else { return };
         let s = ui.c.s;
-        let (iw, ih) = (img.w() as f32, img.h() as f32);
-        let k = 1.0 / s;
+        // размер рисунка на экране в логических точках: iw*k на ih*k
+        let k = 1.0;
+        let ih = if pose == Kind::Sit { SIT_H } else { PET_H } * self.size;
+        let unit = ih / 500.0;
+        let iw = self.dolls[di].size().0 * unit;
         let pet_h = PET_H * self.size;
         let feet_x = ui.w / 2.0;
         let feet_y = ui.h - 8.0;
@@ -650,11 +705,11 @@ impl View for Pet {
         let (mut sx, mut sy, mut rot, mut dy) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
         let mut hang = false;
         match self.state {
-            State::Idle | State::Work => { let b = (now * 2.3).sin(); sy = 1.0 + 0.012 * b; sx = 1.0 - 0.006 * b; }
-            State::Sit { .. } | State::Perch { .. } => { let b = (now * 1.8).sin(); sy = 1.0 + 0.01 * b; }
-            State::Sleep => { let b = (now * 1.1).sin(); sy = 1.0 + 0.02 * b; sx = 1.0 - 0.008 * b; }
-            State::Walk { .. } => { dy = -(now * 9.0).sin().abs() * 5.0; rot = (now * 9.0).cos() * 2.5; }
-            State::Chase { .. } => { dy = -(now * 14.0).sin().abs() * 9.0; rot = (now * 14.0).cos() * 4.0; }
+            State::Idle | State::Work => {}
+            State::Sit { .. } | State::Perch { .. } => {}
+            State::Sleep => { let b = (now * 1.1).sin(); sy = 1.0 + 0.012 * b; }
+            State::Walk { .. } => rot = 2.5 * flip,
+            State::Chase { .. } => { dy = -(now * 14.0).sin().abs() * 6.0; rot = 5.0 * flip; }
             State::Dance { t0 } => {
                 // ~126 ударов в минуту; громче музыка — выше прыжки
                 let t = (nowd - t0) as f32;
@@ -680,7 +735,7 @@ impl View for Pet {
             }
             State::Wave { t0 } => {
                 let t = ((nowd - t0) / WAVE) as f32;
-                rot = (t * 26.0).sin() * 5.0 * (1.0 - t);
+                rot = (t * 13.0).sin() * 1.6 * (1.0 - t);
                 dy = -(t * 13.0).sin().abs() * 3.0 * (1.0 - t);
             }
             State::Eat { t0 } => {
@@ -702,6 +757,14 @@ impl View for Pet {
             State::Fall { .. } => { rot = (now * 6.0).sin() * 6.0; }
             State::Land { t0 } => { let t = ((nowd - t0) as f32 / 0.25).clamp(0.0, 1.0); let sq = 1.0 - 0.16 * (1.0 - t); sy = sq; sx = 2.0 - sq; }
         }
+        // новая поза упруго встаёт на место
+        if pose != self.last_kind { self.last_kind = pose; self.kind_at = nowd; self.life.bump(1.0); }
+        let since = (nowd - self.kind_at) as f32;
+        if since < 0.5 && !hang && !host::reduced_motion() {
+            let e = (-since * 9.0).exp() * (since * 24.0).cos() * 0.10;
+            sy *= 1.0 - e; sx *= 1.0 + e * 0.7;
+        }
+        let motion = self.motion(nowd, flip, (feet_x, feet_y - ih * 0.8), s, unit, ui.hwnd);
         // тень на «полу» (на доке — на его кромке)
         if !matches!(self.state, State::Drag { .. } | State::Fall { .. }) {
             let sw = iw * k * 0.62 * (1.0 + dy / 300.0);
@@ -709,11 +772,11 @@ impl View for Pet {
         }
         let tf = if hang {
             // висит, взята за голову
-            Transform::from_translate(feet_x, ui.h - pet_h - 8.0).pre_rotate(rot).pre_scale(k * flip, k).pre_translate(-iw / 2.0, 0.0)
+            Transform::from_translate(feet_x, ui.h - pet_h - 8.0).pre_rotate(rot).pre_scale(unit * flip, unit).pre_translate(-iw / unit / 2.0, 0.0)
         } else {
-            Transform::from_translate(feet_x, feet_y + dy).pre_rotate(rot).pre_scale(k * sx * flip, k * sy).pre_translate(-iw / 2.0, -ih)
+            Transform::from_translate(feet_x, feet_y + dy).pre_rotate(rot).pre_scale(unit * sx * flip, unit * sy).pre_translate(-iw / unit / 2.0, -500.0)
         };
-        ui.c.image_tf(&img, tf, 1.0);
+        self.dolls[di].draw(&mut ui.c.pm, tf.post_scale(s, s), &motion, 1.0, None);
         let top = if hang { ui.h - pet_h - 8.0 } else { feet_y + dy - ih * k * sy };
         let bh_img = ih * k * sy;
         // сон: «з-з-з»

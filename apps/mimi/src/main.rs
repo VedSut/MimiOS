@@ -4,6 +4,7 @@
 mod gfx;
 mod host;
 mod icons;
+mod look;
 mod util;
 mod widgets;
 mod admin;
@@ -13,10 +14,13 @@ mod files;
 mod monitor;
 mod settings;
 mod pet;
+mod puppet;
+mod greet;
 mod shell;
 mod sounds;
 mod store;
 mod sys;
+mod term;
 
 
 fn main() {
@@ -33,9 +37,14 @@ fn main() {
         "--files" => files::run(&args[1..]),
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }
+        "--terminal" => term::run(&args[1..]),
         "--store" => store::run(),
-        "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""))),
+        "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""), low.iter().any(|a| a == "--first"))),
         "--store-pending" => std::process::exit(store::install_pending()),
+        "--greet-service" => greet::service(),
+        "--greet" => greet::run(&args[1..], false),
+        "--greet-desk" => greet::run(&[], true),
+        "--do" => greet::perform(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "--apply-look" => std::process::exit(settings::persona::apply_look(&args[1..])),
         "--tour" => { util::shell_cmd("tour"); }
         "--admin" => std::process::exit(admin::run(&args[1..])),

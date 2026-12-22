@@ -4,7 +4,7 @@ pub mod fs;
 pub mod native;
 
 use crate::art::{self, Pose};
-use crate::gfx::F;
+use crate::gfx::{Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::icons::Loader;
 use crate::util::*;
@@ -44,7 +44,7 @@ enum Confirm { Forever(Vec<PathBuf>), BinDelete(Vec<usize>), BinEmpty }
 struct Job { results: Vec<Entry>, done: bool }
 
 const TOP: f32 = 60.0;
-const SIDE: f32 = 236.0;
+const SIDE: f32 = 244.0;
 const CARD_HEAD: f32 = 64.0;
 const STATUS: f32 = 36.0;
 const CELL_W: f32 = 118.0;
@@ -309,7 +309,7 @@ impl Files {
         }
         if e.ext == "lnk" {
             if let Some(t) = crate::shell::apps::lnk_target(&e.path) {
-                let tp = PathBuf::from(&t);
+                let tp = PathBuf::from(&t.0);
                 if tp.is_dir() { self.go(Loc::Dir(tp), true); return; }
             }
         }
@@ -367,7 +367,7 @@ impl Files {
     fn copy(&mut self, cut: bool) {
         let p = self.selected_paths();
         if p.is_empty() || matches!(self.loc, Loc::Bin) { return; }
-        clipboard_set_files(&p, cut);
+        if !clipboard_set_files(&p, cut) { self.toast("Буфер обмена занят другой программой. Попробуйте ещё раз."); return; }
         self.toast(format!("{} {}", if cut { "Вырезано:" } else { "Скопировано:" }, plural(p.len(), "объект", "объекта", "объектов")));
     }
 
@@ -377,7 +377,8 @@ impl Files {
         if files.is_empty() { return; }
         let h = self.hwnd;
         host::later(move || {
-            if cut { fs::move_to(h, &files, &d); clipboard_set_text(""); } else { fs::copy_to(h, &files, &d); }
+            // буфер очищаем, только если файлы и правда переехали
+            if cut { if fs::move_to(h, &files, &d) { clipboard_set_text(""); } } else { fs::copy_to(h, &files, &d); }
             host::with_view(h, |v| { let f = unsafe { &mut *(v as *mut dyn View as *mut Files) }; f.reload(); });
             host::redraw(h);
         });
@@ -527,7 +528,7 @@ impl Files {
                 3 => { self.grid = !self.grid; set_setting("FilesView", if self.grid { "grid" } else { "list" }); }
                 4 => { self.hidden = !self.hidden; set_flag("FilesHidden", self.hidden); self.apply(); }
                 5 => self.reload(),
-                6 => if let Some(d) = self.loc.dir() { shell_open("cmd.exe", None, None, Some(&d.to_string_lossy())); },
+                6 => if let Some(d) = self.loc.dir() { crate::term::open(&["--dir", &d.to_string_lossy()]); },
                 _ => if let Some(d) = self.loc.dir() { fs::properties(&[d.to_path_buf()]); },
             },
             5 => if let Ctx::Side(p) = &self.ctx {
@@ -545,7 +546,7 @@ impl Files {
     fn toolbar(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let y = 10.0;
-        let mut x = 12.0;
+        let mut x = SIDE + 12.0;
         for (ic, en, k) in [(Ic::Back, self.hi > 0, 0), (Ic::Forward, self.hi + 1 < self.hist.len(), 1), (Ic::Up, !matches!(self.loc, Loc::Home), 2), (Ic::Refresh, true, 3)] {
             ui.nodrag(x, y, 38.0, 38.0);
             let col = if en { p.ink } else { p.faint };
@@ -555,8 +556,8 @@ impl Files {
             x += 40.0;
         }
         x += 6.0;
-        let sw = 250.0;
-        let right = ui.w - 46.0 * 3.0 - 14.0;
+        let sw = 210.0;
+        let right = ui.w - 42.0 * 3.0 - 18.0;
         let pw = (right - sw - 10.0 - x).max(120.0);
         ui.nodrag(x, y, pw, 40.0);
         // строка пути: «крошки» или редактирование
@@ -574,7 +575,7 @@ impl Files {
             if r.cancel { self.path_edit = None; ui.inp.focus = 0; }
         } else {
             let hov = ui.hover(x, y, pw, 40.0);
-            ui.c.rrect(x, y, pw, 40.0, 12.0, if hov { p.hover } else { p.chip });
+            ui.c.rrect(x, y, pw, 40.0, 13.0, if hov { p.press } else { p.surface });
             let segs: Vec<(String, Loc)> = match &self.loc {
                 Loc::Home => vec![("Главная".into(), Loc::Home)],
                 Loc::Bin => vec![("Главная".into(), Loc::Home), ("Корзина".into(), Loc::Bin)],
@@ -642,8 +643,14 @@ impl Files {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
-        let p = ui.p;
-        let (x, y, w, h) = (10.0, TOP, SIDE - 16.0, ui.h - TOP - 10.0);
+        let base = ui.p;
+        let p = base.on_cocoa();
+        ui.p = p;
+        ui.c.rect(0.0, 0.0, SIDE, ui.h, p.side);
+        ui.caption(0.0, 0.0, SIDE, 56.0);
+        ui.c.image(&art::get(Pose::Head), 18.0, 13.0, 36.0, 36.0, 1.0);
+        ui.c.text(F::Extra, 18.0, 64.0, 37.5, p.ink, "Файлы");
+        let (x, y, w, h) = (12.0, TOP + 4.0, SIDE - 26.0, ui.h - TOP - 14.0);
         if host::now() - self.drives_at > 5.0 { self.drives = fs::drives(); self.drives_at = host::now(); }
         let d = user_dirs();
         let mut rows: Vec<(Option<&'static str>, String, Option<Loc>, f32, Option<usize>)> = Vec::new();
@@ -680,16 +687,17 @@ impl Files {
             let hov = ui.hover(x, cy, w, rh - 2.0);
             let dir_p = if let Loc::Dir(dp) = &loc { Some(dp.clone()) } else { None };
             let is_drop = dir_p.is_some() && drop_hover == dir_p;
-            if active { ui.c.rrect(x, cy, w, rh - 2.0, 11.0, p.sel); } else if hov || is_drop { ui.c.rrect(x, cy, w, rh - 2.0, 11.0, p.hover); }
+            if active { ui.c.rrect(x, cy, w, rh - 2.0, 13.0, p.glow); } else if hov || is_drop { ui.c.rrect(x, cy, w, rh - 2.0, 13.0, p.side_in); }
+            let ink = if active { p.on_accent } else { p.ink };
             if hov { ui.cursor(Cursor::Hand); }
             if let Some(img) = ic.and_then(crate::icons::builtin) { ui.c.image(&img, x + 10.0, cy + if drive.is_some() { 9.0 } else { 7.0 }, 22.0, 22.0, 1.0); }
             let ty = if drive.is_some() { cy + 22.0 } else { cy + 24.0 };
-            ui.c.text_fit(if active { F::Bold } else { F::Semi }, 13.5, x + 42.0, ty, w - 52.0, p.ink, &name);
+            ui.c.text_fit(if active { F::Extra } else { F::Bold }, 14.0, x + 42.0, ty, w - 52.0, ink, &name);
             if let Some(di) = drive {
                 let dr = &self.drives[di];
-                if dr.total > 0 {
+                if dr.total > 0 && dr.kind != 5 {
                     let used = 1.0 - dr.free as f32 / dr.total as f32;
-                    progress(ui.c, x + 42.0, cy + 31.0, w - 56.0, 5.0, used, p.line, if used > 0.9 { p.danger } else { p.accent });
+                    progress(ui.c, x + 42.0, cy + 31.0, w - 56.0, 5.0, used, if active { ink.a(50) } else { p.off }, if active { ink } else if used > 0.9 { Rgba::rgb(240, 128, 120) } else { p.glow });
                 }
             }
             if let Some(dp) = &dir_p { targets.push((x, cy.max(y), w, rh - 2.0, dp.clone())); }
@@ -708,6 +716,7 @@ impl Files {
         }
         scroll_end(ui, 0x51DE, &mut self.sc_side, x, y, w + 6.0, h, content);
         self.drop.borrow_mut().targets.extend(targets.into_iter().filter(|t| t.1 < y + h));
+        ui.p = base;
     }
 
     fn header(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -718,13 +727,13 @@ impl Files {
         if !matches!(self.loc, Loc::Home) {
             // вид
             bx -= 84.0;
-            ui.c.rrect(bx, y + 16.0, 84.0, 36.0, 12.0, p.chip);
+            ui.c.rrect(bx, y + 16.0, 84.0, 36.0, 13.0, if p.dark { p.bg } else { p.hover });
             for (i, ic) in [Ic::Grid, Ic::List].iter().enumerate() {
                 let ix = bx + 4.0 + i as f32 * 40.0;
                 let on = (i == 0) == self.grid;
-                if on { ui.c.rrect(ix, y + 20.0, 36.0, 28.0, 9.0, p.card); }
+                if on { ui.c.rrect(ix, y + 20.0, 36.0, 28.0, 10.0, p.nav); }
                 if ui.hover(ix, y + 20.0, 36.0, 28.0) { ui.cursor(Cursor::Hand); }
-                icon(ui.c, *ic, ix + 9.0, y + 25.0, 18.0, if on { p.accent } else { p.muted });
+                icon(ui.c, *ic, ix + 9.0, y + 25.0, 18.0, if on { p.on_nav } else { p.muted });
                 if ui.clicked(ix, y + 20.0, 36.0, 28.0) { self.grid = i == 0; set_setting("FilesView", if self.grid { "grid" } else { "list" }); }
             }
             // сортировка
@@ -990,7 +999,12 @@ impl Files {
                 if ui.inp.focus != RENAME_FID && !res.focused { ui.inp.focus = RENAME_FID; }
                 if res.submit { self.commit_rename(); ui.inp.focus = 0; }
                 else if res.cancel { self.rename = None; ui.inp.focus = 0; }
-                else if ui.inp.pressed && !ui.inside(ex, ey, ew, 34.0) { self.commit_rename(); }
+                else if ui.inp.pressed && !ui.inside(ex, ey, ew, 34.0) {
+                    // переименование пересортирует список: щёлкнутый файл ищем заново по пути, а не по старому номеру
+                    let hit = hovered_item.map(|i| self.items[i].path.clone());
+                    self.commit_rename();
+                    hovered_item = hit.and_then(|h| self.items.iter().position(|e| e.path == h));
+                }
             } else { self.rename = None; }
         }
         // мышь: выбор, рамка, перетаскивание
@@ -1041,7 +1055,7 @@ impl Files {
                 if rw + rh > 4.0 {
                     for (i, r) in self.rects.iter().enumerate() {
                         let hit = r.0 < rx + rw && r.0 + r.2 > rx && r.1 < ry + rh && r.1 + r.3 > ry;
-                        self.sel[i] = self.band_base.get(i).copied().unwrap_or(false) ^ hit;
+                        if let Some(s) = self.sel.get_mut(i) { *s = self.band_base.get(i).copied().unwrap_or(false) ^ hit; }
                     }
                     ui.c.rrect(x + rx, y + ry - off, rw, rh, 6.0, p.accent.a(40));
                     ui.c.rrect_stroke(x + rx + 0.5, y + ry - off + 0.5, rw - 1.0, rh - 1.0, 6.0, 1.0, p.accent.a(160));
@@ -1103,6 +1117,10 @@ impl Files {
         if ui.key(VK_F2) { self.start_rename(); return; }
         if ui.key_mod(VK_DELETE, false, true) { self.delete(true); return; }
         if ui.key(VK_DELETE) { self.delete(false); return; }
+        if ui.inp.keys.iter().any(|k| k.vk == VK_RETURN && k.alt) {
+            if !matches!(self.loc, Loc::Bin | Loc::Home) { let v = self.selected_paths(); if !v.is_empty() { fs::properties(&v); } }
+            return;
+        }
         if ui.key(VK_RETURN) { if matches!(self.loc, Loc::Bin) { let s = self.selected(); if !s.is_empty() { self.bin_restore(s); } } else { self.open_selected(); } return; }
         if ui.key(VK_ESCAPE) {
             if matches!(self.loc, Loc::Search { .. }) { if let Loc::Search { root, .. } = self.loc.clone() { self.go(Loc::Dir(root), true); } }
@@ -1181,7 +1199,7 @@ impl Files {
         };
         ui.c.text(F::Semi, 12.5, x + 22.0, y + 23.0, p.muted, &left);
         if let Some(d) = self.loc.dir().and_then(|d| self.drives.iter().find(|dr| d.starts_with(&dr.root)).cloned()) {
-            ui.c.text_right(F::Semi, 12.5, x + w - 22.0, y + 23.0, p.muted, &format!("{}: свободно {}", d.root.to_string_lossy().trim_end_matches('\\'), fmt_size(d.free)));
+            ui.c.text_right(F::Semi, 12.5, x + w - 22.0, y + 23.0, p.muted, &format!("{} свободно {}", d.root.to_string_lossy().trim_end_matches('\\'), fmt_size(d.free)));
         }
     }
 }
@@ -1196,20 +1214,20 @@ impl View for Files {
             d.scale = ui.c.s;
             if d.changed { d.changed = false; drop(d); self.reload(); }
         }
-        chrome(ui, 0.0);
+        chrome(ui, SIDE);
         self.toolbar(ui);
         self.sidebar(ui);
-        let (cx, cy, cw, ch) = (SIDE, TOP, ui.w - SIDE - 10.0, ui.h - TOP - 10.0);
-        ui.c.rrect(cx, cy, cw, ch, 14.0, p.card);
+        let (cx, cy, cw, ch) = (SIDE + 12.0, TOP, ui.w - SIDE - 24.0, ui.h - TOP - 12.0);
+        ui.c.rrect(cx, cy, cw, ch, 22.0, p.surface);
         if self.drop.borrow().over && self.drop.borrow().hover.is_none() && self.loc.dir().is_some() {
-            ui.c.rrect_stroke(cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, 14.0, 2.0, p.accent);
+            ui.c.rrect_stroke(cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, 21.0, 2.5, p.accent);
         }
         self.header(ui, cx, cy, cw);
         let (lx, ly, lw, lh) = (cx, cy + CARD_HEAD, cw, ch - CARD_HEAD - STATUS);
         if matches!(self.loc, Loc::Home) { self.home_page(ui, lx, ly - 8.0, lw, lh + 8.0); } else { self.list_area(ui, lx, ly, lw, lh); }
         let nt = ((host::now() - self.nav_at) / 0.16) as f32;
         if nt < 1.0 && !host::reduced_motion() {
-            ui.c.rect(lx, ly - 8.0, lw, lh + 8.0, p.card.a(((1.0 - host::ease_out(nt)) * 255.0) as u8));
+            ui.c.rect(lx, ly - 8.0, lw, lh + 8.0, p.surface.a(((1.0 - host::ease_out(nt)) * 255.0) as u8));
             ui.animate();
         }
         self.status(ui, cx, cy + ch - STATUS, cw);

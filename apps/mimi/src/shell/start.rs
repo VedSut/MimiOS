@@ -29,6 +29,8 @@ pub struct Start {
     sc: Scroll,
     menu: Menu,
     menu_app: Option<String>,
+    /// приложение под нажатой кнопкой мыши: потянули — переносим в док
+    press: Option<super::drag::Item>,
     head: Rc<Img>,
     avatar: Option<Rc<Img>>,
     shown_at: f64,
@@ -55,6 +57,7 @@ pub fn create() -> HWND {
         sc: Scroll::default(),
         menu: Menu::default(),
         menu_app: None,
+        press: None,
         head: Rc::new(Img::png(include_bytes!("../../assets/img/mimi_head.png"))),
         avatar,
         shown_at: 0.0,
@@ -253,12 +256,13 @@ impl Start {
     fn home(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
         let p = ui.p;
         // приветствие от Mimi
-        ui.c.image(&self.head, x, y, 52.0, 52.0, 1.0);
-        ui.c.text(F::Extra, 19.0, x + 66.0, y + 24.0, p.ink, &greeting());
+        ui.c.rrect(x, y - 6.0, w, 66.0, 20.0, p.hero);
+        ui.c.image(&self.head, x + 12.0, y + 2.0, 50.0, 50.0, 1.0);
+        ui.c.text(F::Extra, 19.0, x + 76.0, y + 23.0, p.on_hero, &greeting());
         let st = local_time();
-        ui.c.text(F::Medium, 13.5, x + 66.0, y + 44.0, p.muted, &format!("Сегодня {}, {} {}. Чем займёмся?", WEEKDAYS[st.wDayOfWeek as usize % 7], st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1]));
-        let gy = y + 78.0;
-        label(ui.c, x, gy + 14.0, "Закреплённое", p.muted);
+        ui.c.text(F::Semi, 13.5, x + 76.0, y + 44.0, p.on_hero.mix(p.hero, 0.18), &format!("Сегодня {}, {} {}. Чем займёмся?", WEEKDAYS[st.wDayOfWeek as usize % 7], st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1]));
+        let gy = y + 82.0;
+        ui.c.text(F::Extra, 15.0, x + 2.0, gy + 15.0, p.ink, "Закреплённое");
         let bw = ui.c.text_width(F::Bold, 13.0, "Все приложения") + 40.0;
         if ui.hover(x + w - bw, gy - 4.0, bw, 28.0) { ui.c.rrect(x + w - bw, gy - 4.0, bw, 28.0, 14.0, p.hover); ui.cursor(Cursor::Hand); }
         ui.c.text(F::Bold, 13.0, x + w - bw + 12.0, gy + 14.0, p.accent, "Все приложения");
@@ -277,11 +281,12 @@ impl Start {
             let hov = ui.hover(cx + 2.0, cy, cw - 4.0, ch - 6.0);
             if hov { ui.c.rrect(cx + 2.0, cy, cw - 4.0, ch - 6.0, 14.0, p.hover); ui.cursor(Cursor::Hand); }
             draw_icon(ui.c, &mut self.ld, &app.icon, &app.name, cx + (cw - 42.0) / 2.0, cy + 10.0, 42.0, &p);
-            let lines = ui.c.wrap(F::Semi, 12.0, &app.name, cw - 10.0);
+            let lines = ui.c.wrap(F::Semi, 12.5, &app.name, cw - 10.0);
             for (li, l) in lines.iter().take(2).enumerate() {
-                let l = if li == 1 && lines.len() > 2 { ui.c.ellipsize(F::Semi, 12.0, &format!("{l}…"), cw - 10.0) } else { ui.c.ellipsize(F::Semi, 12.0, l, cw - 10.0) };
-                ui.c.text_center(F::Semi, 12.0, cx + cw / 2.0, cy + 68.0 + li as f32 * 15.0, p.ink, &l);
+                let l = if li == 1 && lines.len() > 2 { ui.c.ellipsize(F::Semi, 12.5, &format!("{l}…"), cw - 10.0) } else { ui.c.ellipsize(F::Semi, 12.5, l, cw - 10.0) };
+                ui.c.text_center(F::Semi, 12.5, cx + cw / 2.0, cy + 68.0 + li as f32 * 15.0, p.ink, &l);
             }
+            if hov && ui.inp.pressed { self.press = Some(super::drag::Item { key: app.key.clone(), name: app.name.clone(), icon: app.icon.clone() }); }
             if ui.clicked(cx + 2.0, cy, cw - 4.0, ch - 6.0) { let a = app.clone(); host::later(move || { hide(); super::apps::launch(&a); }); }
             if ui.rclicked(cx + 2.0, cy, cw - 4.0, ch - 6.0) { let (mx, my) = (ui.inp.mx, ui.inp.my); self.app_menu(&app.key, mx, my); }
         }
@@ -294,7 +299,7 @@ impl Start {
         let rh = 52.0;
         let fit = (((y + h) - (ry0 + 30.0)) / rh).floor().max(0.0) as usize * 2;
         if fit == 0 { return; }
-        label(ui.c, x, ry0 + 14.0, "Недавние файлы", p.muted);
+        ui.c.text(F::Extra, 15.0, x + 2.0, ry0 + 15.0, p.ink, "Недавние файлы");
         if self.recent.is_empty() {
             ui.c.text(F::Medium, 13.5, x, ry0 + 48.0, p.faint, "Здесь появятся файлы, которые вы открывали.");
             return;
@@ -344,6 +349,7 @@ impl Start {
             if hov { ui.c.rrect(x - 4.0, yy, w, 42.0, 11.0, p.hover); ui.cursor(Cursor::Hand); }
             draw_icon(ui.c, &mut self.ld, &a.icon, &a.name, x + 4.0, yy + 6.0, 30.0, &p);
             ui.c.text_fit(F::Semi, 14.0, x + 46.0, yy + 26.0, w - 60.0, p.ink, &a.name);
+            if hov && ui.inp.pressed { self.press = Some(super::drag::Item { key: a.key.clone(), name: a.name.clone(), icon: a.icon.clone() }); }
             if ui.clicked(x - 4.0, yy, w, 42.0) { let a = a.clone(); host::later(move || { hide(); super::apps::launch(&a); }); }
             if ui.rclicked(x - 4.0, yy, w, 42.0) { let (mx, my) = (ui.inp.mx, ui.inp.my); let k = a.key.clone(); self.app_menu(&k, mx, my); }
         }
@@ -352,17 +358,15 @@ impl Start {
 
     fn bottom(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let p = ui.p;
-        ui.c.rect(x - PAD - 2.0, y - 12.0, w + 2.0 * PAD + 4.0, 1.0, p.line);
+        ui.c.rect(x, y - 12.0, w, 1.0, p.line);
         // пользователь
         if let Some(av) = &self.avatar {
-            ui.c.push_clip(x, y + 4.0, 36.0, 36.0);
-            ui.c.image(av, x, y + 4.0, 36.0, 36.0, 1.0);
-            ui.c.pop_clip();
+            ui.c.image_round(av, x, y + 4.0, 36.0, 36.0, 18.0);
         } else {
             ui.c.circle(x + 18.0, y + 22.0, 18.0, p.chip);
             icon(ui.c, Ic::User, x + 7.0, y + 11.0, 22.0, p.accent);
         }
-        ui.c.text_fit(F::Bold, 14.0, x + 48.0, y + 27.0, 260.0, p.ink, &user_name());
+        ui.c.text_fit(F::Bold, 14.5, x + 48.0, y + 27.5, 260.0, p.ink, &user_name());
         let mut bx = x + w - 44.0;
         if icon_button(ui, bx, y + 2.0, 40.0, Ic::Power, p.ink) {
             self.menu_app = None;
@@ -389,13 +393,17 @@ impl Start {
 thread_local! { static FILE_MENU: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
 
 impl View for Start {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(hide); }
+
     fn frame(&mut self, ui: &mut Ui) {
         self.ld.set_hwnd(ui.hwnd);
         let p = ui.p;
         let (cx, cy, cw, ch) = (PAD, PAD, ui.w - PAD * 2.0, ui.h - PAD * 2.0);
         ui.c.shadow(cx, cy, cw, ch, 26.0, 20.0, p.shadow, if p.dark { 170 } else { 80 });
         ui.c.rrect(cx, cy, cw, ch, 26.0, p.glass);
-        ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 26.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(60, 50, 120, 24) });
+        ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 26.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(74, 47, 40, 24) });
+        if !ui.inp.down { self.press = None; }
+        if super::drag::moved(ui) { if let Some(it) = self.press.take() { super::drag::begin(ui, it, false); } }
         let inner = 20.0;
         let (x, w) = (cx + inner, cw - inner * 2.0);
         match self.mode {

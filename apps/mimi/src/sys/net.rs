@@ -139,7 +139,7 @@ pub fn status() -> Status {
 }
 
 #[derive(Clone, Debug)]
-pub struct WifiNet { pub ssid: String, pub signal: u32, pub secured: bool, pub connected: bool, pub profile: String }
+pub struct WifiNet { pub ssid: String, pub signal: u32, pub secured: bool, pub connected: bool, pub profile: String, /** сеть только с WPA3 */ pub sae: bool }
 
 pub fn wifi_scan() {
     if let Some(w) = Wlan::open() {
@@ -167,7 +167,7 @@ pub fn wifi_list() -> Vec<WifiNet> {
                     e.connected |= connected;
                     if e.profile.is_empty() { e.profile = profile; }
                 } else {
-                    out.push(WifiNet { ssid, signal: it.wlanSignalQuality, secured: it.bSecurityEnabled != 0, connected, profile });
+                    out.push(WifiNet { ssid, signal: it.wlanSignalQuality, secured: it.bSecurityEnabled != 0, connected, profile, sae: it.dot11DefaultAuthAlgorithm == 9 });
                 }
             }
             WlanFreeMemory(list as _);
@@ -188,7 +188,7 @@ pub fn wifi_connect(net: &WifiNet, password: Option<&str>) -> Result<(), String>
         if profile.is_empty() || password.is_some() {
             let hex: String = net.ssid.bytes().map(|b| format!("{b:02X}")).collect();
             let sec = match (net.secured, password) {
-                (true, Some(pw)) => format!("<security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey></security>", xml_esc(pw)),
+                (true, Some(pw)) => format!("<security><authEncryption><authentication>{}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey></security>", if net.sae { "WPA3SAE" } else { "WPA2PSK" }, xml_esc(pw)),
                 (true, None) => return Err("Нужен пароль".into()),
                 (false, _) => "<security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security>".into(),
             };
@@ -209,9 +209,26 @@ pub fn wifi_connect(net: &WifiNet, password: Option<&str>) -> Result<(), String>
             dwFlags: 0,
         };
         let r = WlanConnect(w.h, &g, &params, std::ptr::null());
-        if r != 0 { return Err(format!("Не удалось подключиться (код {r})")); }
+        let fresh = net.profile.is_empty();
+        if r != 0 {
+            if fresh { WlanDeleteProfile(w.h, &g, pw.as_ptr(), std::ptr::null()); }
+            return Err(format!("Не удалось подключиться (код {r})"));
+        }
+        // неверный пароль выясняется уже после ответа: ждём и, если не вышло, забываем сеть, чтобы спросить снова
+        if fresh && password.is_some() { watch_connect(net.ssid.clone()); }
     }
     Ok(())
+}
+
+fn watch_connect(ssid: String) {
+    std::thread::spawn(move || {
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if Wlan::open().and_then(|w| wifi_current(&w)).map(|c| c.0 == ssid).unwrap_or(false) { return; }
+        }
+        wifi_forget(&ssid);
+        crate::util::notify(&format!("Нет связи с «{ssid}»"), "Скорее всего, пароль не подошёл. Выберите сеть ещё раз и введите его заново.", "", None);
+    });
 }
 
 pub fn wifi_disconnect() {

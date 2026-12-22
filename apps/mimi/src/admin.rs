@@ -33,6 +33,7 @@ pub fn run(args: &[String]) -> i32 {
         "scan" => run_capture("pnputil.exe", &["/scan-devices"]).map(|r| r.0).unwrap_or(1),
         "avatar" => args.get(1).map(|a| crate::settings::persona::admin_avatar(a)).unwrap_or(2),
         "lock" => args.get(1).map(|a| crate::settings::persona::admin_lock(a)).unwrap_or(2),
+        "greet" => crate::greet::admin_set(args.get(1).map(|a| a != "off").unwrap_or(true)),
         "update" => args.get(1).map(|a| crate::sys::update::admin_replace(a)).unwrap_or(2),
         "uninstall-quiet" => 0,
         _ => 2,

@@ -215,13 +215,15 @@ fn show() {
 }
 
 impl View for Switcher {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(hide); }
+
     fn frame(&mut self, ui: &mut Ui) {
         if !self.shown { return; }
         let p = ui.p;
         let (cx, cy, cw, ch) = (PAD, PAD, ui.w - PAD * 2.0, ui.h - PAD * 2.0);
-        ui.c.shadow(cx, cy, cw, ch, 22.0, 22.0, p.shadow, if p.dark { 170 } else { 80 });
-        ui.c.rrect(cx, cy, cw, ch, 22.0, p.glass);
-        ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 22.0, 1.0, if p.dark { Rgba(255, 255, 255, 22) } else { Rgba(60, 50, 120, 26) });
+        ui.c.shadow(cx, cy, cw, ch, 26.0, 22.0, p.shadow, if p.dark { 170 } else { 80 });
+        ui.c.rrect(cx, cy, cw, ch, 26.0, p.glass);
+        ui.c.rrect_stroke(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 26.0, 1.0, if p.dark { Rgba(255, 255, 255, 22) } else { Rgba(74, 47, 40, 26) });
         let mut commit = None;
         let moved = (ui.inp.mx, ui.inp.my) != self.last_m && self.last_m.0 >= 0.0;
         self.last_m = (ui.inp.mx, ui.inp.my);

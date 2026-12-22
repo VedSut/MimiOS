@@ -60,7 +60,7 @@ pub fn list() -> Vec<Item> {
             let fname = e.file_name().to_string_lossy().to_string();
             if fname.eq_ignore_ascii_case("desktop.ini") { continue; }
             let p = e.path();
-            let target = if fname.to_lowercase().ends_with(".lnk") { crate::shell::apps::lnk_target(&p).unwrap_or_default() } else { p.to_string_lossy().to_string() };
+            let target = if fname.to_lowercase().ends_with(".lnk") { crate::shell::apps::lnk_target(&p).unwrap_or_default().0 } else { p.to_string_lossy().to_string() };
             let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(fname.clone());
             v.push(Item { enabled: enabled(src.machine(), src.approved_sub(), &fname), exe: target.clone(), name, cmd: target, src, file: Some(p) });
         }

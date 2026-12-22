@@ -9,6 +9,9 @@ bg = Image.open(os.path.join(HERE, "out/Windows/Web/4K/Wallpaper/Windows/img0_38
 bg = bg.filter(ImageFilter.GaussianBlur(7))
 tint = Image.new("RGB", bg.size, (28, 18, 52))
 bg = Image.blend(bg, tint, 0.38).convert("RGBA")
+# тот же фон без Mimi: на нём apps/mimi/src/greet.rs рисует живую
+os.makedirs(os.path.join(HERE, "out/Windows/Web/Screen"), exist_ok=True)
+bg.convert("RGB").resize((960, 540), Image.LANCZOS).save(os.path.join(HERE, "out/Windows/Web/Screen/mimios_welcome.png"), optimize=True)
 mimi = Image.open(os.path.join(HERE, "mimi_hello.png")).convert("RGBA")
 h = int(bg.height * 0.34)
 mimi = mimi.resize((int(mimi.width * h / mimi.height), h), Image.LANCZOS)

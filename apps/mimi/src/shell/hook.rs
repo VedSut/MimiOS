@@ -2,7 +2,7 @@
 //! Win — Пуск, Alt+Пробел и Win+S — поиск, Win+E — Mimi Files, Win+I — Mimi Settings, Ctrl+Esc — Пуск,
 //! Alt+Tab — свой переключатель окон, Win+V — история буфера, Win+Shift+S и Print Screen — снимок экрана.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -25,6 +25,15 @@ pub static ALTTAB_ON: AtomicBool = AtomicBool::new(true);
 pub static CLIP_ON: AtomicBool = AtomicBool::new(true);
 pub static PRTSC_ON: AtomicBool = AtomicBool::new(true);
 pub static DESK_ON: AtomicBool = AtomicBool::new(true);
+pub static GAME_ON: AtomicBool = AtomicBool::new(true);
+pub const MSG_GAME: u32 = WM_APP + 29;
+pub const MSG_RUN: u32 = WM_APP + 31;
+pub const MSG_OVERVIEW: u32 = WM_APP + 32;
+/// wParam: 0 — без звука, 1 — тише, 2 — громче
+pub const MSG_VOLUME: u32 = WM_APP + 33;
+pub static RUN_ON: AtomicBool = AtomicBool::new(true);
+pub static OVERVIEW_ON: AtomicBool = AtomicBool::new(true);
+pub static OSD_ON: AtomicBool = AtomicBool::new(true);
 static RDOWN: AtomicBool = AtomicBool::new(false);
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 
@@ -32,10 +41,20 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static OTHER: AtomicBool = AtomicBool::new(false);
 static ALT_USED: AtomicBool = AtomicBool::new(false);
+/// зажатая сейчас клавиша: повторы от удержания не открывают окно за окном
+static HELD: AtomicU32 = AtomicU32::new(0);
 const MAGIC: usize = 0x4D494D49;
 
 fn post(m: u32) { post_w(m, 0) }
 fn post_w(m: u32, wp: usize) { unsafe { PostMessageW(TARGET.load(Ordering::Relaxed) as HWND, m, wp, 0); } }
+
+/// экран блокировки забирает отпускания клавиш себе: после входа считаем, что ничего не зажато
+pub fn reset() {
+    for f in [&WIN_DOWN, &OTHER, &ALT_USED, &SWITCHING, &RDOWN] { f.store(false, Ordering::Relaxed); }
+    HELD.store(0, Ordering::Relaxed);
+}
+
+fn held(vk: u16) -> bool { unsafe { GetAsyncKeyState(vk as i32) < 0 } }
 
 pub fn load_flags() {
     use crate::util::flag;
@@ -43,6 +62,10 @@ pub fn load_flags() {
     CLIP_ON.store(flag("ClipHistory", true), Ordering::Relaxed);
     PRTSC_ON.store(flag("PrintScreenSnip", true), Ordering::Relaxed);
     DESK_ON.store(flag("DeskMenu", true), Ordering::Relaxed);
+    GAME_ON.store(flag("GamePanel", true), Ordering::Relaxed);
+    RUN_ON.store(flag("RunBox", true), Ordering::Relaxed);
+    OVERVIEW_ON.store(flag("Overview", true), Ordering::Relaxed);
+    OSD_ON.store(flag("VolumePanel", true), Ordering::Relaxed);
 }
 
 /// «пустое» нажатие, чтобы система не считала Win/Alt одиночным (иначе откроется её Пуск или меню окна)
@@ -66,34 +89,46 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
         let up = wp as u32 == WM_KEYUP || wp as u32 == WM_SYSKEYUP;
         let vk = k.vkCode as u16;
+        let repeat = down && HELD.swap(k.vkCode, Ordering::Relaxed) == k.vkCode;
+        if up { let _ = HELD.compare_exchange(k.vkCode, 0, Ordering::Relaxed, Ordering::Relaxed); }
+        // отпускание могло пройти мимо нас (экран блокировки, окно администратора): сверяемся с системой
+        if vk != VK_LWIN && vk != VK_RWIN && WIN_DOWN.load(Ordering::Relaxed) && !held(VK_LWIN) && !held(VK_RWIN) { WIN_DOWN.store(false, Ordering::Relaxed); }
+        if SWITCHING.load(Ordering::Relaxed) && down && k.flags & LLKHF_ALTDOWN == 0 && !held(VK_MENU) { SWITCHING.store(false, Ordering::Relaxed); post_w(MSG_ALTTAB_END, 1); }
         if vk == VK_LWIN || vk == VK_RWIN {
             if down {
                 if !WIN_DOWN.swap(true, Ordering::Relaxed) { OTHER.store(false, Ordering::Relaxed); }
             } else if up {
                 WIN_DOWN.store(false, Ordering::Relaxed);
-                if !OTHER.load(Ordering::Relaxed) {
-                    dummy();
-                    post(MSG_START);
-                }
+                // и после Win+E, Win+R и прочих: буква до системы не дошла, для неё это одиночный Win
+                dummy();
+                if !OTHER.load(Ordering::Relaxed) { post(MSG_START); }
             }
             return CallNextHookEx(std::ptr::null_mut(), code, wp, lp);
         }
         if WIN_DOWN.load(Ordering::Relaxed) && down {
             OTHER.store(true, Ordering::Relaxed);
             let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
+            if repeat && matches!(vk, 0x45 | 0x47 | 0x49 | 0x53 | 0x51 | 0x56 | 0x52 | VK_TAB) { return 1; }
             match vk {
                 0x45 => { post(MSG_FILES); return 1; }      // E
                 0x49 => { post(MSG_SETTINGS); return 1; }   // I
+                0x47 if !shift && GAME_ON.load(Ordering::Relaxed) => { post(MSG_GAME); return 1; } // G
+                0x52 if !shift && RUN_ON.load(Ordering::Relaxed) => { post(MSG_RUN); return 1; } // R
+                VK_TAB if OVERVIEW_ON.load(Ordering::Relaxed) => { post(MSG_OVERVIEW); return 1; }
                 0x53 if shift => { post(MSG_SNIP); return 1; }  // Win+Shift+S
                 0x53 | 0x51 if !shift => { post(MSG_SEARCH); return 1; }
                 0x56 if !shift && CLIP_ON.load(Ordering::Relaxed) => { post(MSG_CLIP); return 1; } // V
                 _ => {}
             }
         }
+        if matches!(vk, VK_VOLUME_MUTE | VK_VOLUME_DOWN | VK_VOLUME_UP) && OSD_ON.load(Ordering::Relaxed) {
+            if down && !(repeat && vk == VK_VOLUME_MUTE) { post_w(MSG_VOLUME, (vk - VK_VOLUME_MUTE) as usize); }
+            return 1;
+        }
         let alt = k.flags & LLKHF_ALTDOWN != 0;
         // Print Screen без модификаторов — свой снимок (Alt+PrtSc остаётся системным)
         if vk == VK_SNAPSHOT && PRTSC_ON.load(Ordering::Relaxed) && !alt && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
-            if down { post(MSG_SNIP); }
+            if down && !repeat { post(MSG_SNIP); }
             return 1;
         }
         // Alt+Tab: пока Alt зажат, Tab листает, Esc отменяет, отпустили Alt — переключиться
@@ -118,7 +153,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         if vk == VK_SPACE && down && alt && !WIN_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
             ALT_USED.store(true, Ordering::Relaxed);
-            post(MSG_SEARCH);
+            if !repeat { post(MSG_SEARCH); }
             return 1;
         }
         if vk == VK_SPACE && up && ALT_USED.load(Ordering::Relaxed) { return 1; }
@@ -126,7 +161,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             dummy();
         }
         if vk == VK_ESCAPE && down && GetAsyncKeyState(VK_CONTROL as i32) < 0 && GetAsyncKeyState(VK_SHIFT as i32) >= 0 && !alt {
-            post(MSG_START);
+            if !repeat { post(MSG_START); }
             return 1;
         }
     }
@@ -175,14 +210,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
 pub fn install(target: HWND) {
     TARGET.store(target as isize, Ordering::Relaxed);
     load_flags();
-    unsafe {
-        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), h, 0);
-    }
-    // мышь — в своём потоке: перехват видит каждое движение, и пока оболочка рисует, курсор не должен ждать
+    // оба перехвата — в своём потоке: пока оболочка рисует или ждёт систему, ввод не должен ждать её,
+    // а слишком медленный перехват Windows отключает
     std::thread::spawn(|| unsafe {
         let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-        if SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), h, 0).is_null() { return; }
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), h, 0);
+        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), h, 0);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
     });

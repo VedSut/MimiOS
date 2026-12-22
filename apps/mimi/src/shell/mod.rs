@@ -4,12 +4,19 @@
 pub mod apps;
 pub mod clip;
 pub mod dock;
+pub mod drag;
 pub mod hook;
+pub mod gamebar;
+pub mod media;
 pub mod notify;
+pub mod osd;
+pub mod overview;
 pub mod popup;
 pub mod preview;
 pub mod remind;
+pub mod run;
 pub mod search;
+pub mod snap;
 pub mod snip;
 pub mod start;
 pub mod switcher;
@@ -48,6 +55,8 @@ pub struct Shell {
     pub has_tray: bool,
     /// часы в доке: секунды, дата
     pub clock: (bool, bool),
+    /// что сейчас играет
+    pub media: Option<media::Now>,
 }
 
 thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
@@ -155,8 +164,10 @@ pub fn refresh_status() -> bool {
     let vol = crate::sys::audio::get();
     let netst = net::status();
     let batt = crate::sys::power::battery();
-    let lang = current_lang();
+    let mut lang = current_lang();
     with(|s| {
+        // окно консоли раскладку не сообщает: показываем прежнюю
+        if lang == "00" { lang = if s.lang.is_empty() { "EN".into() } else { s.lang.clone() }; }
         let changed = s.vol.map(|v| ((v.0 * 100.0) as i32, v.1)) != vol.map(|v| ((v.0 * 100.0) as i32, v.1))
             || s.net.link != netst.link || s.batt != batt || s.lang != lang;
         s.vol = vol;
@@ -218,6 +229,8 @@ pub fn on_settings_changed() {
     crate::sys::quick::sync_night(false);
     start::reload_avatar();
     with(|s| s.clock = (flag("DockSeconds", false), flag("DockDate", true)));
+    media::refresh();
+    dock::resize();
     hook::load_flags();
     deskwidgets::sync();
     let pet = with(|s| s.pet);
@@ -276,9 +289,9 @@ pub fn wall_tick() {
     if !flag("WallRotate", false) { return; }
     let st = rotate_stamp();
     if setting("WallRotatedOn").as_deref() == Some(st.as_str()) { return; }
-    set_setting("WallRotatedOn", &st);
-    // в игре на весь экран обои не трогаем: смена перерисовывает рабочий стол
+    // в игре на весь экран обои не трогаем (смена перерисовывает рабочий стол): сменим сразу после неё
     if with(|s| s.fullscreen) { return; }
+    set_setting("WallRotatedOn", &st);
     std::thread::spawn(next_wallpaper);
 }
 
@@ -325,15 +338,52 @@ pub fn run_cmd(c: &search::Cmd) {
 }
 
 /// главная функция режима оболочки
+/// оболочка упала: поднять новую. Три сбоя подряд, каждый в первую минуту, — остаётся панель задач Windows
+fn rise() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+        let was = std::env::var("MIMI_CRASH").unwrap_or_default();
+        let mut p = was.split(':').map(|v| v.parse::<u64>().unwrap_or(0));
+        let (n, at) = (p.next().unwrap_or(0), p.next().unwrap_or(0));
+        let n = if n > 0 && now.saturating_sub(at) < 60_000 { n + 1 } else { 1 };
+        if n > 3 { return; }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--shell").env("MIMI_CRASH", format!("{n}:{now}")).spawn();
+        }
+    });
+}
+
+type Fault = unsafe extern "system" fn(*const *const i32) -> i32;
+#[link(name = "kernel32")] extern "system" { fn SetUnhandledExceptionFilter(f: Option<Fault>) -> Option<Fault>; }
+
+/// первое поле EXCEPTION_POINTERS — запись об ошибке, она начинается с кода
+unsafe extern "system" fn fault(e: *const *const i32) -> i32 {
+    let code = **e;
+    log(&format!("fault: {code:08x}"));
+    restore_taskbar();
+    rise();
+    0
+}
+
 pub fn run() {
     // одна оболочка на сеанс
     unsafe {
-        let m = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide("Local\\MimiOS.Shell").as_ptr());
-        if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS { return; }
+        // после сбоя прошлая оболочка ещё закрывается: даём ей до пяти секунд
+        let mut left = if std::env::var("MIMI_CRASH").is_ok() { 25 } else { 0 };
+        loop {
+            let m = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide("Local\\MimiOS.Shell").as_ptr());
+            if m.is_null() || GetLastError() != ERROR_ALREADY_EXISTS { break; }
+            if left == 0 { return; }
+            left -= 1;
+            CloseHandle(m);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
     host::init_process();
     // если оболочка упадёт, панель задач должна вернуться
-    std::panic::set_hook(Box::new(|i| { log(&format!("panic: {i}")); restore_taskbar(); }));
+    std::panic::set_hook(Box::new(|i| { log(&format!("panic: {i}")); restore_taskbar(); rise(); }));
+    unsafe { SetUnhandledExceptionFilter(Some(fault)); }
     let a = apps::catalog();
     let sh = Shell {
         dock_pins: apps::load_pins("DockPins", &a, apps::default_dock),
@@ -354,6 +404,7 @@ pub fn run() {
         fullscreen: false,
         has_tray: false,
         clock: (flag("DockSeconds", false), flag("DockDate", true)),
+        media: None,
     };
     SHELL.with(|s| *s.borrow_mut() = Some(sh));
     hide_taskbar();
@@ -364,11 +415,22 @@ pub fn run() {
     notify::create();
     switcher::create();
     snip::create();
+    snap::create();
+    overview::create();
+    run::create();
+    osd::create();
     clip::create(dock);
     with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
     refresh_windows();
     refresh_status();
     hook::install(dock);
+    media::start(dock);
+    // цвета заголовков и консоли: один раз для этой версии оформления
+    if setting("WindowsLook").as_deref() != Some("3") { set_setting("WindowsLook", "3"); std::thread::spawn(|| { crate::look::windows_accent(); crate::look::tell_windows(); }); }
+    crate::look::wallpaper_changed();
+    crate::look::tick();
+    #[link(name = "wtsapi32")] extern "system" { fn WTSRegisterSessionNotification(h: HWND, flags: u32) -> i32; }
+    unsafe { WTSRegisterSessionNotification(dock, 0); }
     if flag("Pet", true) {
         let pet = crate::pet::create();
         with(|s| s.pet = pet);

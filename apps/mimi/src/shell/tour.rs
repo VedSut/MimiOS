@@ -23,7 +23,7 @@ const STEPS: &[Step] = &[
     Step { spot: Spot::None, pose: Pose::Hello, title: "Привет! Я Mimi",
         body: "Это MimiOS: лёгкая Windows, в которой я помогаю. Давай покажу, что тут где. Это займёт минуту.", keys: &[] },
     Step { spot: Spot::Dock("apps"), pose: Pose::Happy, title: "Док",
-        body: "Здесь закреплённые и открытые программы. Правая кнопка по значку: закрепить, открыть ещё одно окно, закрыть.", keys: &[] },
+        body: "Здесь закреплённые и открытые программы. Правая кнопка по значку: закрепить, открыть ещё одно окно, закрыть. Заиграет музыка — рядом появится плеер.", keys: &[] },
     Step { spot: Spot::Dock("start"), pose: Pose::Work, title: "Пуск и поиск",
         body: "Нажми Win или Alt+Пробел и просто пиши: программы, файлы, настройки. Считаю примеры и ставлю таймеры: «таймер 10», «напомни через час позвонить».", keys: &[] },
     Step { spot: Spot::Dock("status"), pose: Pose::Happy, title: "Быстрые настройки",
@@ -31,9 +31,12 @@ const STEPS: &[Step] = &[
     Step { spot: Spot::Dock("clock"), pose: Pose::Sit, title: "Часы и уведомления",
         body: "Щелчок по часам: календарь и всё, о чём я напоминала. Пропущенное, пока ты играл, тоже там.", keys: &[] },
     Step { spot: Spot::None, pose: Pose::Work, title: "Горячие клавиши", body: "", keys: &[
-        ("Win", "поиск и Пуск"), ("Alt+Tab", "переключить окна"), ("Win+V", "история буфера обмена"),
-        ("Win+Shift+S", "снимок экрана"), ("Ctrl+Shift+Esc", "Mimi Monitor"), ("Win+E", "Mimi Files"),
+        ("Win", "поиск и Пуск"), ("Alt+Tab", "переключить окна"), ("Win+Tab", "все окна сразу"),
+        ("Win+R", "запустить что угодно"), ("Win+V", "история буфера обмена"),
+        ("Win+Shift+S", "снимок экрана"), ("Win+G", "панель поверх игры"), ("Win+E", "Mimi Files"),
     ] },
+    Step { spot: Spot::None, pose: Pose::Sit, title: "Окна по местам",
+        body: "Перетащи окно к краю экрана: я предложу половины, трети и четверти. Отпустишь у самого края — окно займёт половину.", keys: &[] },
     Step { spot: Spot::Pet, pose: Pose::Happy, title: "А это снова я",
         body: "Я живу на рабочем столе. Щёлкни меня, перетащи или нажми правой кнопкой: там таймер, настройки и «уйти поспать».", keys: &[] },
     Step { spot: Spot::None, pose: Pose::Hello, title: "Программы и настройки",
@@ -127,7 +130,7 @@ impl View for Tour {
         let hy = ui.anim_from(0x7041_0002, ty, ty, 0.08);
         let hw = ui.anim_from(0x7041_0003, tw, tw, 0.08);
         let hh = ui.anim_from(0x7041_0004, th, th, 0.08);
-        let dim = Rgba(18, 14, 30, ((if p.dark { 150.0 } else { 118.0 }) * fade) as u8);
+        let dim = Rgba(36, 20, 16, ((if p.dark { 150.0 } else { 118.0 }) * fade) as u8);
         if hw > 2.0 && hh > 2.0 {
             ui.c.fill_except(hx, hy, hw, hh, 22.0, dim);
             ui.c.rrect_stroke(hx - 3.0, hy - 3.0, hw + 6.0, hh + 6.0, 25.0, 3.0, p.accent.a((230.0 * fade) as u8));
@@ -206,5 +209,5 @@ impl View for Tour {
 
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool { id == 1 }
 
-    fn closing(&mut self, _hwnd: HWND) -> bool { set_flag("TourDone", true); true }
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(finish); }
 }

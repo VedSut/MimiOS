@@ -11,20 +11,25 @@ use crate::widgets::{icon, Ic};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const PILL_H: f32 = 60.0;
-pub const MARGIN: f32 = 8.0;
+pub const PILL_H: f32 = 68.0;
+pub const MARGIN: f32 = 10.0;
 pub const TIP_ZONE: f32 = 72.0;
 /// на сколько dp растёт значок прямо под курсором
-const MAG: f32 = 20.0;
+const MAG: f32 = 14.0;
 pub const WIN_H: f32 = PILL_H + MARGIN + TIP_ZONE;
 const ICON: f32 = 40.0;
-const CELL: f32 = 52.0;
+const CELL: f32 = 56.0;
+/// поля вокруг светлого ряда приложений
+const PAD: f32 = 6.0;
+const TRAY_R: f32 = 20.0;
+/// плеер: обложка, название, три кнопки
+const MEDIA_W: f32 = 268.0;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Kind { Start, App(usize), Sep, Lang, Tray, Net, Vol, Batt, Clock }
+enum Kind { Start, App(usize), Sep, Media, Lang, Tray, Net, Vol, Batt, Clock }
 
 #[derive(Clone)]
-struct AppItem { key: String, name: String, icon: IconSrc, wins: Vec<isize>, pinned: bool, active: bool, flash: bool }
+struct AppItem { key: String, name: String, icon: IconSrc, wins: Vec<isize>, pinned: bool, active: bool, flash: bool, drop: bool }
 
 pub struct Dock {
     ld: Loader,
@@ -37,12 +42,14 @@ pub struct Dock {
     /// запущенные щелчком приложения: значок подпрыгивает, пока не появится окно
     launch: Vec<(String, f64)>,
     hovered: Option<(String, Vec<isize>)>,
+    /// приложение, на котором нажали кнопку мыши: сдвинули — начинается перенос
+    press: Option<super::drag::Item>,
 }
 
 pub fn create() -> HWND {
     let mut sp = Spec::layered("MimiDock");
     sp.title = "MimiOS Dock";
-    let v = Dock { ld: Loader::new(std::ptr::null_mut()), shellhook: 0, taskbar_created: 0, theme_msg: theme_msg(), last_min: 99, pill: (0.0, 0.0, 0.0, 0.0), anchors: Vec::new(), launch: Vec::new(), hovered: None };
+    let v = Dock { ld: Loader::new(std::ptr::null_mut()), shellhook: 0, taskbar_created: 0, theme_msg: theme_msg(), last_min: 99, pill: (0.0, 0.0, 0.0, 0.0), anchors: Vec::new(), press: None, launch: Vec::new(), hovered: None };
     let h = host::create(sp, Box::new(v));
     host::with_view(h, |_| ());
     unsafe {
@@ -53,10 +60,11 @@ pub fn create() -> HWND {
     }
     place(h);
     let s = host::dpi_scale(h);
-    super::appbar_register(h, ((PILL_H + MARGIN + 4.0) * s) as i32);
+    super::appbar_register(h, ((PILL_H + MARGIN + 6.0) * s) as i32);
     host::set_timer(h, 1, 2000);
     host::set_timer(h, 2, 1000);
     host::show(h, false);
+    super::drag::register(h);
     h
 }
 
@@ -79,13 +87,28 @@ fn game_mode(was: bool, full: bool) {
 
 thread_local! { static DOCK_MSGS: std::cell::RefCell<(u32, u32)> = const { std::cell::RefCell::new((0, 0)) }; }
 
+/// размер дока из настроек: 0,8…1,3
+pub fn zoom() -> f32 { setting("DockSize").and_then(|s| s.parse::<f32>().ok()).map(|v| v / 100.0).unwrap_or(1.0).clamp(0.8, 1.3) }
+
 pub fn place(h: HWND) {
+    host::set_zoom(h, zoom());
     let m = primary_monitor();
     let s = host::dpi_scale(h);
     let hh = (WIN_H * s) as i32;
     unsafe {
         SetWindowPos(h, HWND_TOPMOST, m.left, m.bottom - hh, m.right - m.left, hh, SWP_NOACTIVATE);
     }
+}
+
+/// размер в настройках поменялся: переставить док и полосу под ним
+pub fn resize() {
+    let h = with(|s| s.dock);
+    let was = host::dpi_scale(h);
+    host::set_zoom(h, zoom());
+    let s = host::dpi_scale(h);
+    if (was - s).abs() < 0.001 { return; }
+    place(h);
+    super::appbar_pos(h, ((PILL_H + MARGIN + 6.0) * s) as i32);
 }
 
 /// пилюля дока на экране в пикселях: (левый край, верх, правый край); None — док скрыт
@@ -140,9 +163,9 @@ impl Dock {
             let mut out: Vec<AppItem> = Vec::new();
             for k in &s.dock_pins {
                 let app = s.apps.iter().find(|a| &a.key == k);
-                let name = app.map(|a| a.name.clone()).unwrap_or_else(|| k.rsplit('\\').next().unwrap_or(k).trim_end_matches(".exe").to_string());
+                let name = app.map(|a| a.name.clone()).unwrap_or_else(|| title_case(&std::path::Path::new(k).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| k.clone())));
                 let icon = app.map(|a| a.icon.clone()).unwrap_or(IconSrc::Shell(k.clone()));
-                out.push(AppItem { key: k.clone(), name, icon, wins: Vec::new(), pinned: true, active: false, flash: false });
+                out.push(AppItem { key: k.clone(), name, icon, wins: Vec::new(), pinned: true, active: false, flash: false, drop: false });
             }
             for w in &s.wins {
                 let idx = out.iter().position(|i| i.key == w.key);
@@ -155,7 +178,7 @@ impl Dock {
                             if w.key.starts_with("uwp:") || stem.is_empty() { w.title.clone() } else { title_case(&stem) }
                         });
                         let icon = if let Some(m) = MimiApp::from_key(&w.key) { IconSrc::Mimi(m) } else if w.key.starts_with("uwp:") || w.exe.is_empty() { IconSrc::Glyph(Ic::Apps) } else { IconSrc::Shell(w.exe.clone()) };
-                        out.push(AppItem { key: w.key.clone(), name, icon, wins: Vec::new(), pinned: false, active: false, flash: false });
+                        out.push(AppItem { key: w.key.clone(), name, icon, wins: Vec::new(), pinned: false, active: false, flash: false, drop: false });
                         out.len() - 1
                     }
                 };
@@ -165,6 +188,21 @@ impl Dock {
             }
             out
         })
+    }
+
+    /// вставить место под переносимый значок: среди закреплённых, по положению курсора
+    fn make_room(&self, ui: &Ui, items: &mut Vec<AppItem>, it: &super::drag::Item, old: Option<AppItem>, x: i32) {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(ui.hwnd, &mut rc); }
+        let mx = (x - rc.left) as f32 / host::dpi_scale(ui.hwnd);
+        let pins = items.iter().filter(|i| i.pinned).count();
+        // левый край ряда не зависит от того, где стоит место: ширина дока одна и та же
+        let a0 = self.anchors.iter().find(|a| a.0 == Kind::App(0)).map(|a| a.1 - CELL / 2.0).unwrap_or(ui.w / 2.0);
+        let slot = (((mx - a0) / CELL).floor().max(0.0) as usize).min(pins);
+        super::drag::set_slot(slot);
+        let mut n = old.unwrap_or(AppItem { key: it.key.clone(), name: it.name.clone(), icon: it.icon.clone(), wins: Vec::new(), pinned: true, active: false, flash: false, drop: true });
+        n.drop = true;
+        items.insert(slot, n);
     }
 
     fn click_app(&self, it: &AppItem, shift: bool) {
@@ -195,30 +233,74 @@ impl Dock {
     }
 }
 
+/// что играет: обложка, название, «назад», «пауза», «дальше»
+fn media_card(ui: &mut Ui, m: &super::media::Now, x: f32, py: f32, w: f32, bg: Rgba) {
+    let p = ui.p;
+    let cy = py + PILL_H / 2.0;
+    ui.c.rrect(x, py + PAD, w, PILL_H - PAD * 2.0, TRAY_R, bg);
+    let (cs, cx0) = (42.0, x + 7.0);
+    match &m.cover {
+        Some(img) => ui.c.image_round(img, cx0, cy - cs / 2.0, cs, cs, 13.0),
+        None => {
+            ui.c.rrect(cx0, cy - cs / 2.0, cs, cs, 13.0, p.glow);
+            icon(ui.c, Ic::Music, cx0 + 10.0, cy - 11.0, 22.0, p.on_accent);
+        }
+    }
+    let bw = 32.0;
+    let bx = x + w - bw * 3.0 - 8.0;
+    let (tx, tw) = (cx0 + cs + 10.0, bx - cx0 - cs - 14.0);
+    if m.artist.is_empty() { ui.c.text_fit(F::Bold, 13.5, tx, cy + 5.0, tw, p.ink, &m.title); } else {
+        ui.c.text_fit(F::Bold, 13.5, tx, cy - 2.0, tw, p.ink, &m.title);
+        ui.c.text_fit(F::Semi, 12.0, tx, cy + 15.0, tw, p.muted, &m.artist);
+    }
+    if ui.hover(x, py + PAD, bx - x, PILL_H - PAD * 2.0) { ui.cursor(Cursor::Hand); }
+    if ui.clicked(x, py + PAD, bx - x, PILL_H - PAD * 2.0) { let a = m.app.clone(); host::later(move || super::media::show_player(&a)); }
+    use super::media::Cmd;
+    for (i, (ic, cmd, on)) in [(Ic::PrevTrack, Cmd::Prev, m.can_prev), (if m.playing { Ic::Pause } else { Ic::Play }, Cmd::Toggle, true), (Ic::NextTrack, Cmd::Next, m.can_next)].into_iter().enumerate() {
+        let b = bx + i as f32 * bw;
+        let hov = on && ui.hover(b, cy - 18.0, bw, 36.0);
+        if hov { ui.c.circle(b + bw / 2.0, cy, 16.0, p.side); ui.cursor(Cursor::Hand); }
+        icon(ui.c, ic, b + (bw - 20.0) / 2.0, cy - 10.0, 20.0, if on { p.ink } else { p.faint });
+        if on && ui.clicked(b, cy - 18.0, bw, 36.0) { super::media::send(cmd); }
+    }
+}
+
 fn title_case(s: &str) -> String {
     let mut c = s.chars();
     match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() }
 }
 
 impl View for Dock {
+    fn dismiss(&mut self, _hwnd: HWND) {  }
+
     fn frame(&mut self, ui: &mut Ui) {
         self.ld.set_hwnd(ui.hwnd);
-        let p = ui.p;
-        let items = self.items();
-        let (lang, vol, netst, batt, has_tray) = with(|s| (s.lang.clone(), s.vol, s.net.clone(), s.batt, s.has_tray));
+        let base = ui.p;
+        let p = base.on_cocoa();
+        ui.p = p;
+        let (dock_bg, tray_bg) = base.dock();
+        let mut items = self.items();
+        let drag = super::drag::state();
+        if let Some((it, x)) = &drag {
+            // переносимый значок: освободить ему место под курсором, а со старого убрать
+            let old = items.iter().position(|i| i.key == it.key).map(|i| items.remove(i));
+            if let Some(x) = x { self.make_room(ui, &mut items, it, old, *x); }
+        }
+        let (lang, vol, netst, batt, has_tray, media) = with(|s| (s.lang.clone(), s.vol, s.net.clone(), s.batt, s.has_tray, s.media.clone()));
         // раскладка элементов
-        let mut kinds: Vec<(Kind, f32)> = vec![(Kind::Start, CELL), (Kind::Sep, 13.0)];
+        let mut kinds: Vec<(Kind, f32)> = vec![(Kind::Start, 60.0), (Kind::Sep, PAD + 4.0)];
         for i in 0..items.len() { kinds.push((Kind::App(i), CELL)); }
-        kinds.push((Kind::Sep, 13.0));
-        kinds.push((Kind::Lang, 38.0));
+        kinds.push((Kind::Sep, PAD + 4.0));
+        if media.is_some() { kinds.push((Kind::Media, MEDIA_W)); kinds.push((Kind::Sep, 4.0)); }
+        kinds.push((Kind::Lang, 40.0));
         if has_tray { kinds.push((Kind::Tray, 36.0)); }
         kinds.push((Kind::Net, 36.0));
         kinds.push((Kind::Vol, 36.0));
         if batt.is_some() { kinds.push((Kind::Batt, 40.0)); }
-        kinds.push((Kind::Clock, if with(|s| s.clock.0) { 92.0 } else { 78.0 }));
+        kinds.push((Kind::Clock, if with(|s| s.clock.0) { 104.0 } else { 92.0 }));
         // увеличение под курсором (как в macOS) считается по базовой раскладке, чтобы ряд не дрожал
         let base_total: f32 = kinds.iter().map(|k| k.1).sum::<f32>() + 16.0;
-        let near = ui.inp.inside && ui.inp.my > ui.h - MARGIN - PILL_H - 16.0;
+        let near = drag.is_none() && ui.inp.inside && ui.inp.my > ui.h - MARGIN - PILL_H - 16.0;
         let mut bx = ((ui.w - base_total) / 2.0).round() + 8.0;
         let mut grow: Vec<f32> = Vec::with_capacity(kinds.len());
         for (k, w) in &kinds {
@@ -237,9 +319,20 @@ impl View for Dock {
         let px = ((ui.w - total) / 2.0).round();
         let py = ui.h - MARGIN - PILL_H;
         self.pill = (px, py, total, PILL_H);
-        ui.c.shadow(px, py, total, PILL_H, 22.0, 14.0, p.shadow, if p.dark { 150 } else { 70 });
-        ui.c.rrect(px, py, total, PILL_H, 22.0, p.glass);
-        ui.c.rrect_stroke(px + 0.5, py + 0.5, total - 1.0, PILL_H - 1.0, 22.0, 1.0, if p.dark { Rgba(255, 255, 255, 18) } else { Rgba(60, 50, 120, 22) });
+        ui.c.shadow(px, py, total, PILL_H, 26.0, 14.0, Rgba::rgb(24, 12, 8), 110);
+        ui.c.rrect(px, py, total, PILL_H, 26.0, dock_bg);
+        // на тёмных обоях тёмный док держит тонкая светлая кромка
+        if base.dark { ui.c.rrect_stroke(px + 0.5, py + 0.5, total - 1.0, PILL_H - 1.0, 26.0, 1.0, Rgba(255, 236, 228, 24)); }
+        // светлый ряд приложений: растёт вместе со значками
+        {
+            let mut ax = px + 8.0;
+            let (mut a, mut b) = (f32::MAX, 0.0f32);
+            for ((k, w), g) in kinds.iter().zip(&grow) {
+                if matches!(k, Kind::App(_)) { a = a.min(ax); b = b.max(ax + w + g); }
+                ax += w + g;
+            }
+            if b > a { ui.c.rrect(a - PAD + 2.0, py + PAD, b - a + PAD * 2.0 - 4.0, PILL_H - PAD * 2.0, TRAY_R, tray_bg); }
+        }
         let mut x = px + 8.0;
         let mut tip: Option<(f32, f32, String)> = None;
         let mut hovered: Option<(String, Vec<isize>, f32)> = None;
@@ -254,33 +347,35 @@ impl View for Dock {
             if hov && *k != Kind::Sep { ui.cursor(Cursor::Hand); }
             self.anchors.push((k.clone(), ix + iw / 2.0, py));
             match k {
-                Kind::Sep => { ui.c.rect(ix + iw / 2.0 - 0.5, py + 16.0, 1.0, PILL_H - 32.0, p.line); }
+                Kind::Sep => {}
+                Kind::Media => { if let Some(m) = &media { media_card(ui, m, ix, py, iw, tray_bg); } }
                 Kind::Start => {
-                    let s = ICON + 2.0 + g;
+                    let s = ICON + 8.0 + g;
                     let open = host::visible(with(|s| s.start));
-                    if open { ui.c.rrect(ix + 3.0, py + 5.0, iw - 6.0, PILL_H - 10.0, 14.0, p.sel); }
-                    if let Some(img) = crate::icons::builtin("mimios") { ui.c.image(&img, ix + (iw - s) / 2.0, cy + (ICON + 2.0) / 2.0 - s, s, s, 1.0); }
-                    if hov { tip = Some((ix + iw / 2.0, cy + (ICON + 2.0) / 2.0 - s, "Пуск".into())); }
+                    if let Some(img) = crate::icons::builtin("mimios") { ui.c.image(&img, ix + (iw - s) / 2.0, cy + (ICON + 8.0) / 2.0 - s, s, s, 1.0); }
+                    if open { ui.c.ring(ix + iw / 2.0, cy + (ICON + 8.0) / 2.0 - s / 2.0, s / 2.0 + 1.5, 2.5, p.glow); }
+                    if hov { tip = Some((ix + iw / 2.0, cy + (ICON + 8.0) / 2.0 - s, "Пуск".into())); }
                     if ui.clicked(ix, py, iw, PILL_H) { host::later(|| start::toggle(start::Mode::Start)); }
                 }
                 Kind::App(i) => {
                     let it = &items[*i];
-                    if it.active { ui.c.rrect(ix + 3.0, py + 5.0, iw - 6.0, PILL_H - 10.0, 14.0, p.sel); }
-                    else if hov && g < 2.0 { ui.c.rrect(ix + 3.0, py + 5.0, iw - 6.0, PILL_H - 10.0, 14.0, p.hover); }
+                    if it.drop { ui.c.rrect_stroke(ix + 2.5, py + PAD + 2.5, iw - 5.0, PILL_H - PAD * 2.0 - 5.0, 17.0, 2.0, p.glow); }
+                    if hov && ui.inp.pressed && !it.key.starts_with("uwp:") { self.press = Some(super::drag::Item { key: it.key.clone(), name: it.name.clone(), icon: it.icon.clone() }); }
+                    // открытое сейчас окно обведено, остальные запущенные отмечены точкой
+                    if it.active { let up = g * 0.9; ui.c.rrect_stroke(ix + 2.5, py + PAD + 2.5 - up, iw - 5.0, PILL_H - PAD * 2.0 - 5.0 + up, 17.0, 2.5, p.glow); }
                     // запуск: значок подпрыгивает, пока не откроется окно
                     let bounce = match self.launch.iter().find(|(k, _)| k == &it.key) {
                         Some((_, t)) => { ui.animate(); let e = (now - t) as f32; (e * std::f32::consts::PI * 2.4).sin().abs() * 12.0 * (1.0 - e / 6.0).max(0.0) }
                         None => 0.0,
                     };
                     let s = ICON + g;
-                    let top = cy + ICON / 2.0 - 2.0 - s - bounce;
+                    let top = cy + ICON / 2.0 - if it.active || it.wins.is_empty() { 0.0 } else { 2.0 } - s - bounce;
                     draw_icon(ui.c, &mut self.ld, &it.icon, &it.name, ix + (iw - s) / 2.0, top, s, &p);
-                    if !it.wins.is_empty() {
-                        let dw = if it.active { 16.0 } else if it.wins.len() > 1 { 10.0 } else { 5.0 };
-                        let col = if it.flash { p.warn } else if it.active { p.pink } else { p.muted };
-                        ui.c.rrect(ix + (iw - dw) / 2.0, py + PILL_H - 8.0, dw, 3.5, 1.75, col);
+                    if !it.wins.is_empty() && !it.active {
+                        let dw = if it.wins.len() > 1 { 12.0 } else { 5.0 };
+                        ui.c.rrect(ix + (iw - dw) / 2.0, py + PILL_H - PAD - 7.0, dw, 4.0, 2.0, if it.flash { p.warn } else { p.glow });
                     }
-                    if it.flash { ui.c.circle(ix + iw - 10.0, py + 11.0, 4.0, p.warn); }
+                    if it.flash { ui.c.circle(ix + iw - 10.0, py + PAD + 8.0, 5.0, p.warn); }
                     if hov {
                         // у запущенного приложения вместо подсказки — превью окон
                         if it.wins.is_empty() { tip = Some((ix + iw / 2.0, top, it.name.clone())); }
@@ -300,15 +395,15 @@ impl View for Dock {
                     }
                 }
                 Kind::Lang => {
-                    if hov { ui.c.rrect(ix + 2.0, py + 12.0, iw - 4.0, PILL_H - 24.0, 10.0, p.hover); }
-                    ui.c.text_center(F::Extra, 13.0, ix + iw / 2.0, cy + 4.5, p.ink, &lang);
+                    if hov { ui.c.rrect(ix + 1.0, cy - 20.0, iw - 2.0, 40.0, 13.0, tray_bg); }
+                    ui.c.text_center(F::Extra, 14.0, ix + iw / 2.0, cy + 5.0, p.ink, &lang);
                     if hov { tip = Some((ix + iw / 2.0, py, "Раскладка: Alt+Shift".into())); }
                     if ui.clicked(ix, py, iw, PILL_H) {
                         host::later(|| { super::next_lang(); std::thread::sleep(std::time::Duration::from_millis(60)); super::refresh_status(); host::redraw(with(|s| s.dock)); });
                     }
                 }
                 Kind::Tray | Kind::Net | Kind::Vol | Kind::Batt => {
-                    if hov { ui.c.rrect(ix + 2.0, py + 12.0, iw - 4.0, PILL_H - 24.0, 10.0, p.hover); }
+                    if hov { ui.c.rrect(ix - 1.0, cy - 20.0, iw + 2.0, 40.0, 13.0, tray_bg); }
                     let (ic, t) = match k {
                         Kind::Tray => (Ic::ChevUp, "Значки программ".to_string()),
                         Kind::Net => match netst.link {
@@ -342,15 +437,16 @@ impl View for Dock {
                     }
                 }
                 Kind::Clock => {
-                    if hov { ui.c.rrect(ix + 2.0, py + 8.0, iw - 4.0, PILL_H - 16.0, 12.0, p.hover); }
+                    if hov { ui.c.rrect(ix + 2.0, py + PAD, iw - 2.0, PILL_H - PAD * 2.0, TRAY_R, tray_bg); }
                     let st = local_time();
                     let (secs, date) = with(|s| s.clock);
                     let tm = if secs { format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond) } else { format!("{:02}:{:02}", st.wHour, st.wMinute) };
                     if date {
-                        ui.c.text_center(F::Extra, 15.0, ix + iw / 2.0, cy + 1.0, p.ink, &tm);
-                        ui.c.text_center(F::Semi, 11.0, ix + iw / 2.0, cy + 16.0, p.muted, &format!("{} {}", st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1].chars().take(3).collect::<String>()));
+                        ui.c.text_center(F::Extra, 18.0, ix + iw / 2.0, cy + 1.0, p.ink, &tm);
+                        let wd = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"][st.wDayOfWeek as usize % 7];
+                        ui.c.text_center(F::Semi, 12.0, ix + iw / 2.0, cy + 18.0, p.muted, &format!("{wd}, {} {}", st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1].chars().take(3).collect::<String>()));
                     } else {
-                        ui.c.text_center(F::Extra, 16.0, ix + iw / 2.0, cy + 6.0, p.ink, &tm);
+                        ui.c.text_center(F::Extra, 19.0, ix + iw / 2.0, cy + 7.0, p.ink, &tm);
                     }
                     if hov { tip = Some((ix + iw / 2.0, py, format!("{}, {} {} {}", WEEKDAYS[st.wDayOfWeek as usize % 7], st.wDay, MONTHS_GEN[(st.wMonth as usize).clamp(1, 12) - 1], st.wYear))); }
                     if ui.clicked(ix, py, iw, PILL_H) {
@@ -361,6 +457,9 @@ impl View for Dock {
             }
             x += iw;
         }
+        if !ui.inp.down { self.press = None; }
+        if super::drag::moved(ui) { if let Some(it) = self.press.take() { super::drag::begin(ui, it, true); } }
+        if drag.is_some() { tip = None; hovered = None; }
         // подсказка над элементом
         // превью окон: открыть над приложением под курсором, закрыть, когда мышь ушла
         let hv = hovered.map(|(k, w, x)| (k, w, x));
@@ -374,9 +473,9 @@ impl View for Dock {
             let w = ui.c.text_width(F::Bold, 13.0, &t) + 22.0;
             let bx = (tx - w / 2.0).clamp(4.0, ui.w - w - 4.0);
             let by = top.min(py) - 38.0;
-            ui.c.shadow(bx, by, w, 30.0, 10.0, 8.0, p.shadow, if p.dark { 120 } else { 50 });
-            ui.c.rrect(bx, by, w, 30.0, 10.0, p.card);
-            ui.c.text(F::Bold, 13.0, bx + 11.0, by + 19.5, p.ink, &t);
+            ui.c.shadow(bx, by, w, 30.0, 11.0, 8.0, base.shadow, 70);
+            ui.c.rrect(bx, by, w, 30.0, 11.0, base.card);
+            ui.c.text(F::Bold, 13.0, bx + 11.0, by + 19.5, base.ink, &t);
         }
     }
 
@@ -401,9 +500,13 @@ impl View for Dock {
                     // ночной свет по расписанию: проверять раз в минуту
                     crate::sys::quick::sync_night(false);
                     super::wall_tick();
+                    crate::look::tick();
+                    if st.wMinute == 0 { crate::sys::update::background_check(); }
                     true
                 } else { false }
             }
+            8 => { host::kill_timer(hwnd, 8); host::later(super::gamebar::shot_now); false }
+            7 => { host::kill_timer(hwnd, 7); host::later(super::deskmenu::rename_tick); false }
             _ => false,
         }
     }
@@ -419,6 +522,11 @@ impl View for Dock {
             hook::MSG_SETTINGS => { host::later(|| { spawn_mimi(&["--settings"]); }); Some(0) }
             hook::MSG_ALTTAB => { let d = if wp == 2 { -1 } else { 1 }; host::later(move || super::switcher::step(d)); Some(0) }
             hook::MSG_ALTTAB_END => { let c = wp == 1; host::later(move || super::switcher::end(c)); Some(0) }
+            super::media::MSG_MEDIA => { super::media::refresh(); host::later(move || host::redraw(hwnd)); Some(0) }
+            hook::MSG_RUN => { host::later(super::run::toggle); Some(0) }
+            hook::MSG_OVERVIEW => { host::later(super::overview::toggle); Some(0) }
+            hook::MSG_VOLUME => { host::later(move || super::osd::volume(wp)); Some(0) }
+            hook::MSG_GAME => { host::later(super::gamebar::toggle); Some(0) }
             hook::MSG_CLIP => { host::later(super::clip::toggle); Some(0) }
             hook::MSG_SNIP => { host::later(super::snip::start); Some(0) }
             hook::MSG_DESKMENU => { let (x, y) = (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32); host::later(move || super::deskmenu::open(x, y)); Some(0) }
@@ -426,7 +534,7 @@ impl View for Dock {
             WM_COPYDATA => { if super::notify::from_copydata(lp) || super::from_cmd_copydata(lp) { Some(1) } else { None } }
             m if m == super::APPBAR_MSG => {
                 match wp as u32 {
-                    1 => { let s = host::dpi_scale(hwnd); host::later(move || super::appbar_pos(hwnd, ((PILL_H + MARGIN + 4.0) * s) as i32)); }
+                    1 => { let s = host::dpi_scale(hwnd); host::later(move || super::appbar_pos(hwnd, ((PILL_H + MARGIN + 6.0) * s) as i32)); }
                     2 => {
                         // свои окна на весь экран (экскурсия, снимок экрана) — не игра
                         let own = unsafe {
@@ -477,14 +585,16 @@ impl View for Dock {
                 Some(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                host::later(move || { place(hwnd); let s = host::dpi_scale(hwnd); super::appbar_pos(hwnd, ((PILL_H + MARGIN + 4.0) * s) as i32); });
+                host::later(move || { place(hwnd); let s = host::dpi_scale(hwnd); super::appbar_pos(hwnd, ((PILL_H + MARGIN + 6.0) * s) as i32); });
                 None
             }
             WM_SETTINGCHANGE => {
                 // смена темы Windows (например, из старых Параметров)
-                host::later(|| { host::set_dark(theme_dark()); host::redraw_all(); });
+                host::later(|| { crate::look::wallpaper_changed(); host::set_dark(theme_dark()); host::redraw_all(); });
                 None
             }
+            // блокировка и вход: клавиши, отпущенные на экране блокировки, до нас не дошли
+            0x02B1 => { hook::reset(); None } // WM_WTSSESSION_CHANGE
             WM_ENDSESSION if wp == 0 => None, // выключение отменили: оболочка остаётся
             WM_ENDSESSION | WM_DESTROY => { super::appbar_remove(hwnd); None }
             _ => None,

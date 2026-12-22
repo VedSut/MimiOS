@@ -142,7 +142,7 @@ fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Resu
     let p = path.to_string_lossy().to_string();
     let code = match e.kind {
         Kind::Msi => run_elevated_wait("msiexec.exe", &format!("/i \"{p}\" /qn /norestart")),
-        Kind::Exe(args, admin) => if admin && !is_admin() { run_elevated_wait(&p, args) } else { run_wait(&p, args) },
+        Kind::Exe(args, admin) => if admin && !is_admin() { if args.is_empty() { run_elevated_visible(&p, args) } else { run_elevated_wait(&p, args) } } else { run_wait(&p, args) },
     };
     let _ = std::fs::remove_file(&path);
     match code {
@@ -170,19 +170,37 @@ fn install_thread(i: usize, sh: Arc<Mutex<Shared>>, hwnd: isize) {
 fn pending() -> Vec<String> { setting("StorePending").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() }
 fn set_pending(v: &[String]) { set_setting("StorePending", &v.join(",")); }
 
+fn forget(name: &str) {
+    let mut p = pending();
+    p.retain(|x| !x.eq_ignore_ascii_case(name));
+    set_pending(&p);
+    reg_delete_value(HKCU, MIMI_KEY, &format!("StoreTries_{name}"));
+}
+
 /// `--store-install "Имя"`: без окна (первый вход после установки). Не вышло — запомнить на потом.
-pub fn install_cli(name: &str) -> i32 {
+/// `first` — первый вход: экран настройки закрывает всё, поэтому программы со своим мастером ставятся позже.
+pub fn install_cli(name: &str, first: bool) -> i32 {
     let Some(e) = CATALOG.iter().find(|e| e.name.eq_ignore_ascii_case(name.trim())) else { return 2 };
-    if detect(e, &crate::settings::installed()).is_some() { return 0; }
+    if detect(e, &crate::settings::installed()).is_some() { forget(e.name); return 0; }
+    if first && matches!(e.kind, Kind::Exe("", _)) {
+        let mut p = pending();
+        if !p.iter().any(|x| x.eq_ignore_ascii_case(e.name)) { p.push(e.name.to_string()); }
+        set_pending(&p);
+        return 0;
+    }
     let stop = AtomicBool::new(false);
     match install_entry(e, &|_| {}, &stop) {
-        Ok(()) => {
-            let mut p = pending();
-            p.retain(|x| !x.eq_ignore_ascii_case(e.name));
-            set_pending(&p);
-            0
-        }
-        Err(_) => {
+        Ok(()) => { forget(e.name); 0 }
+        Err(er) => {
+            // нет сети — попробуем при следующем входе; отказ или три неудачи подряд — больше не навязываемся
+            let key = format!("StoreTries_{}", e.name);
+            let tries = setting(&key).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) + 1;
+            if !first && (er == "Установку отменили" || tries >= 3) {
+                forget(e.name);
+                notify(&format!("{} не установлен", e.name), "Поставить можно в любой момент из Mimi Store.", "store", None);
+                return 1;
+            }
+            set_setting(&key, &tries.to_string());
             let mut p = pending();
             if !p.iter().any(|x| x.eq_ignore_ascii_case(e.name)) { p.push(e.name.to_string()); }
             set_pending(&p);
@@ -197,7 +215,7 @@ pub fn install_pending() -> i32 {
     if list.is_empty() { return 0; }
     let mut done = Vec::new();
     for n in &list {
-        if install_cli(n) == 0 { done.push(n.clone()); }
+        if install_cli(n, false) == 0 { done.push(n.clone()); }
     }
     if !done.is_empty() {
         let body = if done.len() == 1 { "Можно открыть из Пуска.".to_string() } else { format!("Готово: {}.", done.join(", ")) };
@@ -214,7 +232,19 @@ fn run_wait(exe: &str, args: &str) -> Option<u32> {
         use std::os::windows::process::CommandExt;
         cmd.raw_arg(args);
     }
-    cmd.status().ok().map(|s| s.code().unwrap_or(1) as u32)
+    // тихая установка, которая зависла, не должна держать первый вход вечно
+    let limit = if args.is_empty() { None } else { Some(std::time::Duration::from_secs(20 * 60)) };
+    let mut ch = cmd.spawn().ok()?;
+    let t0 = std::time::Instant::now();
+    loop {
+        match ch.try_wait() {
+            Ok(Some(s)) => return Some(s.code().unwrap_or(1) as u32),
+            Ok(None) => {}
+            Err(_) => return Some(1),
+        }
+        if limit.map(|l| t0.elapsed() > l).unwrap_or(false) { let _ = ch.kill(); return Some(1460); } // ERROR_TIMEOUT
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 fn fmt_mb(b: u64) -> String { format!("{:.1} МБ", b as f64 / 1048576.0) }
@@ -230,24 +260,28 @@ fn tile(c: &mut crate::gfx::Canvas, e: &Entry, x: f32, y: f32, s: f32) {
 
 impl Store {
     fn sidebar(&mut self, ui: &mut Ui) {
-        let p = ui.p;
-        icon(ui.c, Ic::Download, 26.0, 22.0, 22.0, p.accent);
-        ui.c.text(F::Extra, 20.0, 56.0, 39.0, p.ink, "Mimi Store");
-        let r = edit(ui, 0x5704, &mut self.q, 14.0, 60.0, SIDE - 28.0, 38.0, "Найти программу", Some(Ic::Search));
+        let base = ui.p;
+        let p = base.on_cocoa();
+        ui.p = p;
+        ui.c.rect(0.0, 0.0, SIDE, ui.h, p.side);
+        ui.caption(0.0, 0.0, SIDE, 56.0);
+        ui.c.image(&art::get(art::Pose::Head), 18.0, 13.0, 36.0, 36.0, 1.0);
+        ui.c.text(F::Extra, 18.0, 64.0, 37.5, p.ink, "Магазин");
+        let r = edit(ui, 0x5704, &mut self.q, 14.0, 62.0, SIDE - 28.0, 42.0, "Найти программу", Some(Ic::Search));
         if r.changed { self.sc.reset(); }
         if r.cancel { self.q.set(""); ui.inp.focus = 0; }
         let cats: Vec<(Option<Cat>, &str, Ic)> = std::iter::once((None, "Все программы", Ic::Apps)).chain(Cat::ALL.iter().map(|c| (Some(*c), c.title(), c.icon()))).collect();
-        let (sx, sw, ih, step, top) = (14.0, SIDE - 28.0, 38.0, 40.0, 112.0);
+        let (sx, sw, ih, step, top) = (14.0, SIDE - 28.0, 42.0, 45.0, 118.0);
         let sel = cats.iter().position(|c| c.0 == self.cat).unwrap_or(0);
         let ty = ui.anim(0x57DE, sel as f32 * step, 0.06) + top;
-        if p.dark { ui.c.rrect(sx, ty, sw, ih, 10.0, p.hover); } else { ui.c.shadow(sx, ty, sw, ih, 10.0, 6.0, p.shadow, 18); ui.c.rrect(sx, ty, sw, ih, 10.0, p.surface); }
+        ui.c.rrect(sx, ty, sw, ih, 13.0, p.glow);
         for (i, (c, name, ic)) in cats.iter().enumerate() {
             let y = top + i as f32 * step;
             let on = *c == self.cat;
             let hov = ui.hover(sx, y, sw, ih);
-            if hov && !on { ui.c.rrect(sx, y, sw, ih, 10.0, p.ink.a(if p.dark { 14 } else { 9 })); ui.cursor(Cursor::Hand); }
-            icon(ui.c, *ic, sx + 14.0, y + 9.0, 20.0, if on { p.accent } else { p.muted });
-            ui.c.text(if on { F::Bold } else { F::Semi }, 14.5, sx + 46.0, y + 24.5, p.ink, name);
+            if hov && !on { ui.c.rrect(sx, y, sw, ih, 13.0, p.side_in); ui.cursor(Cursor::Hand); }
+            icon(ui.c, *ic, sx + 14.0, y + 11.0, 20.0, if on { p.on_accent } else { p.muted });
+            ui.c.text(if on { F::Extra } else { F::Bold }, 14.5, sx + 46.0, y + 26.5, if on { p.on_accent } else { p.ink }, name);
             if ui.clicked(sx, y, sw, ih) && !on { self.cat = *c; self.sc.reset(); self.shown_at = host::now(); }
         }
         // Mimi внизу
@@ -255,8 +289,9 @@ impl Store {
         let mh = 150.0;
         let mw = mh * img.w() as f32 / img.h() as f32;
         if ui.h - mh - 16.0 > top + cats.len() as f32 * step + 20.0 {
-            ui.c.image(&img, (SIDE - mw) / 2.0, ui.h - mh - 12.0, mw, mh, 1.0);
+            ui.c.image(&img, (SIDE - mw) / 2.0, ui.h - mh, mw, mh, 1.0);
         }
+        ui.p = base;
     }
 
     fn card(&mut self, ui: &mut Ui, i: usize, x: f32, y: f32, w: f32, h: f32) {
@@ -266,8 +301,8 @@ impl Store {
         let have = self.have[i].clone();
         let hov = ui.hover(x, y, w, h);
         let k = ui.anim(idn("st_card", i), if hov { 1.0 } else { 0.0 }, 0.05);
-        if !p.dark { ui.c.shadow(x, y - k * 2.0, w, h, 16.0, 10.0, p.shadow, (14.0 + 18.0 * k) as u8); }
-        ui.c.rrect(x, y - k * 2.0, w, h, 16.0, p.surface);
+        if k > 0.01 { ui.c.shadow(x, y - k * 2.0, w, h, 22.0, 10.0, p.shadow, ((if p.dark { 90.0 } else { 34.0 }) * k) as u8); }
+        ui.c.rrect(x, y - k * 2.0, w, h, 22.0, p.surface);
         let y = y - k * 2.0;
         // значок: у установленной — настоящий, иначе цветная плитка с буквой
         let exe = have.clone().unwrap_or_default();
@@ -328,7 +363,7 @@ impl View for Store {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         ui.c.clear(p.bg);
-        chrome(ui, 0.0);
+        chrome(ui, SIDE);
         self.sidebar(ui);
         let (cx, cy, cw, ch) = (SIDE, 48.0, ui.w - SIDE, ui.h - 48.0);
         let off = scroll_begin(ui, 0x57C0, &mut self.sc, cx, cy, cw, ch);
@@ -339,9 +374,14 @@ impl View for Store {
         let mut y = cy + 8.0 - off + (1.0 - t) * 12.0;
         let q = self.q.text.trim().to_lowercase();
         let title = if !q.is_empty() { "Поиск".to_string() } else { self.cat.map(|c| c.title().to_string()).unwrap_or_else(|| "Все программы".into()) };
-        ui.c.text(F::Extra, 26.0, x, y + 32.0, p.ink, &title);
-        ui.c.text(F::Medium, 14.0, x, y + 58.0, p.muted, "Скачиваю с сайтов разработчиков и ставлю сама. Обычно это минута-две.");
-        y += 84.0;
+        let img = art::get(art::Pose::Hello);
+        let mh = 138.0;
+        let mw = mh * img.w() as f32 / img.h() as f32;
+        ui.c.rrect(x, y + 14.0, w, 116.0, 26.0, p.hero);
+        ui.c.text_fit(F::Extra, 30.0, x + 26.0, y + 72.0, w - mw - 80.0, p.on_hero, &title);
+        ui.c.text_fit(F::Semi, 14.5, x + 26.0, y + 99.0, w - mw - 80.0, p.on_hero.mix(p.hero, 0.18), "Скачиваю с сайтов разработчиков и ставлю сама. Обычно это минута-две.");
+        ui.c.image(&img, x + w - mw - 26.0, y + 130.0 - mh, mw, mh, 1.0);
+        y += 150.0;
         let list: Vec<usize> = (0..CATALOG.len()).filter(|&i| {
             let e = &CATALOG[i];
             if !q.is_empty() { return format!("{} {} {}", e.name, e.desc, e.kw).to_lowercase().contains(&q) || crate::shell::search::score(&e.name.to_lowercase(), &q) > 0; }

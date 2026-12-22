@@ -23,6 +23,7 @@ pub enum Ic {
     Display, Palette, Shield, Terminal, Puzzle, Rocket, Paw, Bell, Keyboard, Undo, Image, Music, Video, Doc,
     Desktop, Drive, Usb, Eye, Hide, Task, Globe, Calc, Clock, Heart, Sliders, Tray,
     Cloud, Rain, Snow, Fog, Storm, PartSun,
+    Play, Pause, PrevTrack, NextTrack, Gamepad, Columns, Camera,
 }
 
 struct P { pb: PathBuilder, x: f32, y: f32, k: f32 }
@@ -203,6 +204,13 @@ pub fn icon(c: &mut Canvas, ic: Ic, x: f32, y: f32, size: f32, col: Rgba) {
             fill = f.finish();
         }
         Ic::Bell => { p.m(6.0, 16.5).l(18.0, 16.5).q(16.5, 15.0, 16.5, 11.0).q(16.5, 6.0, 12.0, 6.0).q(7.5, 6.0, 7.5, 11.0).q(7.5, 15.0, 6.0, 16.5).z().m(10.5, 19.0).l(13.5, 19.0); }
+        Ic::Play => { let mut f = P::new(x, y, size); f.m(8.0, 5.0).l(19.0, 12.0).l(8.0, 19.0).z(); fill = f.finish(); }
+        Ic::Pause => { let mut f = P::new(x, y, size); f.rr(6.5, 5.0, 4.0, 14.0, 1.5).rr(13.5, 5.0, 4.0, 14.0, 1.5); fill = f.finish(); }
+        Ic::NextTrack => { let mut f = P::new(x, y, size); f.m(6.0, 6.0).l(15.5, 12.0).l(6.0, 18.0).z().rr(16.0, 6.0, 2.6, 12.0, 1.0); fill = f.finish(); }
+        Ic::PrevTrack => { let mut f = P::new(x, y, size); f.m(18.0, 6.0).l(8.5, 12.0).l(18.0, 18.0).z().rr(5.4, 6.0, 2.6, 12.0, 1.0); fill = f.finish(); }
+        Ic::Gamepad => { p.rr(3.5, 7.5, 17.0, 10.0, 5.0).m(8.0, 10.5).l(8.0, 14.5).m(6.0, 12.5).l(10.0, 12.5).circ(15.5, 11.5, 0.8).circ(17.0, 13.8, 0.8); }
+        Ic::Columns => { p.rr(3.5, 5.0, 17.0, 14.0, 2.5).m(10.0, 5.0).l(10.0, 19.0).m(10.0, 12.0).l(20.5, 12.0); }
+        Ic::Camera => { p.rr(3.5, 7.0, 17.0, 12.0, 2.5).circ(12.0, 13.0, 3.3).m(9.0, 7.0).l(10.0, 4.8).l(14.0, 4.8).l(15.0, 7.0); }
         Ic::Keyboard => { p.rr(3.0, 7.0, 18.0, 10.5, 2.0).m(7.0, 14.0).l(17.0, 14.0).m(6.5, 10.5).l(7.0, 10.5).m(10.0, 10.5).l(10.5, 10.5).m(13.5, 10.5).l(14.0, 10.5).m(17.0, 10.5).l(17.5, 10.5); }
         Ic::Image => { p.rr(4.0, 5.0, 16.0, 14.0, 2.5).m(4.5, 16.5).l(9.5, 11.5).l(13.0, 15.0).l(15.5, 12.5).l(19.5, 16.5).circ(15.0, 9.0, 1.5); }
         Ic::Music => { p.circ(8.0, 17.0, 2.5).circ(17.0, 15.0, 2.5).m(10.5, 17.0).l(10.5, 6.5).l(19.5, 4.5).l(19.5, 15.0).m(10.5, 9.5).l(19.5, 7.5); }
@@ -236,8 +244,9 @@ pub fn button(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, label: &str, kind: Bt
         Btn::Danger => (if down { p.danger.mix(p.ink, 0.15) } else if hov { p.danger.mix(p.on_accent, 0.1) } else { p.danger }, p.on_accent),
         Btn::Outline => (if down { p.press } else if hov { p.hover } else { p.card.a(0) }, p.ink),
     };
-    ui.c.rrect(x, y, w, h, h.min(40.0) / 2.0, bg);
-    if kind == Btn::Outline { ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, 1.0, p.line); }
+    let r = if h >= 34.0 { 13.0 } else { h * 0.36 };
+    ui.c.rrect(x, y, w, h, r, bg);
+    if kind == Btn::Outline { ui.c.rrect_stroke(x + 0.75, y + 0.75, w - 1.5, h - 1.5, r - 0.75, 1.5, p.off); }
     let fs = if h >= 40.0 { 15.0 } else { 13.5 };
     ui.c.text_center(F::Bold, fs, x + w / 2.0, y + h / 2.0 + fs * 0.36, fg, label);
     if hov { ui.cursor(Cursor::Hand); }
@@ -275,19 +284,19 @@ pub fn row_button(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, ic: Option<Ic>, l
 fn key_at(tag: u64, x: f32, y: f32) -> u64 { tag ^ ((x.round() as i64 as u64) << 20) ^ (y.round() as i64 as u64).wrapping_mul(0x9E3779B97F4A7C15) }
 
 pub fn toggle(ui: &mut Ui, x: f32, y: f32, on: bool) -> bool {
-    let (w, h) = (44.0, 24.0);
+    // рисуется 48×28 вокруг прежних 44×24, чтобы строки не переверстывать
+    let (x, y, w, h) = (x - 4.0, y - 2.0, 48.0, 28.0);
     let hov = ui.hover(x, y, w, h);
     let p = ui.p;
     // 0 = выкл, 1 = вкл; ползунок и цвет едут вместе (~140 мс)
     let t = ui.anim(key_at(0x7066, x, y), if on { 1.0 } else { 0.0 }, 0.045);
-    let off_bg = if hov { p.faint.mix(p.ink, 0.12) } else { p.faint };
+    let off_bg = if hov { p.off.mix(p.ink, 0.10) } else { p.off };
     let on_bg = if hov { p.accent.mix(p.ink, 0.08) } else { p.accent };
     ui.c.rrect(x, y, w, h, h / 2.0, off_bg.mix(on_bg, t));
     let kx = x + h / 2.0 + (w - h) * t;
     let down = hov && ui.inp.down;
-    let kr = if down { 9.5 } else { 8.5 };
-    ui.c.circle(kx, y + h / 2.0 + 0.6, kr + 0.6, Rgba(0, 0, 0, 26));
-    ui.c.circle(kx, y + h / 2.0, kr, Rgba::rgb(255, 255, 255));
+    let kr = if down { 11.5 } else { 10.5 };
+    ui.c.circle(kx, y + h / 2.0, kr, if p.dark { p.on_accent.mix(p.ink, 1.0 - t * 0.85) } else { Rgba::rgb(255, 255, 255) });
     if hov { ui.cursor(Cursor::Hand); }
     ui.clicked(x, y, w, h)
 }
@@ -335,11 +344,12 @@ pub fn slider(ui: &mut Ui, sid: u64, x: f32, y: f32, w: f32, v: &mut f32) -> boo
         if (nv - *v).abs() > 0.0001 { *v = nv; changed = true; }
     }
     let cy = y + h / 2.0;
-    ui.c.rrect(x, cy - 3.0, w, 6.0, 3.0, p.line);
+    ui.c.rrect(x, cy - 3.0, w, 6.0, 3.0, p.off);
     ui.c.rrect(x, cy - 3.0, w * *v, 6.0, 3.0, p.accent);
     let kx = x + w * *v;
-    ui.c.circle(kx, cy, if hov || ui.inp.active == sid { 9.0 } else { 8.0 }, p.accent);
-    ui.c.circle(kx, cy, 4.0, p.on_accent);
+    let kr = if hov || ui.inp.active == sid { 11.5 } else { 10.5 };
+    ui.c.circle(kx, cy, kr, p.accent);
+    ui.c.circle(kx, cy, kr - 4.0, p.card);
     if hov { ui.cursor(Cursor::Hand); }
     changed
 }
@@ -355,20 +365,19 @@ pub fn segmented(ui: &mut Ui, x: f32, y: f32, items: &[&str], sel: usize) -> Opt
     let h = 36.0;
     let ws: Vec<f32> = items.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).collect();
     let total: f32 = ws.iter().sum::<f32>() + 8.0;
-    ui.c.rrect(x, y, total, h, h / 2.0, p.chip);
+    ui.c.rrect(x, y, total, h, 13.0, if p.dark { p.bg } else { p.hover });
     let sel = sel.min(items.len().saturating_sub(1));
     let sx: f32 = x + 4.0 + ws[..sel].iter().sum::<f32>();
     let k = key_at(0x5E6, x, y);
     let ax = ui.anim(k, sx, 0.05);
     let aw = ui.anim(k ^ 1, ws[sel], 0.05);
-    ui.c.shadow(ax, y + 4.0, aw, h - 8.0, (h - 8.0) / 2.0, 4.0, p.shadow, if p.dark { 60 } else { 22 });
-    ui.c.rrect(ax, y + 4.0, aw, h - 8.0, (h - 8.0) / 2.0, p.card);
+    ui.c.rrect(ax, y + 4.0, aw, h - 8.0, 10.0, p.nav);
     let mut cx = x + 4.0;
     let mut res = None;
     for (i, s) in items.iter().enumerate() {
         let w = ws[i];
         let hov = ui.hover(cx, y + 4.0, w, h - 8.0);
-        ui.c.text_center(F::Bold, 13.5, cx + w / 2.0, y + h / 2.0 + 5.0, if i == sel { p.ink } else if hov { p.ink.mix(p.muted, 0.4) } else { p.muted }, s);
+        ui.c.text_center(F::Bold, 13.5, cx + w / 2.0, y + h / 2.0 + 5.0, if i == sel { p.on_nav } else if hov { p.ink } else { p.muted }, s);
         if hov && i != sel { ui.cursor(Cursor::Hand); }
         if ui.clicked(cx, y + 4.0, w, h - 8.0) && i != sel { res = Some(i); }
         cx += w;
@@ -652,9 +661,9 @@ pub fn menu(ui: &mut Ui, m: &mut Menu) -> Option<usize> {
     let t = crate::host::ease_out(ui.appear(key_at(0x3E2 ^ m.tag as u64, m.x, m.y), 0.14));
     let up = m.y + h > ui.h - 8.0;
     let y = y + (1.0 - t) * if up { 6.0 } else { -6.0 };
-    ui.c.shadow(x, y, w, h, 12.0, 14.0, p.shadow, ((if p.dark { 120.0 } else { 60.0 }) * t) as u8);
-    ui.c.rrect(x, y, w, h, 12.0, p.card);
-    ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 12.0, 1.0, p.line);
+    ui.c.shadow(x, y, w, h, 16.0, 14.0, p.shadow, ((if p.dark { 120.0 } else { 70.0 }) * t) as u8);
+    ui.c.rrect(x, y, w, h, 16.0, p.card);
+    if p.dark { ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 16.0, 1.0, p.line); }
     let mut cy = y + 6.0;
     let mut res = None;
     let mut keys_hot = m.hot;
@@ -676,7 +685,7 @@ pub fn menu(ui: &mut Ui, m: &mut Menu) -> Option<usize> {
         }
         let hov = it.enabled && ui.hover(x + 6.0, cy, w - 12.0, ih);
         if hov { m.hot = Some(i); }
-        if m.hot == Some(i) && it.enabled { ui.c.rrect(x + 6.0, cy, w - 12.0, ih, 9.0, if it.danger { p.danger.a(36) } else { p.hover }); }
+        if m.hot == Some(i) && it.enabled { ui.c.rrect(x + 6.0, cy, w - 12.0, ih, 11.0, if it.danger { p.danger.a(36) } else { p.hover }); }
         let col = if !it.enabled { p.faint } else if it.danger { p.danger } else { p.ink };
         if let Some(ic) = it.icon { icon(ui.c, ic, x + 16.0, cy + 8.0, 20.0, if it.danger { p.danger } else if it.enabled { p.muted } else { p.faint }); }
         ui.c.text(F::Semi, 14.0, x + 46.0, cy + 23.0, col, &it.label);
@@ -702,7 +711,7 @@ pub fn chrome(ui: &mut Ui, x0: f32) -> ChromeAct {
     let p = ui.p;
     let w = ui.w;
     ui.caption(x0, 0.0, w - x0, 48.0);
-    let bw = 46.0;
+    let bw = 42.0;
     let mut act = ChromeAct::None;
     let btns = [Ic::Min, if ui.maximized { Ic::Restore } else { Ic::Max }, Ic::Close];
     for (i, ic) in btns.iter().enumerate() {
@@ -710,10 +719,10 @@ pub fn chrome(ui: &mut Ui, x0: f32) -> ChromeAct {
         ui.nodrag(bx, 0.0, bw, 40.0);
         let hov = ui.hover(bx, 0.0, bw, 40.0);
         if hov {
-            ui.c.rect(bx, 0.0, bw, 40.0, if i == 2 { Rgba::rgb(226, 60, 80) } else { p.hover });
+            ui.c.circle(bx + bw / 2.0 - 4.0, 24.0, 16.0, if i == 2 { p.danger } else { p.press });
         }
-        let col = if hov && i == 2 { Rgba::rgb(255, 255, 255) } else if ui.active { p.ink } else { p.muted };
-        icon(ui.c, *ic, bx + (bw - 16.0) / 2.0, 12.0, 16.0, col);
+        let col = if hov && i == 2 { p.on_accent } else if ui.active { p.ink } else { p.muted };
+        icon(ui.c, *ic, bx + (bw - 16.0) / 2.0 - 4.0, 16.0, 16.0, col);
         if ui.clicked(bx, 0.0, bw, 40.0) {
             let h = ui.hwnd;
             match i {
@@ -741,11 +750,11 @@ pub fn modal(ui: &mut Ui, w: f32, h: f32) -> (f32, f32) {
     ui.layer = 1;
     ui.overlay(0.0, 0.0, ui.w, ui.h);
     let t = crate::host::ease_out(ui.appear(0x40DA1 ^ (w as u64) << 8 ^ h as u64, 0.18));
-    ui.c.rect(0.0, 0.0, ui.w, ui.h, Rgba(20, 10, 24, ((if p.dark { 150.0 } else { 96.0 }) * t) as u8));
+    ui.c.rect(0.0, 0.0, ui.w, ui.h, Rgba(36, 20, 16, ((if p.dark { 160.0 } else { 104.0 }) * t) as u8));
     let x = (ui.w - w) / 2.0;
     let y = (ui.h - h) / 2.0 + (1.0 - t) * 14.0;
-    ui.c.shadow(x, y, w, h, 18.0, 24.0, p.shadow, (90.0 * t) as u8);
-    ui.c.rrect(x, y, w, h, 18.0, p.card);
+    ui.c.shadow(x, y, w, h, 24.0, 24.0, p.shadow, (90.0 * t) as u8);
+    ui.c.rrect(x, y, w, h, 24.0, p.card);
     (x, y)
 }
 
@@ -799,7 +808,7 @@ fn flash_row(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, t: &str) {
     if let Some(age) = hit {
         // два мягких импульса цветом акцента
         let pulse = ((age * std::f32::consts::PI * 1.8).sin() * 0.5 + 0.5) * (1.0 - age / 2.2);
-        ui.c.rrect(x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, ui.p.accent.a((70.0 * pulse) as u8));
+        ui.c.rrect(x + 6.0, y + 6.0, w - 12.0, h - 12.0, 16.0, ui.p.accent.a((70.0 * pulse) as u8));
         ui.animate();
     }
 }
@@ -808,7 +817,7 @@ fn flash_row(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, t: &str) {
 pub fn group_title(ui: &mut Ui, x: f32, y: f32, t: &str) -> f32 {
     let p = ui.p;
     GROUPS.with(|g| { let mut g = g.borrow_mut(); let n = g.1; g.0.push((x - 4.0, y, 560.0, 32.0, n)); });
-    ui.c.text(F::Bold, 15.5, x + 2.0, y + 20.0, p.ink, t);
+    ui.c.text(F::Extra, 16.0, x + 4.0, y + 20.0, p.ink, t);
     y + 32.0
 }
 
@@ -816,8 +825,7 @@ pub fn group_title(ui: &mut Ui, x: f32, y: f32, t: &str) -> f32 {
 pub fn group(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
     let p = ui.p;
     GROUPS.with(|g| { let mut g = g.borrow_mut(); let n = g.1; g.0.push((x - 2.0, y - 2.0, w + 4.0, h + 4.0, n)); g.1 += 1; });
-    ui.c.rrect(x, y, w, h, 14.0, p.surface);
-    if p.dark { ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, 1.0, p.line); }
+    ui.c.rrect(x, y, w, h, 22.0, p.surface);
 }
 
 /// линия между строками группы (с отступом слева, как в списках)
@@ -846,7 +854,7 @@ pub fn link_row(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, t: &str, d: &str, e
     let hov = ui.hover(x, y, w, h);
     // подсветка под курсором проявляется, стрелка чуть сдвигается
     let k = ui.anim(key_at(0x11E4, x, y), if hov { 1.0 } else { 0.0 }, 0.04);
-    if k > 0.01 { ui.c.rrect(x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
+    if k > 0.01 { ui.c.rrect(x + 6.0, y + 6.0, w - 12.0, h - 12.0, 16.0, p.hover.a((p.hover.3 as f32 * k) as u8)); }
     if hov { ui.cursor(Cursor::Hand); }
     row_text(ui, x, y, w, h, t, d, 40.0);
     icon(ui.c, if external { Ic::External } else { Ic::ChevRight }, x + w - 38.0 + if external { 0.0 } else { 3.0 * k }, y + (h - 18.0) / 2.0, 18.0, p.faint.mix(p.ink, k));
@@ -858,8 +866,7 @@ pub fn select(ui: &mut Ui, x: f32, y: f32, w: f32, value: &str) -> bool {
     let p = ui.p;
     let h = 38.0;
     let hov = ui.hover(x, y, w, h);
-    ui.c.rrect(x, y, w, h, 10.0, if hov { p.hover } else { p.bg });
-    ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0, 1.0, if hov { p.faint } else { p.line });
+    ui.c.rrect(x, y, w, h, 13.0, if hov { p.press } else { p.hover });
     ui.c.text_fit(F::Semi, 14.0, x + 14.0, y + 24.0, w - 44.0, p.ink, value);
     icon(ui.c, Ic::ChevDown, x + w - 30.0, y + 11.0, 16.0, p.muted);
     if hov { ui.cursor(Cursor::Hand); }

@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 const MAX: usize = 25;
+const MAX_BYTES: usize = 160 << 20;
 const W: f32 = 380.0;
 const H: f32 = 470.0;
 const PAD: f32 = 16.0;
@@ -87,13 +88,18 @@ pub fn on_update() {
         while c.iter().filter(|x| !x.pinned).count() > MAX {
             if let Some(i) = c.iter().rposition(|x| !x.pinned) { c.remove(i); } else { break; }
         }
+        // картинки хранятся целиком (снимок 4K — 33 МБ): общий предел, старые уходят первыми, последняя остаётся
+        let size = |c: &Vec<Clip>| c.iter().map(|x| if let Data::Image { dib, .. } = &x.data { dib.len() } else { 0 }).sum::<usize>();
+        while size(&c) > MAX_BYTES {
+            match c.iter().rposition(|x| !x.pinned && matches!(x.data, Data::Image { .. })) { Some(i) if i > 0 => { c.remove(i); } _ => break }
+        }
     });
 }
 
 fn read_dib() -> Option<Vec<u8>> {
     unsafe {
         if IsClipboardFormatAvailable(CF_DIB) == 0 { return None; }
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        if !clipboard_open() { return None; }
         let h = GetClipboardData(CF_DIB);
         let mut out = None;
         if !h.is_null() {
@@ -148,7 +154,7 @@ fn put(c: &Clip) {
     match &c.data {
         Data::Text(t) => { if !set_clipboard(t) { SKIP.with(|s| s.set(false)); } }
         Data::Image { dib, .. } => unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 { SKIP.with(|s| s.set(false)); return; }
+            if !clipboard_open() { SKIP.with(|s| s.set(false)); return; }
             EmptyClipboard();
             let g = GlobalAlloc(GMEM_MOVEABLE, dib.len());
             let p = GlobalLock(g) as *mut u8;
@@ -224,14 +230,16 @@ fn paste(c: Clip, prev: isize) {
 fn card_h(c: &Clip) -> f32 { match &c.data { Data::Text(t) => if t.chars().count() > 80 || t.contains('\n') { 82.0 } else { 58.0 }, Data::Image { .. } => 112.0 } }
 
 impl View for ClipView {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let (x, y, w, h) = (PAD, PAD, ui.w - PAD * 2.0, ui.h - PAD * 2.0);
         let a = ui.appear(0xC11B, 0.16);
         let y = y + (1.0 - a) * 8.0;
-        ui.c.shadow(x, y, w, h, 20.0, 14.0, p.shadow, if p.dark { 160 } else { 70 });
-        ui.c.rrect(x, y, w, h, 20.0, p.glass);
-        ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 20.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(60, 50, 120, 24) });
+        ui.c.shadow(x, y, w, h, 24.0, 14.0, p.shadow, if p.dark { 160 } else { 70 });
+        ui.c.rrect(x, y, w, h, 24.0, p.glass);
+        ui.c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 24.0, 1.0, if p.dark { Rgba(255, 255, 255, 20) } else { Rgba(74, 47, 40, 24) });
         ui.c.text(F::Extra, 15.0, x + 18.0, y + 32.0, p.ink, "Буфер обмена");
         let clips: Vec<Clip> = CLIPS.with(|c| c.borrow().clone());
         if clips.iter().any(|c| !c.pinned) {

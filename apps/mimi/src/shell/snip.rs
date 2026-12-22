@@ -134,6 +134,19 @@ fn close() {
     with_s(|s| { s.bright = None; s.dim = None; s.drag = None; });
 }
 
+/// снять сразу весь экран с активным окном, без выделения (кнопка игровой панели)
+pub fn full_now() {
+    let Some((b, origin)) = capture() else { return };
+    let r = unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        mi.rcMonitor
+    };
+    with_s(|s| { s.bright = Some(b); s.origin = origin; });
+    finish(r);
+}
+
 /// вырезать, сохранить, скопировать, сообщить
 fn finish(r: RECT) {
     let Some((crop, path)) = with_s(|s| {
@@ -151,16 +164,20 @@ fn finish(r: RECT) {
         Some((c, dir.join(name)))
     }).flatten() else { close(); return };
     close();
-    let _ = crop.save_png(&path);
-    copy_image(&crop);
+    let saved = crop.save_png(&path).is_ok();
+    let copied = copy_image(&crop);
+    if !saved {
+        super::notify::push(if copied { "Снимок только в буфере" } else { "Снимок не сохранился" }, "Не получилось записать файл в «Снимки экрана»: проверьте место на диске и доступ к папке.", "", None);
+        return;
+    }
     let p = path.to_string_lossy().to_string();
     crate::sounds::play_any("snip");
-    super::notify::push("Снимок готов", "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint.", &format!("paint:{p}"), Some(&p));
+    super::notify::push("Снимок готов", if copied { "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint." } else { "Сохранён в «Снимки экрана», но буфер был занят. Нажмите, чтобы открыть в Paint." }, &format!("paint:{p}"), Some(&p));
     crate::pet::remark(["Щёлк! Красиво получилось.", "Сохранила снимок!", "Щёлк!"][rand_u32() as usize % 3], false);
 }
 
 /// в буфер: DIB (32 бита, снизу вверх) и PNG — для программ, которые понимают прозрачность
-fn copy_image(pm: &Pixmap) {
+fn copy_image(pm: &Pixmap) -> bool {
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     let mut dib = Vec::with_capacity(40 + w * h * 4);
     let hdr: [i32; 10] = [40, w as i32, h as i32, 0, 0, 0, 0, 0, 0, 0];
@@ -182,7 +199,7 @@ fn copy_image(pm: &Pixmap) {
     }
     let png = pm.encode_png().unwrap_or_default();
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return; }
+        if !clipboard_open() { return false; }
         EmptyClipboard();
         let put = |fmt: u32, bytes: &[u8]| {
             let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
@@ -196,11 +213,14 @@ fn copy_image(pm: &Pixmap) {
         if !png.is_empty() { put(RegisterClipboardFormatW(wide("PNG").as_ptr()), &png); }
         CloseClipboard();
     }
+    true
 }
 
 fn contains(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
 impl View for Snip {
+    fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let s = ui.c.s;

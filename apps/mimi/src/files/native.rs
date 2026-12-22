@@ -166,7 +166,7 @@ pub type Shared = Rc<RefCell<DropState>>;
 #[implement(IDropTarget)]
 struct Target { st: Shared, helper: Option<IDropTargetHelper> }
 
-fn files_of(d: &IDataObject) -> Vec<PathBuf> {
+pub fn files_of(d: &IDataObject) -> Vec<PathBuf> {
     let fe = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
     let mut out = Vec::new();
     unsafe {

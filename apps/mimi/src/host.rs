@@ -1,7 +1,7 @@
 //! Окна MimiOS: обычные (своя рамка, тень DWM) и полупрозрачные слоистые (док, Пуск, питомец).
 //! Интерфейс «немедленный»: на каждое событие вызывается View::frame, который и рисует, и обрабатывает ввод.
 
-use crate::gfx::{Canvas, Pal, DARK, LIGHT};
+use crate::gfx::{Canvas, Pal};
 use crate::util::wide;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -10,7 +10,6 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -130,6 +129,8 @@ pub trait View {
     fn activated(&mut self, _hwnd: HWND, _active: bool) {}
     /// false = не закрывать (например, спросить сначала)
     fn closing(&mut self, _hwnd: HWND) -> bool { true }
+    /// Alt+F4 в окне-слое оболочки: такие окна создаются один раз, их прячут, а не уничтожают
+    fn dismiss(&mut self, hwnd: HWND) { later(move || hide(hwnd)); }
     fn destroyed(&mut self) {}
     /// перетаскивание файлов (Mimi Files): x, y в dp
     fn min_size(&self) -> (f32, f32) { (420.0, 300.0) }
@@ -150,13 +151,15 @@ struct WinState {
     anims: Anims,
     last_frame: f64,
     pending: bool,
+    /// первая половина суррогатной пары из WM_CHAR
+    high: u32,
 }
 
 thread_local! {
     static WINS: RefCell<HashMap<isize, Rc<RefCell<WinState>>>> = RefCell::new(HashMap::new());
     static LATER: RefCell<VecDeque<Box<dyn FnOnce()>>> = RefCell::new(VecDeque::new());
     static DEPTH: RefCell<u32> = const { RefCell::new(0) };
-    static PAL: RefCell<Pal> = const { RefCell::new(DARK) };
+    static PAL: RefCell<Pal> = RefCell::new(crate::gfx::palette(true, crate::look::BRAND));
     static START: std::time::Instant = std::time::Instant::now();
 }
 
@@ -165,7 +168,7 @@ pub fn now() -> f64 { START.with(|s| s.elapsed().as_secs_f64()) }
 pub fn pal() -> Pal { PAL.with(|p| *p.borrow()) }
 
 pub fn set_dark(dark: bool) {
-    PAL.with(|p| *p.borrow_mut() = if dark { DARK } else { LIGHT });
+    PAL.with(|p| *p.borrow_mut() = crate::look::palette(dark));
 }
 
 /// выполнить действие после выхода из обработчиков (когда ни одно окно не занято)
@@ -201,9 +204,18 @@ pub fn with_view<R>(hwnd: HWND, f: impl FnOnce(&mut dyn View) -> R) -> Option<R>
     Some(f(g.view.as_mut()))
 }
 
+thread_local! { static ZOOM: RefCell<HashMap<isize, f32>> = RefCell::new(HashMap::new()); }
+
+/// свой масштаб окна поверх системного (размер дока)
+pub fn set_zoom(hwnd: HWND, k: f32) {
+    ZOOM.with(|z| z.borrow_mut().insert(hwnd as isize, k));
+    if let Some(st) = state(hwnd) { if let Ok(mut g) = st.try_borrow_mut() { g.scale = dpi_scale(hwnd); } }
+}
+
 pub fn dpi_scale(hwnd: HWND) -> f32 {
     let d = unsafe { GetDpiForWindow(hwnd) };
-    if d == 0 { 1.0 } else { d as f32 / 96.0 }
+    let z = ZOOM.with(|z| z.borrow().get(&(hwnd as isize)).copied().unwrap_or(1.0));
+    (if d == 0 { 1.0 } else { d as f32 / 96.0 }) * z
 }
 
 pub fn init_process() {
@@ -290,6 +302,7 @@ pub fn create(spec: Spec, view: Box<dyn View>) -> HWND {
             anims: Anims::default(),
             last_frame: 0.0,
             pending: false,
+            high: 0,
         }));
         PENDING.with(|p| *p.borrow_mut() = Some(st.clone()));
         let hwnd = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), style, spec.x, spec.y, spec.w, spec.h,
@@ -298,8 +311,14 @@ pub fn create(spec: Spec, view: Box<dyn View>) -> HWND {
         if hwnd.is_null() { return hwnd; }
         st.borrow_mut().scale = dpi_scale(hwnd);
         if spec.kind == Kind::App {
-            let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 };
-            DwmExtendFrameIntoClientArea(hwnd, &m);
+            // тень рисует DWM; рамку внутрь не расширяем, иначе в скруглённых углах видна её полоска
+            let on: i32 = 2;
+            DwmSetWindowAttribute(hwnd, 2, &on as *const i32 as _, 4);
+            // пустая область размытия включает прозрачность по точкам: ею скруглены углы
+            let rgn = CreateRectRgn(0, 0, -1, -1);
+            let bb = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1, hRgnBlur: rgn, fTransitionOnMaximized: 0 };
+            DwmEnableBlurBehindWindow(hwnd, &bb);
+            DeleteObject(rgn);
             let dark: i32 = if pal().dark { 1 } else { 0 };
             DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
             SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
@@ -443,6 +462,7 @@ fn present(hwnd: HWND, g: &mut WinState) {
                     o[2] = i[0];
                     o[3] = 255;
                 }
+                if IsZoomed(hwnd) == 0 { round_corners(&mut g.buf, w as usize, h as usize, WIN_R * g.scale); }
                 let hdc = GetDC(hwnd);
                 blit(hdc, &g.buf, w, h);
                 ReleaseDC(hwnd, hdc);
@@ -482,6 +502,25 @@ fn present(hwnd: HWND, g: &mut WinState) {
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                 UpdateLayeredWindow(hwnd, screen, &pos, &size, dc, &src, 0, &blend, ULW_ALPHA);
                 ReleaseDC(std::ptr::null_mut(), screen);
+            }
+        }
+    }
+}
+
+/// радиус углов окон приложений
+pub const WIN_R: f32 = 16.0;
+
+/// сделать углы кадра прозрачными со сглаженной кромкой (цвета уже умножаются на прозрачность)
+fn round_corners(buf: &mut [u8], w: usize, h: usize, r: f32) {
+    let n = r.ceil() as usize;
+    if w < n * 2 || h < n * 2 { return; }
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (r - x as f32 - 0.5, r - y as f32 - 0.5);
+            let k = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            if k >= 1.0 { break; }
+            for (px, py) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+                for v in &mut buf[(py * w + px) * 4..][..4] { *v = (*v as f32 * k) as u8; }
             }
         }
     }
@@ -805,7 +844,12 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             0
         }
         WM_CHAR => {
-            if let Some(c) = char::from_u32(wp as u32) {
+            // эмодзи и редкие знаки приходят двумя половинами UTF-16
+            let u = wp as u32;
+            if (0xD800..0xDC00).contains(&u) { g.high = u; return 0; }
+            let u = if (0xDC00..0xE000).contains(&u) && g.high != 0 { 0x10000 + ((g.high - 0xD800) << 10) + (u - 0xDC00) } else { u };
+            g.high = 0;
+            if let Some(c) = char::from_u32(u) {
                 if !c.is_control() {
                     g.inp.chars.push(c);
                     frame_and_present(hwnd, &mut g);
@@ -822,6 +866,7 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CLOSE => {
+            if kind == Kind::Layered { g.view.dismiss(hwnd); return 0; }
             if g.view.closing(hwnd) {
                 drop(g);
                 DestroyWindow(hwnd);

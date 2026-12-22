@@ -132,6 +132,8 @@ pub fn fmt_left(secs: i64) -> String {
 pub enum Parsed { In(i64, String), Pomodoro }
 
 pub fn parse(q: &str) -> Option<Parsed> {
+    let q = q.split_whitespace().collect::<Vec<_>>().join(" "); // лишние пробелы сбивали поиск текста
+    let q = q.as_str();
     let low = q.trim().to_lowercase();
     if low == "помидор" || low == "pomodoro" || low.starts_with("помидор ") { return Some(Parsed::Pomodoro); }
     let rest = if let Some(r) = low.strip_prefix("таймер") { r.trim().to_string() }
