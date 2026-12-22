@@ -566,7 +566,7 @@ struct App {
     warm: bool,
     /// было прощание: если выключение отменят, оболочку нужно вернуть
     bye: bool,
-    /// с какого момента снова виден рабочий стол
+    /// с какого момента рабочий стол готов или снова виден
     back: Option<Instant>,
     /// когда в последний раз смотрели, не мешает ли что-то выключению
     look: Instant,
@@ -588,9 +588,11 @@ impl App {
         if self.desk {
             let dock = unsafe { let d = FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null()); !d.is_null() && IsWindowVisible(d) != 0 };
             // панель Windows прячет оболочка: до этого момента рабочий стол не показываем
-            let bar = unsafe { let b = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()); !b.is_null() && IsWindowVisible(b) != 0 };
+            let gone = unsafe { let b = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()); !b.is_null() && IsWindowVisible(b) == 0 };
+            if !(dock && gone) { self.back = None; }
+            let calm = dock && gone && self.back.get_or_insert_with(Instant::now).elapsed().as_secs_f32() > 0.7;
             let age = self.since.elapsed().as_secs_f32();
-            return if self.mode == Mode::Hello && ((dock && !bar && age > 0.4) || age > 9.0) { Mode::Off } else { Mode::Hello };
+            return if self.mode == Mode::Hello && ((calm && age > 0.4) || age > 9.0) { Mode::Off } else { Mode::Hello };
         }
         if input_desktop() != "winlogon" { self.skip = false; self.seen = None; return Mode::Off; }
         let seen = *self.seen.get_or_insert_with(Instant::now);

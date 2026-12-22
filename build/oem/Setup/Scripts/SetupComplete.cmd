@@ -4,9 +4,9 @@ set P=%WINDIR%\Setup\MimiOS\payload
 set L=%WINDIR%\Setup\MimiOS\setupcomplete.log
 echo [%date% %time%] start>>"%L%"
 "%P%\firefox.exe" /S /DesktopShortcut=true /PreventRebootRequired=true>>"%L%" 2>&1
-echo firefox %errorlevel%>>"%L%"
+>>"%L%" echo firefox %errorlevel%
 "%P%\7zip.exe" /S /D="%ProgramFiles%\7-Zip">>"%L%" 2>&1
-echo 7zip %errorlevel%>>"%L%"
+>>"%L%" echo 7zip %errorlevel%
 del /f /q "%P%\firefox.exe" "%P%\7zip.exe"
 powercfg -h off
 rem ненужные фоновые задачи. Первая при выключенной синхронизации зависает и не даёт перезагрузиться

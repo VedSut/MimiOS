@@ -408,6 +408,8 @@ pub fn run() {
     };
     SHELL.with(|s| *s.borrow_mut() = Some(sh));
     hide_taskbar();
+    // при входе Windows показывает свою панель ещё раз, уже после нас: первые секунды следим чаще, чем раз в секунду
+    std::thread::spawn(|| for _ in 0..500 { std::thread::sleep(std::time::Duration::from_millis(30)); hide_taskbar(); });
     let dock = dock::create();
     let start = start::create();
     let popup = popup::create();
