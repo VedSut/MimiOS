@@ -17,7 +17,7 @@ macro_rules! voice {
         static VOICES: &[(&str, &[u8])] = &[$(($k, include_bytes!(concat!("../assets/voice/", $k, ".wav")))),*];
     };
 }
-voice!("hello", "drivers", "disk", "warn", "account", "apps", "look", "install", "done", "error", "firstlogon", "welcome", "repair");
+voice!("hello", "drivers", "check", "disk", "warn", "account", "apps", "look", "install", "done", "error", "firstlogon", "welcome", "repair");
 
 static PENDING: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
 static START: Mutex<Option<Instant>> = Mutex::new(None);

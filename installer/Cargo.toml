@@ -1,6 +1,6 @@
 [package]
 name = "mimisetup"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 
 [[bin]]
@@ -22,6 +22,7 @@ features = [
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_LibraryLoader",
+  "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_UI_Controls_Dialogs",

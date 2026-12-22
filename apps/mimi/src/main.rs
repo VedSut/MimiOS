@@ -38,7 +38,9 @@ fn main() {
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }
         "--terminal" => term::run(&args[1..]),
-        "--store" => store::run(),
+        "--store" => store::run(&args[1..]),
+        "--update-run" => std::process::exit(sys::update::run_task()),
+        "--restart-shell" => settings::restart_shell(),
         "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""), low.iter().any(|a| a == "--first"))),
         "--store-pending" => std::process::exit(store::install_pending()),
         "--greet-service" => greet::service(),

@@ -35,6 +35,8 @@ pub fn run(args: &[String]) -> i32 {
         "lock" => args.get(1).map(|a| crate::settings::persona::admin_lock(a)).unwrap_or(2),
         "greet" => crate::greet::admin_set(args.get(1).map(|a| a != "off").unwrap_or(true)),
         "update" => args.get(1).map(|a| crate::sys::update::admin_replace(a)).unwrap_or(2),
+        "update-setup" => crate::sys::update::admin_setup(),
+        "update-back" => crate::sys::update::admin_back(),
         "uninstall-quiet" => 0,
         _ => 2,
     }

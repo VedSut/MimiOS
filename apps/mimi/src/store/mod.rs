@@ -4,20 +4,20 @@
 mod catalog;
 
 use crate::art;
-use crate::gfx::{Rgba, F};
+use crate::gfx::{Img, Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
-use crate::icons::Loader;
 use crate::util::*;
 use crate::widgets::*;
 use catalog::{Cat, Entry, Kind, Source, CATALOG};
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::sys::update as up;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, PartialEq, Debug)]
-enum Job { Idle, Resolving, Downloading(u64, Option<u64>), Installing, Done, Failed(String) }
+enum Job { Idle, Resolving, Downloading(u64, Option<u64>), Waiting, Installing, Done, Failed(String) }
 
 struct Shared { jobs: Vec<Job>, cancel: Vec<Arc<AtomicBool>> }
 
@@ -26,12 +26,21 @@ pub struct Store {
     cat: Option<Cat>,
     q: TextEdit,
     sc: Scroll,
-    ld: Loader,
-    /// что из каталога уже стоит: путь к exe для значка и «Открыть» (может быть пустым)
+    icons: Vec<Option<Img>>,
+    /// что из каталога уже стоит: путь к exe для «Открыть» (может быть пустым)
     have: Vec<Option<String>>,
     sh: Arc<Mutex<Shared>>,
     shown_at: f64,
     theme_msg: u32,
+    /// открыта страница обновлений; page_msg — просьба открыть её из другого процесса
+    updates: bool,
+    page_msg: u32,
+    /// ответ на «есть ли новее»: None — ещё спрашиваю
+    news: Arc<Mutex<Option<Result<Option<up::Release>, String>>>>,
+    asked: bool,
+    /// версия, к которой можно вернуться, и чем кончилось возвращение (None внутри — ещё идёт)
+    prev: Option<String>,
+    back: Arc<Mutex<Option<Option<Result<String, String>>>>>,
 }
 
 const SIDE: f32 = 232.0;
@@ -46,7 +55,7 @@ fn detect(e: &Entry, inst: &[crate::settings::Installed]) -> Option<String> {
             n.starts_with(&d) && !n[d.len()..].chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false)
         });
         if hit {
-            let exe = if i.icon.to_lowercase().ends_with(".exe") && file_exists(&i.icon) { i.icon.clone() } else { String::new() };
+            let exe = if i.icon.to_lowercase().ends_with(".exe") && file_exists(&i.icon) { i.icon.clone() } else { e.exe.iter().map(|p| expand_env(p)).find(|p| file_exists(p)).unwrap_or_default() };
             return Some(exe);
         }
     }
@@ -63,27 +72,29 @@ fn scan() -> Vec<Option<String>> {
     CATALOG.iter().map(|e| detect(e, &inst)).collect()
 }
 
-pub fn run() {
+pub fn run(args: &[String]) {
     host::init_process();
+    let updates = args.first().map(|a| a == "updates").unwrap_or(false);
+    let page_msg = unsafe { RegisterWindowMessageW(wide("MimiOS.StoreUpdates").as_ptr()) };
     unsafe {
         let h = FindWindowW(wide("MimiStore").as_ptr(), std::ptr::null());
         if !h.is_null() {
             if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
             SetForegroundWindow(h);
+            if updates { PostMessageW(h, page_msg, 0, 0); }
             return;
         }
     }
     let n = CATALOG.len();
     let s = Store {
-        hwnd: std::ptr::null_mut(), cat: None, q: TextEdit::default(), sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()),
+        hwnd: std::ptr::null_mut(), cat: None, q: TextEdit::default(), sc: Scroll::default(), icons: (0..n).map(|_| None).collect(),
         have: scan(), sh: Arc::new(Mutex::new(Shared { jobs: vec![Job::Idle; n], cancel: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect() })),
-        shown_at: 0.0, theme_msg: theme_msg(),
+        shown_at: 0.0, theme_msg: theme_msg(), updates, page_msg, news: Arc::new(Mutex::new(None)), asked: false, prev: up::previous(), back: Default::default(),
     };
     let h = host::create(Spec::app("MimiStore", "Mimi Store", 1060.0, 720.0), Box::new(s));
     host::with_view(h, |v| {
         let s = unsafe { &mut *(v as *mut dyn View as *mut Store) };
         s.hwnd = h;
-        s.ld.set_hwnd(h);
         s.shown_at = host::now();
     });
     host::set_timer(h, 1, 3000);
@@ -111,6 +122,17 @@ fn resolve(src: &Source) -> Result<(String, String), String> {
             let file = url.rsplit('/').next().unwrap_or("setup.exe").to_string();
             Ok((url, file))
         }
+        Source::Page(page, pat) => {
+            let html = crate::sys::http::get_text(page, None)?;
+            let url = page_link(&html, page, pat).ok_or("На странице нет установщика")?;
+            let file = url.rsplit('/').next().unwrap_or("setup.exe").to_string();
+            Ok((url, file))
+        }
+        Source::Node => {
+            let v = node_lts(&crate::sys::http::get_text("https://nodejs.org/dist/index.json", None)?).ok_or("Не нашла свежую версию Node.js")?;
+            let file = format!("node-{v}-x64.msi");
+            Ok((format!("https://nodejs.org/dist/{v}/{file}"), file))
+        }
         Source::Listing(page, pat) => {
             let html = crate::sys::http::get_text(page, None)?;
             let mut best: Option<String> = None;
@@ -125,6 +147,23 @@ fn resolve(src: &Source) -> Result<(String, String), String> {
     }
 }
 
+/// первая подходящая ссылка страницы, уже полным адресом
+fn page_link(html: &str, page: &str, pat: &str) -> Option<String> {
+    let href = html.split("href=\"").skip(1).filter_map(|p| p.split('"').next()).find(|h| glob(h.rsplit('/').next().unwrap_or(h), pat))?;
+    if href.starts_with("https://") { return Some(href.to_string()); }
+    let host = page.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    href.starts_with('/').then(|| format!("{host}{href}"))
+}
+
+/// список идёт от новых к старым; у версий с долгой поддержкой в поле lts стоит имя
+fn node_lts(json: &str) -> Option<String> {
+    let e = json.split("{\"version\":\"").skip(1).find(|e| e.contains("\"lts\":\"") && e.contains("win-x64-msi"))?;
+    e.split('"').next().filter(|v| v.starts_with('v')).map(str::to_string)
+}
+
+/// тихие установки идут по одной: Windows Installer вторую сразу отклоняет
+static TURN: Mutex<()> = Mutex::new(());
+
 /// скачать и поставить; progress получает этапы для карточки
 fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Result<(), String> {
     progress(Job::Resolving);
@@ -138,6 +177,11 @@ fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Resu
         let t = started.elapsed().as_secs_f64();
         if t - last > 0.15 { last = t; progress(Job::Downloading(got, total)); }
     }, cancel)?;
+    let _turn = if matches!(e.kind, Kind::Exe("", _)) { None } else {
+        progress(Job::Waiting);
+        Some(TURN.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    if cancel.load(Ordering::Relaxed) { let _ = std::fs::remove_file(&path); return Err("Отменено".into()); }
     progress(Job::Installing);
     let p = path.to_string_lossy().to_string();
     let code = match e.kind {
@@ -159,6 +203,8 @@ fn install_thread(i: usize, sh: Arc<Mutex<Shared>>, hwnd: isize) {
     let cancel = sh.lock().map(|s| s.cancel[i].clone()).unwrap();
     cancel.store(false, Ordering::Relaxed);
     match install_entry(e, &set, &cancel) {
+        // свой мастер установки могли закрыть, а Visual Studio продолжает ставиться уже без нас
+        Ok(()) if detect(e, &crate::settings::installed()).is_none() => set(if matches!(e.kind, Kind::Exe("", _)) { Job::Idle } else { Job::Failed("Установщик закончил, а программы нет".into()) }),
         Ok(()) => {
             set(Job::Done);
             notify(&format!("{} установлен", e.name), "Можно открыть из Пуска или прямо из Mimi Store.", "store", None);
@@ -227,11 +273,11 @@ pub fn install_pending() -> i32 {
 
 /// запустить и дождаться (без повышения прав)
 fn run_wait(exe: &str, args: &str) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(exe);
-    if !args.is_empty() {
-        use std::os::windows::process::CommandExt;
-        cmd.raw_arg(args);
-    }
+    // консольным установщикам (Rust) окно не нужно
+    cmd.creation_flags(0x0800_0000);
+    if !args.is_empty() { cmd.raw_arg(args); }
     // тихая установка, которая зависла, не должна держать первый вход вечно
     let limit = if args.is_empty() { None } else { Some(std::time::Duration::from_secs(20 * 60)) };
     let mut ch = cmd.spawn().ok()?;
@@ -251,11 +297,10 @@ fn fmt_mb(b: u64) -> String { format!("{:.1} МБ", b as f64 / 1048576.0) }
 
 // ------------------------------------------------------------------ интерфейс
 
-fn tile(c: &mut crate::gfx::Canvas, e: &Entry, x: f32, y: f32, s: f32) {
-    let (r, g, b) = e.color;
-    c.rrect(x, y, s, s, s * 0.28, Rgba::rgb(r, g, b));
-    let fg = if (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 > 170 { Rgba::rgb(40, 30, 50) } else { Rgba::rgb(255, 255, 255) };
-    c.text_center(F::Extra, s * 0.42, x + s / 2.0, y + s * 0.65, fg, e.mono);
+/// сколько программ (2 программы, 5 программ)
+fn count(n: usize) -> String {
+    let w = match (n % 10, n % 100) { (_, 11..=14) => "программ", (1, _) => "программа", (2..=4, _) => "программы", _ => "программ" };
+    format!("{n} {w}")
 }
 
 impl Store {
@@ -268,30 +313,134 @@ impl Store {
         ui.c.image(&art::get(art::Pose::Head), 18.0, 13.0, 36.0, 36.0, 1.0);
         ui.c.text(F::Extra, 18.0, 64.0, 37.5, p.ink, "Магазин");
         let r = edit(ui, 0x5704, &mut self.q, 14.0, 62.0, SIDE - 28.0, 42.0, "Найти программу", Some(Ic::Search));
-        if r.changed { self.sc.reset(); }
+        if r.changed { self.sc.reset(); self.updates = false; }
         if r.cancel { self.q.set(""); ui.inp.focus = 0; }
         let cats: Vec<(Option<Cat>, &str, Ic)> = std::iter::once((None, "Все программы", Ic::Apps)).chain(Cat::ALL.iter().map(|c| (Some(*c), c.title(), c.icon()))).collect();
         let (sx, sw, ih, step, top) = (14.0, SIDE - 28.0, 42.0, 45.0, 118.0);
-        let sel = cats.iter().position(|c| c.0 == self.cat).unwrap_or(0);
+        let sel = if self.updates { cats.len() } else { cats.iter().position(|c| c.0 == self.cat).unwrap_or(0) };
         let ty = ui.anim(0x57DE, sel as f32 * step, 0.06) + top;
         ui.c.rrect(sx, ty, sw, ih, 13.0, p.glow);
         for (i, (c, name, ic)) in cats.iter().enumerate() {
             let y = top + i as f32 * step;
-            let on = *c == self.cat;
+            let on = !self.updates && *c == self.cat;
             let hov = ui.hover(sx, y, sw, ih);
             if hov && !on { ui.c.rrect(sx, y, sw, ih, 13.0, p.side_in); ui.cursor(Cursor::Hand); }
             icon(ui.c, *ic, sx + 14.0, y + 11.0, 20.0, if on { p.on_accent } else { p.muted });
             ui.c.text(if on { F::Extra } else { F::Bold }, 14.5, sx + 46.0, y + 26.5, if on { p.on_accent } else { p.ink }, name);
-            if ui.clicked(sx, y, sw, ih) && !on { self.cat = *c; self.sc.reset(); self.shown_at = host::now(); }
+            let n = CATALOG.iter().filter(|e| c.map(|c| c == e.cat).unwrap_or(true)).count().to_string();
+            let nw = ui.c.text_width(F::Bold, 12.5, &n);
+            ui.c.text(F::Bold, 12.5, sx + sw - 16.0 - nw, y + 26.0, if on { p.on_accent } else { p.faint }, &n);
+            if ui.clicked(sx, y, sw, ih) && !on { self.cat = *c; self.updates = false; self.sc.reset(); self.shown_at = host::now(); }
+        }
+        {
+            let y = top + cats.len() as f32 * step;
+            let on = self.updates;
+            if ui.hover(sx, y, sw, ih) && !on { ui.c.rrect(sx, y, sw, ih, 13.0, p.side_in); ui.cursor(Cursor::Hand); }
+            icon(ui.c, Ic::Refresh, sx + 14.0, y + 11.0, 20.0, if on { p.on_accent } else { p.muted });
+            ui.c.text(if on { F::Extra } else { F::Bold }, 14.5, sx + 46.0, y + 26.5, if on { p.on_accent } else { p.ink }, "Обновления");
+            if self.news.lock().map(|n| matches!(&*n, Some(Ok(Some(_))))).unwrap_or(false) { ui.c.circle(sx + sw - 18.0, y + 21.0, 4.5, if on { p.on_accent } else { p.accent }); }
+            if ui.clicked(sx, y, sw, ih) && !on { self.open_updates(); }
         }
         // Mimi внизу
         let img = art::get(art::Pose::Happy);
         let mh = 150.0;
         let mw = mh * img.w() as f32 / img.h() as f32;
-        if ui.h - mh - 16.0 > top + cats.len() as f32 * step + 20.0 {
+        if ui.h - mh - 16.0 > top + (cats.len() + 1) as f32 * step + 20.0 {
             ui.c.image(&img, (SIDE - mw) / 2.0, ui.h - mh, mw, mh, 1.0);
         }
         ui.p = base;
+    }
+
+    fn open_updates(&mut self) { self.prev = up::previous(); self.updates = true; self.q.set(""); self.sc.reset(); self.shown_at = host::now(); }
+
+    fn ask_news(&mut self) {
+        self.asked = true;
+        if let Ok(mut n) = self.news.lock() { *n = None; }
+        let (cell, h) = (self.news.clone(), self.hwnd as isize);
+        std::thread::spawn(move || { let r = up::check(); if let Ok(mut n) = cell.lock() { *n = Some(r); } host::redraw(h as HWND); });
+    }
+
+    fn updates_page(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
+        let p = ui.p;
+        let st = up::state();
+        let news = self.news.lock().map(|n| n.clone()).unwrap_or(None);
+        let busy = matches!(st, up::State::Checking | up::State::Loading(_) | up::State::Installing);
+        let fresh = if let Some(Ok(Some(r))) = &news { Some(r.clone()) } else { None };
+        let back = self.back.lock().map(|b| b.clone()).unwrap_or(None);
+        if let Some(Some(Ok(v))) = &back {
+            // это окно ещё от той версии, которую убрали
+            ui.c.rrect(x, y, w, 100.0, 22.0, p.surface);
+            ui.c.text_fit(F::Extra, 21.0, x + 26.0, y + 46.0, w - 52.0, p.ink, &format!("Вернула MimiOS {v}"));
+            ui.c.text_fit(F::Semi, 14.0, x + 26.0, y + 72.0, w - 52.0, p.muted, if up::needs_reboot() { "Перезагрузите компьютер, чтобы всё встало на место" } else { "Она уже работает. Закройте и снова откройте Mimi Store" });
+            return y + 116.0;
+        }
+        // версия и что с ней сейчас
+        ui.c.rrect(x, y, w, 128.0, 22.0, p.surface);
+        let (t, d) = match (&st, &news) {
+            (up::State::Checking, _) => ("Готовлю обновление…".to_string(), "Можно пользоваться компьютером".to_string()),
+            (up::State::Loading(n), _) => (format!("Скачиваю обновление, {n} %"), "Можно пользоваться компьютером".into()),
+            (up::State::Installing, _) => ("Ставлю обновление…".into(), "Не выключайте компьютер".into()),
+            (up::State::Done(v), _) if up::newer(v, up::VERSION) => (format!("MimiOS {v} установлена"), if setting("RestartedFor").as_deref() == Some(v.as_str()) { "Она уже работает. Закройте и снова откройте Mimi Store".into() } else { "Оболочка перезапустится через минуту".into() }),
+            (_, Some(Ok(Some(r)))) => (format!("Вышла MimiOS {}", r.version), if let up::State::Failed(e) = &st { e.clone() } else if up::skipped(&r.version) { "Вы от неё отказались. Сама я её больше не поставлю".into() } else { format!("Сейчас стоит {}", up::VERSION) }),
+            (_, Some(Ok(None))) => (format!("MimiOS {}", up::VERSION), "Это последняя версия".into()),
+            (_, Some(Err(e))) => (format!("MimiOS {}", up::VERSION), e.clone()),
+            (_, None) => (format!("MimiOS {}", up::VERSION), "Смотрю, есть ли новее…".into()),
+        };
+        let done = matches!(&st, up::State::Done(v) if up::newer(v, up::VERSION));
+        ui.c.text_fit(F::Extra, 21.0, x + 26.0, y + 50.0, w - 230.0, p.ink, &t);
+        let dc = if matches!((&st, &fresh), (up::State::Failed(_), Some(_))) { p.danger } else { p.muted };
+        for (i, l) in ui.c.wrap(F::Semi, 14.0, &d, w - 230.0).iter().take(2).enumerate() { ui.c.text(F::Semi, 14.0, x + 26.0, y + 76.0 + i as f32 * 20.0, dc, l); }
+        if busy {
+            let f = match st { up::State::Loading(n) => n as f32 / 100.0 * 0.8, up::State::Installing => 0.9, _ => 0.02 };
+            progress(ui.c, x + 26.0, y + 96.0, w - 52.0, 8.0, f, p.line, p.accent);
+            ui.animate();
+        } else if done {
+            if setting("RestartedFor").as_deref() != Some(match &st { up::State::Done(v) => v.as_str(), _ => "" }) && button(ui, x + w - 196.0, y + 34.0, 170.0, 42.0, "Перейти сейчас", Btn::Primary) { spawn_mimi(&["--restart-shell"]); }
+        } else if fresh.is_some() {
+            if button(ui, x + w - 166.0, y + 34.0, 140.0, 42.0, "Обновить", Btn::Primary) {
+                let h = self.hwnd as isize;
+                std::thread::spawn(move || { up::start(true); host::redraw(h as HWND); });
+            }
+        } else if news.is_some() && button(ui, x + w - 166.0, y + 34.0, 140.0, 42.0, "Проверить", Btn::Outline) { self.ask_news(); }
+        y += 144.0;
+        ui.c.rrect(x, y, w, 76.0, 22.0, p.surface);
+        row_text(ui, x + 6.0, y + 2.0, w, 72.0, "Обновлять автоматически", "Раз в день, в фоне. Во время игры ничего не перезапускается.", 110.0);
+        let on = flag("AutoUpdateCheck", true);
+        if toggle(ui, x + w - 72.0, y + 26.0, on) { set_flag("AutoUpdateCheck", !on); }
+        y += 92.0;
+        if let Some(v) = self.prev.clone().filter(|_| !busy && !done) {
+            ui.c.rrect(x, y, w, 76.0, 22.0, p.surface);
+            let going = matches!(back, Some(None));
+            let d = match &back { Some(Some(Err(e))) => e.clone(), Some(None) => "Возвращаю…".into(), _ => "Если новая не понравилась или что-то сломалось. Программы, файлы и настройки останутся.".to_string() };
+            row_text(ui, x + 6.0, y + 2.0, w, 72.0, &format!("Вернуть MimiOS {v}"), &d, 150.0);
+            if !going && button(ui, x + w - 136.0, y + 18.0, 110.0, 40.0, "Вернуть", Btn::Outline) {
+                let (cell, h) = (self.back.clone(), self.hwnd as isize);
+                if let Ok(mut b) = cell.lock() { *b = Some(None); }
+                std::thread::spawn(move || {
+                    let r = up::go_back().map(|_| v);
+                    let ok = r.is_ok();
+                    if let Ok(mut b) = cell.lock() { *b = Some(Some(r)); }
+                    host::redraw(h as HWND);
+                    if ok { spawn_mimi(&["--restart-shell"]); }
+                });
+            }
+            y += 92.0;
+        }
+        if let Some(r) = fresh.filter(|r| !r.notes.trim().is_empty()) {
+            let mut lines: Vec<(bool, String)> = Vec::new();
+            for l in r.notes.lines().map(str::trim).filter(|l| !l.is_empty()).take(60) {
+                let head = l.starts_with('#');
+                let clean = l.trim_start_matches(['#', ' ']).replace("**", "").replace('`', "");
+                let clean = clean.strip_prefix("- ").map(|s| format!("• {s}")).unwrap_or(clean);
+                for s in ui.c.wrap(if head { F::Extra } else { F::Medium }, 14.5, &clean, w - 52.0) { lines.push((head, s)); }
+            }
+            let h = 62.0 + lines.len() as f32 * 22.0 + 14.0;
+            ui.c.rrect(x, y, w, h, 22.0, p.surface);
+            ui.c.text(F::Extra, 17.0, x + 26.0, y + 38.0, p.ink, "Что нового");
+            for (i, (head, l)) in lines.iter().enumerate() { ui.c.text(if *head { F::Extra } else { F::Medium }, 14.5, x + 26.0, y + 66.0 + i as f32 * 22.0, if *head { p.ink } else { p.muted }, l); }
+            y += h + 16.0;
+        }
+        y
     }
 
     fn card(&mut self, ui: &mut Ui, i: usize, x: f32, y: f32, w: f32, h: f32) {
@@ -304,17 +453,14 @@ impl Store {
         if k > 0.01 { ui.c.shadow(x, y - k * 2.0, w, h, 22.0, 10.0, p.shadow, ((if p.dark { 90.0 } else { 34.0 }) * k) as u8); }
         ui.c.rrect(x, y - k * 2.0, w, h, 22.0, p.surface);
         let y = y - k * 2.0;
-        // значок: у установленной — настоящий, иначе цветная плитка с буквой
+        // светлая подложка и в тёмной теме: половина значков чёрная
         let exe = have.clone().unwrap_or_default();
-        let real = if !exe.is_empty() { self.ld.get(&exe, 64, false) } else { None };
-        match real {
-            Some(img) => { ui.c.rrect(x + 18.0, y + 18.0, 52.0, 52.0, 14.0, p.chip); ui.c.image(&img, x + 26.0, y + 26.0, 36.0, 36.0, 1.0); }
-            None => tile(ui.c, e, x + 18.0, y + 18.0, 52.0),
-        }
-        ui.c.text_fit(F::Extra, 16.0, x + 84.0, y + 40.0, w - 100.0, p.ink, e.name);
-        ui.c.text_fit(F::Semi, 12.5, x + 84.0, y + 60.0, w - 100.0, p.muted, e.cat.title());
-        let lines = ui.c.wrap(F::Medium, 13.5, e.desc, w - 36.0);
-        for (j, l) in lines.iter().take(2).enumerate() { ui.c.text(F::Medium, 13.5, x + 18.0, y + 96.0 + j as f32 * 19.0, p.muted, l); }
+        ui.c.rrect(x + 18.0, y + 18.0, 54.0, 54.0, 16.0, if p.dark { Rgba::rgb(247, 240, 238) } else { p.bg });
+        let img = self.icons[i].get_or_insert_with(|| Img::png(e.icon));
+        ui.c.image(img, x + 26.0, y + 26.0, 38.0, 38.0, 1.0);
+        ui.c.text_fit(F::Extra, 16.0, x + 86.0, y + 35.0, w - 102.0, p.ink, e.name);
+        let lines = ui.c.wrap(F::Medium, 13.0, e.desc, w - 102.0);
+        for (j, l) in lines.iter().take(3).enumerate() { ui.c.text(F::Medium, 13.0, x + 86.0, y + 56.0 + j as f32 * 18.0, p.muted, l); }
         let by = y + h - 54.0;
         let bw = w - 36.0;
         match &job {
@@ -333,6 +479,7 @@ impl Store {
                 if icon_button(ui, x + w - 46.0, by + 8.0, 30.0, Ic::Close, p.muted) { if let Ok(s) = self.sh.lock() { s.cancel[i].store(true, Ordering::Relaxed); } }
                 ui.animate();
             }
+            Job::Waiting => { ui.c.text(F::Semi, 13.0, x + 18.0, by + 24.0, p.muted, "Скачано, ждёт своей очереди"); }
             Job::Installing => {
                 ui.c.text(F::Semi, 13.0, x + 18.0, by + 24.0, p.ink, if matches!(e.kind, Kind::Exe(a, _) if a.is_empty()) { "Открыт установщик программы" } else { "Устанавливаю…" });
                 let t = host::now() as f32;
@@ -340,11 +487,13 @@ impl Store {
                 ui.animate();
             }
             _ => {
-                if let Job::Failed(er) = &job { ui.c.text_fit(F::Semi, 12.0, x + 18.0, by - 6.0, bw, p.danger, er); }
+                if let Job::Failed(er) = &job { ui.c.text_fit(F::Semi, 12.0, x + 18.0, by + 24.0, bw - 146.0, p.danger, er); }
                 if have.is_some() {
-                    let can_open = !exe.is_empty();
+                    let can_open = !exe.is_empty() || !e.run.is_empty();
                     badge(ui.c, x + 18.0, by + 9.0, "Установлено", p.ok.a(40), p.ok);
-                    if can_open && button(ui, x + w - 18.0 - 110.0, by + 2.0, 110.0, 36.0, "Открыть", Btn::Soft) { shell_open(&exe, None, None, None); }
+                    if can_open && button(ui, x + w - 18.0 - 110.0, by + 2.0, 110.0, 36.0, if e.run.is_empty() { "Открыть" } else { "Терминал" }, Btn::Soft) {
+                        if e.run.is_empty() { shell_open(&exe, None, None, None); } else { spawn_mimi(&["--terminal", "--run", e.run]); }
+                    }
                 } else {
                     let label = if matches!(job, Job::Failed(_)) { "Ещё раз" } else { "Установить" };
                     if button(ui, x + w - 18.0 - 130.0, by + 2.0, 130.0, 36.0, label, Btn::Primary) {
@@ -352,7 +501,7 @@ impl Store {
                         let hw = self.hwnd as isize;
                         std::thread::spawn(move || install_thread(i, sh, hw));
                     }
-                    if !e.note.is_empty() { ui.c.text_fit(F::Medium, 12.0, x + 18.0, by + 24.0, bw - 150.0, p.faint, e.note); }
+                    if !e.note.is_empty() && !matches!(job, Job::Failed(_)) { ui.c.text_fit(F::Medium, 12.0, x + 18.0, by + 24.0, bw - 150.0, p.faint, e.note); }
                 }
             }
         }
@@ -373,13 +522,14 @@ impl View for Store {
         if t < 1.0 { ui.animate(); }
         let mut y = cy + 8.0 - off + (1.0 - t) * 12.0;
         let q = self.q.text.trim().to_lowercase();
-        let title = if !q.is_empty() { "Поиск".to_string() } else { self.cat.map(|c| c.title().to_string()).unwrap_or_else(|| "Все программы".into()) };
+        if self.updates && !self.asked { self.ask_news(); }
+        let title = if self.updates { "Обновления".to_string() } else if !q.is_empty() { "Поиск".to_string() } else { self.cat.map(|c| c.title().to_string()).unwrap_or_else(|| "Все программы".into()) };
         let img = art::get(art::Pose::Hello);
         let mh = 138.0;
         let mw = mh * img.w() as f32 / img.h() as f32;
         ui.c.rrect(x, y + 14.0, w, 116.0, 26.0, p.hero);
         ui.c.text_fit(F::Extra, 30.0, x + 26.0, y + 72.0, w - mw - 80.0, p.on_hero, &title);
-        ui.c.text_fit(F::Semi, 14.5, x + 26.0, y + 99.0, w - mw - 80.0, p.on_hero.mix(p.hero, 0.18), "Скачиваю с сайтов разработчиков и ставлю сама. Обычно это минута-две.");
+        ui.c.text_fit(F::Semi, 14.5, x + 26.0, y + 99.0, w - mw - 80.0, p.on_hero.mix(p.hero, 0.18), if self.updates { "Новые версии MimiOS ставятся прямо здесь, без новой флешки." } else { "Скачиваю с сайтов разработчиков и ставлю сама. Обычно это минута-две." });
         ui.c.image(&img, x + w - mw - 26.0, y + 130.0 - mh, mw, mh, 1.0);
         y += 150.0;
         let list: Vec<usize> = (0..CATALOG.len()).filter(|&i| {
@@ -387,7 +537,9 @@ impl View for Store {
             if !q.is_empty() { return format!("{} {} {}", e.name, e.desc, e.kw).to_lowercase().contains(&q) || crate::shell::search::score(&e.name.to_lowercase(), &q) > 0; }
             self.cat.map(|c| c == e.cat).unwrap_or(true)
         }).collect();
-        if list.is_empty() {
+        if self.updates {
+            y = self.updates_page(ui, x, y, w);
+        } else if list.is_empty() {
             let img = art::get(art::Pose::Oops);
             let mh = 150.0;
             let mw = mh * img.w() as f32 / img.h() as f32;
@@ -400,18 +552,33 @@ impl View for Store {
         } else {
             let cols = ((w + 16.0) / 300.0).floor().max(1.0) as usize;
             let cwid = (w - (cols - 1) as f32 * 16.0) / cols as f32;
-            let chh = 196.0;
+            let chh = 160.0;
+            // общий список разбит по разделам
+            let split = q.is_empty() && self.cat.is_none();
+            let (mut col, mut last) = (0, None);
             for (n, &i) in list.iter().enumerate() {
-                let tx = x + (n % cols) as f32 * (cwid + 16.0);
-                let ty = y + (n / cols) as f32 * (chh + 16.0);
+                let cat = CATALOG[i].cat;
+                if split && last != Some(cat) {
+                    if col > 0 { y += chh + 16.0; col = 0; }
+                    if last.is_some() { y += 12.0; }
+                    last = Some(cat);
+                    ui.c.text(F::Extra, 18.0, x + 4.0, y + 22.0, p.ink, cat.title());
+                    let k = count(CATALOG.iter().filter(|e| e.cat == cat).count());
+                    let kw = ui.c.text_width(F::Semi, 13.0, &k);
+                    ui.c.text(F::Semi, 13.0, x + w - kw - 4.0, y + 21.0, p.muted, &k);
+                    y += 38.0;
+                }
+                let (tx, ty) = (x + col as f32 * (cwid + 16.0), y);
+                col += 1;
+                if col == cols { col = 0; y += chh + 16.0; }
                 if ty > ui.h + 20.0 || ty + chh < cy - 20.0 { continue; }
                 // карточки проявляются по очереди
                 self.card(ui, i, tx, ty, cwid, chh);
                 let age = (host::now() - self.shown_at) as f32;
-                let kk = host::ease_out(((age - 0.05 - n as f32 * 0.03) / 0.22).clamp(0.0, 1.0));
+                let kk = host::ease_out(((age - 0.05 - n.min(12) as f32 * 0.03) / 0.22).clamp(0.0, 1.0));
                 if kk < 1.0 { ui.c.rect(tx - 2.0, ty - 4.0, cwid + 4.0, chh + 8.0, p.bg.a(((1.0 - kk) * 255.0) as u8)); ui.animate(); }
             }
-            y += list.len().div_ceil(cols) as f32 * (chh + 16.0);
+            if col > 0 { y += chh + 16.0; }
         }
         scroll_end(ui, 0x57C0, &mut self.sc, cx, cy, cw, ch, y + off - cy + 16.0);
         if ui.key_mod(0x46, true, false) { ui.inp.focus = 0x5704; }
@@ -420,8 +587,9 @@ impl View for Store {
 
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
         if id != 1 { return false; }
+        if self.updates { return true; }
         // после установки (и если поставили мимо магазина) обновить отметки
-        let busy = self.sh.lock().map(|s| s.jobs.iter().any(|j| matches!(j, Job::Installing | Job::Done))).unwrap_or(false);
+        let busy = self.sh.lock().map(|s| s.jobs.iter().any(|j| matches!(j, Job::Waiting | Job::Installing | Job::Done))).unwrap_or(false);
         if busy || host::now() - self.shown_at > 2.0 {
             let n = scan();
             if n != self.have {
@@ -434,6 +602,7 @@ impl View for Store {
     }
 
     fn message(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+        if msg == self.page_msg && msg != 0 { self.open_updates(); self.ask_news(); host::redraw(hwnd); return Some(0); }
         if msg == self.theme_msg && msg != 0 { host::set_dark(theme_dark()); host::later(move || host::redraw(hwnd)); return Some(0); }
         None
     }
@@ -445,4 +614,26 @@ impl View for Store {
     }
 
     fn min_size(&self) -> (f32, f32) { (760.0, 520.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links() {
+        let go = r#"<a href="/dl/go1.27.5.src.tar.gz"><a href="/dl/go1.27.5.windows-amd64.msi">"#;
+        assert_eq!(page_link(go, "https://go.dev/dl/", "go*.windows-amd64.msi").unwrap(), "https://go.dev/dl/go1.27.5.windows-amd64.msi");
+        assert_eq!(page_link(r#"<a href="http://x/python-3-amd64.exe">"#, "https://a.b/c/", "python-*-amd64.exe"), None);
+        let j = r#"[{"version":"v27.1.0","files":["win-x64-msi"],"lts":false},{"version":"v26.15.1","files":["win-x64-msi"],"lts":"Name"}]"#;
+        assert_eq!(node_lts(j).unwrap(), "v26.15.1");
+        assert_eq!((count(1), count(12), count(23)), ("1 программа".into(), "12 программ".into(), "23 программы".into()));
+    }
+
+    /// все ссылки каталога живые: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn live_links() {
+        for e in CATALOG { println!("{}: {:?}", e.name, resolve(&e.source)); assert!(resolve(&e.source).is_ok(), "{}", e.name); }
+    }
 }

@@ -6,7 +6,7 @@ mod pages2;
 pub mod sysopts;
 
 use crate::art;
-use crate::gfx::{Pal, F};
+use crate::gfx::F;
 use crate::look;
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::icons::Loader;
@@ -50,9 +50,6 @@ const PAGES: &[(Page, &str, Ic, &str)] = &[
 #[derive(Clone)]
 pub(crate) struct Installed { pub name: String, pub publisher: String, pub version: String, pub size_kb: u64, pub date: String, pub icon: String, pub uninstall: String }
 
-#[derive(Clone, Default)]
-enum Upd { #[default] Idle, Checking, Latest, Available(crate::sys::update::Release), Installing, Error(String) }
-
 enum Modal { None, KeepMode { device: String, old: display::Mode, at: f64 }, Text(String, String), Uninstall(Installed) }
 
 pub struct Settings {
@@ -94,8 +91,6 @@ pub struct Settings {
     pc_name: TextEdit,
     usb_drivers: Vec<PathBuf>,
     devices: Vec<crate::sys::devices::Device>,
-    upd: std::sync::Arc<std::sync::Mutex<Upd>>,
-    repo_edit: TextEdit,
     dev_open: Vec<crate::sys::devices::Group>,
     modal: Modal,
     menu: Menu,
@@ -145,7 +140,7 @@ pub fn run(args: &[String]) {
         hwnd: std::ptr::null_mut(), page, sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()), wall: String::new(), walls: Vec::new(), walls_all: false, dock_size: (crate::shell::dock::zoom() - 0.8) / 0.5, who: (user_name(), env("COMPUTERNAME")), mons: Vec::new(),
         vol: 0.5, muted: false, devs: Vec::new(), adapters: Vec::new(), wifi: Vec::new(), has_wifi: false, pw: TextEdit { password: true, ..Default::default() },
         pw_for: None, net_msg: String::new(), apps: Vec::new(), apps_q: TextEdit::default(), starts: Vec::new(), feat: Vec::new(), busy: false, info: None,
-        pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), upd: Default::default(), repo_edit: TextEdit::new(&crate::sys::update::repo()), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
+        pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
         sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
         in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), dbl_test: false, voice_vol: 1.0,
@@ -948,68 +943,11 @@ impl Settings {
     }
 
     fn update_group(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
-        use crate::sys::update as up;
-        let p = ui.p;
         y = group_title(ui, x, y, "Обновления");
-        let st = self.upd.lock().map(|u| u.clone()).unwrap_or_default();
-        let repo = up::repo();
-        let rows = if repo.is_empty() { 2.0 } else { 3.0 };
-        group(ui, x, y, w, ROW * rows);
-        let (t, d) = match &st {
-            Upd::Idle if repo.is_empty() => (format!("MimiOS {}", up::VERSION), "Укажите источник ниже, и Mimi будет следить за обновлениями".to_string()),
-            Upd::Idle if flag("AutoUpdateCheck", true) => (format!("MimiOS {}", up::VERSION), "Mimi проверяет обновления раз в день".to_string()),
-            Upd::Idle => (format!("MimiOS {}", up::VERSION), "Проверка по кнопке".to_string()),
-            Upd::Checking => (format!("MimiOS {}", up::VERSION), "Проверяю…".into()),
-            Upd::Latest => (format!("MimiOS {}", up::VERSION), "Это последняя версия".into()),
-            Upd::Available(r) => (format!("Вышла MimiOS {}", r.version), r.notes.lines().next().unwrap_or("Новая версия Mimi.exe").to_string()),
-            Upd::Installing => ("Обновляю…".into(), "Оболочка перезапустится сама".into()),
-            Upd::Error(e) => (format!("MimiOS {}", up::VERSION), e.clone()),
-        };
-        row_text(ui, x, y, w, ROW, &t, &d, 200.0);
-        let busy = matches!(st, Upd::Checking | Upd::Installing);
-        let h = self.hwnd as isize;
-        let cell = self.upd.clone();
-        if let Upd::Available(rel) = &st {
-            if button(ui, x + w - 150.0, y + 15.0, 130.0, 38.0, "Обновить", Btn::Primary) {
-                let rel = rel.clone();
-                if let Ok(mut u) = cell.lock() { *u = Upd::Installing; }
-                // UAC и перезапуск оболочки — в фоне, окно настроек не замирает
-                std::thread::spawn(move || {
-                    let r = up::install(&rel);
-                    if let Ok(mut u) = cell.lock() { *u = match r { Ok(()) => Upd::Latest, Err(e) => Upd::Error(e) }; }
-                    host::redraw(h as HWND);
-                });
-            }
-        } else if !busy && !repo.is_empty() && button(ui, x + w - 180.0, y + 15.0, 160.0, 38.0, "Проверить", Btn::Outline) {
-            if let Ok(mut u) = cell.lock() { *u = Upd::Checking; }
-            std::thread::spawn(move || {
-                let r = up::check();
-                if let Ok(mut u) = cell.lock() { *u = match r { Ok(Some(rel)) => Upd::Available(rel), Ok(None) => Upd::Latest, Err(e) => Upd::Error(e) }; }
-                host::redraw(h as HWND);
-            });
-        }
-        if busy { ui.animate(); }
-        let mut ry = y + ROW;
-        hairline(ui, x, ry, w);
-        row_text(ui, x, ry, w, ROW, "Источник обновлений", "Репозиторий GitHub с выпусками: владелец/имя", 360.0);
-        let ew = 220.0;
-        let changed = self.repo_edit.text.trim() != repo;
-        let ex = if changed { x + w - 20.0 - ew - 122.0 } else { x + w - 20.0 - ew };
-        let r = edit(ui, 0x9D, &mut self.repo_edit, ex, ry + 14.0, ew, 40.0, "owner/repo", None);
-        if changed && (button(ui, x + w - 132.0, ry + 15.0, 112.0, 38.0, "Сохранить", Btn::Primary) || r.submit) {
-            let v = self.repo_edit.text.trim().to_string();
-            if v.is_empty() || (v.matches('/').count() == 1 && !v.contains(' ')) { set_setting("UpdateRepo", &v); self.toast("Сохранено."); if let Ok(mut u) = self.upd.lock() { *u = Upd::Idle; } }
-            else { self.toast("Нужно в виде владелец/репозиторий."); }
-        }
-        ry += ROW;
-        if !repo.is_empty() {
-            hairline(ui, x, ry, w);
-            row_text(ui, x, ry, w, ROW, "Проверять раз в день", "И сообщать уведомлением, если вышла новая версия", 90.0);
-            let on = flag("AutoUpdateCheck", true);
-            if toggle(ui, x + w - 64.0, ry + 22.0, on) { set_flag("AutoUpdateCheck", !on); }
-        }
-        let _ = p;
-        y + ROW * rows + 28.0
+        group(ui, x, y, w, ROW);
+        let d = if flag("AutoUpdateCheck", true) { "Новые версии ставятся сами, подробности в Mimi Store" } else { "Автообновление выключено, обновить можно в Mimi Store" };
+        if link_row(ui, x, y, w, ROW, &format!("MimiOS {}", crate::sys::update::VERSION), d, false) { spawn_mimi(&["--store", "updates"]); }
+        y + ROW + 28.0
     }
 
     fn page_advanced(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {

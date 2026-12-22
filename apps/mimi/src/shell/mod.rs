@@ -347,7 +347,11 @@ fn rise() {
         let mut p = was.split(':').map(|v| v.parse::<u64>().unwrap_or(0));
         let (n, at) = (p.next().unwrap_or(0), p.next().unwrap_or(0));
         let n = if n > 0 && now.saturating_sub(at) < 60_000 { n + 1 } else { 1 };
-        if n > 3 { return; }
+        if n > 3 {
+            // новая версия не держится: открыть страницу, где её можно вернуть
+            if crate::sys::update::previous().is_some() { spawn_mimi(&["--store", "updates"]); }
+            return;
+        }
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg("--shell").env("MIMI_CRASH", format!("{n}:{now}")).spawn();
         }
@@ -437,6 +441,7 @@ pub fn run() {
         let pet = crate::pet::create();
         with(|s| s.pet = pet);
     }
+    crate::sys::update::hello();
     crate::sys::update::background_check();
     deskwidgets::sync();
     // программы, которые не встали при первом входе (не было интернета)

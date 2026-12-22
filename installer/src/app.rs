@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
+use crate::check::{self, Level, Report};
 use crate::gfx::*;
+use crate::parts::{self, Kind as PKind, Op, Style, Target};
 use crate::puppet::{Input, Kind, Life, Puppet};
 use crate::screens::{Cmd, Mon};
 use crate::sys::{self, Disk, Driver, LoadState, Progress, Shared};
@@ -15,14 +17,16 @@ use crate::sys::{self, Disk, Driver, LoadState, Progress, Shared};
 pub enum Mode { Pe, Demo, FirstLogon }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Screen { Welcome, Drivers, Disk, Account, Apps, Look, Confirm, Installing, Done, Error, Post, PostDone, Repair }
+pub enum Screen { Welcome, Drivers, Check, Disk, Account, Apps, Look, Confirm, Installing, Done, Error, Post, PostDone, Repair }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
-    Next, Back, Sound, AddDriver, Driver(usize), Disk(usize), Refresh, Field(usize),
-    Install, Reboot, Cmd, Retry, Close, Layout,
+    Next, Back, Sound, Recheck, AddDriver, Driver(usize), Row(usize), Refresh, Field(usize),
+    Install, Reboot, PowerOff, Stay, Cmd, Retry, Close, Layout,
     App(usize), Theme(u8), Wall(usize), Avatar(usize), Rotate,
     Repair, RShell, RReset, RRescue,
+    /// раздел: форматировать, удалить, создать; очистить весь диск; ответ в окне вопроса; размер «всё место»
+    PFormat, PDelete, PCreate, PClean, AskYes, AskNo, SizeAll,
     /// окно выбора экрана: открыть, выбрать экран, разрешение, найти ещё, закрыть; оставить или вернуть разрешение
     Screens, Mon(usize), Res(usize), FindMon, ScreensOk, KeepRes, UndoRes,
 }
@@ -36,11 +40,12 @@ fn line(s: Screen) -> Line {
     let (key, text) = match s {
         Screen::Welcome => ("hello", "Привет! Я Мими. Помогу поставить систему, это совсем быстро!"),
         Screen::Drivers => ("drivers", "Если нужны свои драйверы, добавь их здесь. А если нет, просто жми дальше."),
+        Screen::Check => ("check", "Сейчас быстро проверю компьютер, чтобы ничего не сломалось на полпути."),
         Screen::Disk => ("disk", "Теперь выбери диск, на который ставим систему."),
         Screen::Account => ("account", "Как тебя зовут? Придумай имя и, если хочешь, пароль."),
         Screen::Apps => ("apps", "Что поставить сразу? Отметь программы, я скачаю их сама при первом входе."),
         Screen::Look => ("look", "А теперь красота! Выбери тему, обои и аватар. Потом всё можно поменять."),
-        Screen::Confirm => ("warn", "Ой, осторожно! Всё, что есть на этом диске, будет стёрто. Точно продолжаем?"),
+        Screen::Confirm => ("warn", "Ой, осторожно! Всё, что есть на этом месте, будет стёрто. Точно продолжаем?"),
         Screen::Installing => ("install", "Начинаю установку. Можешь пока выпить чаю, я всё сделаю сама."),
         Screen::Done => ("done", "Готово! Сейчас перезагружу компьютер. Увидимся на рабочем столе!"),
         Screen::Error => ("error", "Ой... Что-то пошло не так. Давай посмотрим, в чём дело."),
@@ -64,11 +69,12 @@ fn title(s: Screen) -> (&'static str, &'static str) {
     match s {
         Screen::Welcome => ("Привет! Я Mimi", "и я проведу тебя через установку"),
         Screen::Drivers => ("Драйверы", "свои драйверы попадут в систему сразу"),
-        Screen::Disk => ("Куда ставим?", "выбери диск для MimiOS"),
+        Screen::Check => ("Проверка", "пока ничего не стёрто"),
+        Screen::Disk => ("Куда ставим?", "выбери раздел, остальные останутся как есть"),
         Screen::Account => ("Знакомимся", "локальная учётная запись, без аккаунта Microsoft"),
         Screen::Apps => ("Программы", "скачаются при первом входе, если есть интернет"),
         Screen::Look => ("Оформление", "тема, обои и аватар"),
-        Screen::Confirm => ("Последний шаг", "проверь, что выбран правильный диск"),
+        Screen::Confirm => ("Последний шаг", "проверь, что выбран правильный раздел"),
         Screen::Installing => ("Устанавливаю", "это займёт несколько минут"),
         Screen::Done => ("Готово!", "MimiOS установлена"),
         Screen::Error => ("Что-то сломалось", "установка остановлена, диск можно проверить"),
@@ -78,7 +84,7 @@ fn title(s: Screen) -> (&'static str, &'static str) {
     }
 }
 
-const ORDER: [Screen; 8] = [Screen::Welcome, Screen::Drivers, Screen::Disk, Screen::Account, Screen::Apps, Screen::Look, Screen::Confirm, Screen::Installing];
+const ORDER: [Screen; 9] = [Screen::Welcome, Screen::Drivers, Screen::Check, Screen::Disk, Screen::Account, Screen::Apps, Screen::Look, Screen::Confirm, Screen::Installing];
 
 /// программы Mimi Store на выбор: подпись и имя в каталоге Mimi.exe (Firefox и 7-Zip уже в образе)
 pub const APPS: [(&str, &str); 18] = [
@@ -162,6 +168,24 @@ const CY0: f32 = 112.0;
 const CX1: f32 = 1224.0;
 const CY1: f32 = 600.0;
 
+/// вопрос поверх списка разделов
+#[derive(Clone, Copy, PartialEq)]
+enum Ask { Format, Delete, Clean, Create }
+
+/// строка списка: диск, раздел или свободное место
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row { Head(usize), Part(usize, usize), Gap(usize, u64, u64) }
+
+/// работа с диском в фоне: что делаю и чем кончилось
+#[derive(Default)]
+struct DiskJob { busy: bool, done: Option<Result<(), String>> }
+
+/// карточка со списком разделов выше остальных
+const DISK_Y1: f32 = 676.0;
+const LIST_H: f32 = 236.0;
+const ROW_H: f32 = 40.0;
+const HEAD_H: f32 = 30.0;
+
 pub struct App {
     pub mode: Mode,
     pub screen: Screen,
@@ -173,7 +197,14 @@ pub struct App {
     drivers_scanned: bool,
     drv_scroll: usize,
     pub disks: Vec<Disk>,
-    sel_disk: Option<usize>,
+    /// выбранная строка: номер диска и начало раздела или свободного места
+    sel: Option<(u32, u64)>,
+    list_top: usize,
+    ask: Option<Ask>,
+    size: String,
+    djob: Arc<Mutex<DiskJob>>,
+    /// драйвер видеокарты для второго экрана: идёт загрузка, чем кончилась
+    video: Arc<Mutex<(bool, Option<String>)>>,
     fields: [String; 3],
     field: usize,
     msg: String,
@@ -208,6 +239,10 @@ pub struct App {
     thumbs: Thumbs,
     repair: Option<sys::Installed>,
     rstate: sys::RepairShared,
+    /// проверка компьютера: пусто, пока идёт
+    report: Arc<Mutex<Option<Report>>>,
+    /// вопрос «выйти из установки?» (Esc)
+    bye: bool,
 }
 
 impl App {
@@ -224,7 +259,12 @@ impl App {
             drivers_scanned: false,
             drv_scroll: 0,
             disks: Vec::new(),
-            sel_disk: None,
+            sel: None,
+            list_top: 0,
+            ask: None,
+            size: String::new(),
+            djob: Default::default(),
+            video: Default::default(),
             fields: [String::new(), String::new(), "MIMI-PC".into()],
             field: 0,
             msg: String::new(),
@@ -255,6 +295,8 @@ impl App {
             thumbs: Thumbs::load(),
             repair: None,
             rstate: Default::default(),
+            report: Default::default(),
+            bye: false,
         };
         if mode == Mode::FirstLogon {
             if let Ok(exe) = std::env::current_exe() {
@@ -280,14 +322,8 @@ impl App {
         ];
         self.drivers[3].checked = false;
         self.enter(s);
-        if self.disks.is_empty() || s != Screen::Disk {
-            self.disks = vec![
-                Disk { num: 0, model: "Samsung SSD 970 EVO Plus".into(), size: 512_110_190_592, bus: "NVMe", is_media: false },
-                Disk { num: 1, model: "WDC WD10EZEX".into(), size: 1_000_204_886_016, bus: "SATA", is_media: false },
-                Disk { num: 2, model: "SanDisk Ultra".into(), size: 30_752_636_928, bus: "USB", is_media: true },
-            ];
-        }
-        self.sel_disk = Some(0);
+        self.disks = parts::sample();
+        self.sel = Some((0, self.disks[0].parts[2].start));
         self.skip_typing = true;
         {
             let mut p = self.prog.lock().unwrap();
@@ -325,13 +361,14 @@ impl App {
     fn first_focus(s: Screen) -> Option<Act> {
         match s {
             Screen::Confirm => Some(Act::Back),
-            Screen::Drivers | Screen::Disk | Screen::Apps | Screen::Look => Some(Act::Next),
+            Screen::Drivers | Screen::Check | Screen::Disk | Screen::Apps | Screen::Look => Some(Act::Next),
             _ => None,
         }
     }
 
     fn enter(&mut self, s: Screen) {
         self.screen = s;
+        self.bye = false;
         self.t0 = Instant::now();
         self.skip_typing = false;
         self.focus = 0;
@@ -344,6 +381,7 @@ impl App {
                 self.drivers_scanned = true;
                 self.load_in_pe();
             }
+            Screen::Check => self.start_check(),
             Screen::Disk => self.refresh_disks(),
             Screen::Repair => self.repair = sys::find_installed(self.real_repair()),
             Screen::Done => self.done_at = Some(Instant::now()),
@@ -353,19 +391,127 @@ impl App {
         if self.sound { crate::audio::play(line(s).key); }
     }
 
+    /// для --shot: окно вопроса
+    pub fn debug_ask(&mut self) { self.sel = parts::gaps(&self.disks[1]).first().map(|g| (1, g.0)); self.act(Act::PCreate); }
+
+    fn start_check(&mut self) {
+        // ответ прошлой проверки, если она ещё идёт, уйдёт в прежнюю ячейку
+        self.report = Default::default();
+        if self.mode != Mode::Pe { *self.report.lock().unwrap() = Some(check::sample()); return; }
+        let (cell, drivers) = (self.report.clone(), self.drivers.clone());
+        std::thread::spawn(move || { let r = check::run(&drivers); *cell.lock().unwrap() = Some(r); });
+    }
+
     fn refresh_disks(&mut self) {
-        // номер в списке мог сдвинуться (вынули или вставили флешку): ищем тот же самый диск
-        let was = self.sel_disk.and_then(|i| self.disks.get(i)).map(|d| (d.num, d.size, d.model.clone()));
-        self.disks = sys::list_disks();
-        // показ без прав администратора дисков не видит: образцы, установка в нём всё равно ненастоящая
-        if self.mode == Mode::Demo && self.disks.is_empty() {
-            let d = |num: u32, model: &str, gb: u64, bus: &'static str, is_media: bool| sys::Disk { num, model: model.into(), size: gb << 30, bus, is_media };
-            self.disks = vec![d(0, "Samsung SSD 980", 931, "NVMe", false), d(1, "WDC WD10EZEX", 931, "SATA", false), d(2, "MimiOS USB", 29, "USB", true)];
+        // в показе диски ненастоящие и меняются только в памяти
+        if self.mode != Mode::Pe { if self.disks.is_empty() { self.disks = parts::sample(); } } else { self.disks = sys::list_disks(); }
+        let rows = self.rows();
+        if !rows.iter().any(|r| self.key_of(*r).is_some() && self.key_of(*r) == self.sel) {
+            // сам выбирается только однозначный вариант: единственный раздел с Windows или единственное место, где система поместится
+            let fits = |r: &&Row| self.target_of(**r).is_some_and(|(d, t)| parts::blocker(&self.disks[d], &t, self.uefi()).is_none());
+            let win: Vec<&Row> = rows.iter().filter(|r| matches!(r, Row::Part(d, p) if self.disks[*d].parts[*p].windows)).filter(fits).collect();
+            let any: Vec<&Row> = rows.iter().filter(fits).collect();
+            let one = if win.len() == 1 { Some(*win[0]) } else if any.len() == 1 { Some(*any[0]) } else { None };
+            self.sel = one.and_then(|r| self.key_of(r));
         }
-        self.sel_disk = was.and_then(|w| self.disks.iter().position(|d| !d.is_media && (d.num, d.size, d.model.clone()) == w));
-        if self.sel_disk.is_none() {
-            self.sel_disk = self.disks.iter().position(|d| !d.is_media);
+        self.reveal();
+    }
+
+    fn uefi(&self) -> bool { self.mode != Mode::Pe || sys::is_uefi() }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        for (i, d) in self.disks.iter().enumerate() {
+            v.push(Row::Head(i));
+            if d.is_media { continue; }
+            let mut r: Vec<(u64, Row)> = d.parts.iter().enumerate().map(|(k, p)| (p.start, Row::Part(i, k))).chain(parts::gaps(d).into_iter().map(|g| (g.0, Row::Gap(i, g.0, g.1)))).collect();
+            r.sort_by_key(|x| x.0);
+            v.extend(r.into_iter().map(|x| x.1));
         }
+        v
+    }
+
+    fn key_of(&self, r: Row) -> Option<(u32, u64)> {
+        match r { Row::Head(_) => None, Row::Part(d, p) => Some((self.disks[d].num, self.disks[d].parts[p].start)), Row::Gap(d, s, _) => Some((self.disks[d].num, s)) }
+    }
+
+    fn target_of(&self, r: Row) -> Option<(usize, Target)> {
+        match r {
+            Row::Head(_) => None,
+            Row::Part(d, p) => { let (n, p) = (self.disks[d].num, &self.disks[d].parts[p]); Some((d, Target::Part { disk: n, start: p.start, len: p.len })) }
+            Row::Gap(d, start, len) => Some((d, Target::Free { disk: self.disks[d].num, start, len })),
+        }
+    }
+
+    fn sel_row(&self) -> Option<Row> { let s = self.sel?; self.rows().into_iter().find(|r| self.key_of(*r) == Some(s)) }
+
+    /// сколько строк видно, если список начинается с top
+    fn visible(rows: &[Row], top: usize) -> usize {
+        let mut h = 0.0;
+        rows.iter().skip(top).take_while(|r| { h += if matches!(r, Row::Head(_)) { HEAD_H } else { ROW_H }; h <= LIST_H }).count()
+    }
+
+    /// прокрутить список к выбранной строке
+    fn reveal(&mut self) {
+        let rows = self.rows();
+        self.list_top = self.list_top.min(rows.len().saturating_sub(1));
+        let Some(i) = self.sel.and_then(|s| rows.iter().position(|r| self.key_of(*r) == Some(s))) else { return };
+        // вместе с первым разделом видно и название диска
+        let lead = if i > 0 && matches!(rows[i - 1], Row::Head(_)) { i - 1 } else { i };
+        if lead < self.list_top { self.list_top = lead; }
+        while i >= self.list_top + Self::visible(&rows, self.list_top) { self.list_top += 1; }
+    }
+
+    fn disk_busy(&self) -> bool { self.djob.lock().unwrap().busy }
+
+    /// выполнить подтверждённое действие
+    fn run_ask(&mut self) {
+        let (Some(ask), Some(row)) = (self.ask, self.sel_row()) else { self.ask = None; return };
+        let Some((di, _)) = self.target_of(row) else { return };
+        let disk = self.disks[di].num;
+        let op = match (ask, row) {
+            (Ask::Clean, _) => Op::Clean { disk },
+            (Ask::Format, Row::Part(d, p)) => { let p = &self.disks[d].parts[p]; Op::Format { disk, start: p.start, len: p.len } }
+            (Ask::Delete, Row::Part(d, p)) => { let p = &self.disks[d].parts[p]; Op::Delete { disk, start: p.start, len: p.len } }
+            (Ask::Create, Row::Gap(_, start, len)) => {
+                let gb: u64 = self.size.parse().unwrap_or(0);
+                if gb == 0 { self.msg = "Напиши размер в гигабайтах".into(); return; }
+                Op::Create { disk, start, len, mb: if gb >= len >> 30 { 0 } else { gb * 1024 } }
+            }
+            _ => { self.ask = None; return }
+        };
+        self.ask = None;
+        self.msg.clear();
+        self.want_focus = Some(Act::Next);
+        if self.mode != Mode::Pe { parts::pretend(&mut self.disks, &op); self.refresh_disks(); return; }
+        let num = match &op { parts::Op::Format { disk, .. } | parts::Op::Delete { disk, .. } | parts::Op::Create { disk, .. } | parts::Op::Clean { disk } => *disk };
+        let Some(was) = self.disks.iter().find(|d| d.num == num).cloned() else { return };
+        self.djob.lock().unwrap().busy = true;
+        let (job, uefi) = (self.djob.clone(), self.uefi());
+        std::thread::spawn(move || { let r = parts::run(&op, &was, uefi); *job.lock().unwrap() = DiskJob { busy: false, done: Some(r) }; });
+    }
+
+    /// второй экран часто подключён к видеокарте, для которой в среде установки нет драйвера: пробуем взять его из папки Drivers
+    fn find_screens(&mut self) {
+        if self.mode != Mode::Pe || self.mons.len() > 1 { self.panel_msg = "Экраны обновлены".into(); self.screen_cmd = Some(Cmd::Find); return; }
+        if self.video.lock().unwrap().0 { return; }
+        if !self.drivers_scanned { self.drivers = sys::scan_driver_roots(); self.drivers_scanned = true; self.load_in_pe(); }
+        let infs: Vec<PathBuf> = self.drivers.iter().filter(|d| d.class.eq_ignore_ascii_case("display")).map(|d| d.inf.clone()).collect();
+        if infs.is_empty() { self.panel_msg = "Нет драйвера видеокарты в папке Drivers".into(); self.screen_cmd = Some(Cmd::Find); return; }
+        self.panel_msg = "Пробую драйвер видеокарты…".into();
+        self.video.lock().unwrap().0 = true;
+        let v = self.video.clone();
+        std::thread::spawn(move || {
+            let (mut ok, mut big) = (false, false);
+            for inf in infs {
+                let need = inf.parent().map(sys::dir_size).unwrap_or(0);
+                if need + (64 << 20) > parts::free_space("X:\\") { big = true; continue; }
+                ok |= sys::drvload(&inf);
+            }
+            if ok { std::thread::sleep(std::time::Duration::from_secs(4)); }
+            let m = if ok { "Драйвер загружен, экраны обновлены" } else if big { "Драйвер видеокарты слишком большой для установщика" } else { "Драйвер видеокарты не подошёл" };
+            *v.lock().unwrap() = (false, Some(m.into()));
+        });
     }
 
     /// драйверы контроллеров дисков и сети нужны уже в среде установки
@@ -385,9 +531,10 @@ impl App {
     }
 
     fn start_install(&mut self) {
-        let d = &self.disks[self.sel_disk.unwrap()];
+        let Some((di, target)) = self.sel_row().and_then(|r| self.target_of(r)) else { self.enter(Screen::Disk); return };
         let plan = sys::Plan {
-            disk: d.num,
+            target,
+            disk: self.disks[di].clone(),
             user: self.fields[0].trim().to_string(),
             pass: self.fields[1].clone(),
             pc: self.fields[2].trim().to_uppercase(),
@@ -437,10 +584,10 @@ impl App {
             Act::KeepRes => { self.trial = None; self.want_focus = Some(Act::ScreensOk); }
             Act::UndoRes => { if let Some((_, d, w, h)) = self.trial.take() { self.screen_cmd = Some(Cmd::Mode(d, w, h)); } self.want_focus = Some(Act::ScreensOk); }
             Act::FindMon => {
-                self.panel_msg = "Экраны обновлены".into();
-                self.screen_cmd = Some(Cmd::Find);
+                self.find_screens();
             }
             Act::Next => self.next(),
+            Act::Recheck => self.start_check(),
             Act::Back => self.back(),
             Act::Sound => {
                 self.sound = !self.sound;
@@ -469,10 +616,21 @@ impl App {
             Act::Driver(i) => {
                 if let Some(d) = self.drivers.get_mut(i) { d.checked = !d.checked; }
             }
-            Act::Disk(i) => {
-                if self.disks.get(i).map(|d| !d.is_media).unwrap_or(false) { self.sel_disk = Some(i); }
+            Act::Row(i) => if !self.disk_busy() {
+                if let Some(k) = self.rows().get(i).and_then(|r| self.key_of(*r)) { self.sel = Some(k); self.msg.clear(); }
             }
-            Act::Refresh => self.refresh_disks(),
+            Act::PFormat | Act::PDelete | Act::PCreate | Act::PClean => if !self.disk_busy() && self.sel_row().is_some() {
+                self.msg.clear();
+                let k = match a { Act::PFormat => Ask::Format, Act::PDelete => Ask::Delete, Act::PCreate => Ask::Create, _ => Ask::Clean };
+                if let (Ask::Create, Some(Row::Gap(_, _, len))) = (k, self.sel_row()) { self.size = (len >> 30).to_string(); }
+                self.ask = Some(k);
+                // стирание не подтвердить случайным Enter
+                self.want_focus = Some(if k == Ask::Create { Act::AskYes } else { Act::AskNo });
+            }
+            Act::AskYes => self.run_ask(),
+            Act::AskNo => { self.ask = None; self.msg.clear(); self.want_focus = Some(Act::Next); }
+            Act::SizeAll => if let Some(Row::Gap(_, _, len)) = self.sel_row() { self.size = (len >> 30).to_string(); }
+            Act::Refresh => if !self.disk_busy() { self.refresh_disks() },
             Act::Field(i) => self.field = i,
             Act::Install => self.start_install(),
             Act::Reboot => {
@@ -480,6 +638,12 @@ impl App {
                 if self.screen == Screen::Repair && self.rstate.lock().unwrap().busy.is_some() { self.msg = "Подождите: работа ещё идёт".into(); }
                 else { self.reboot(); }
             }
+            Act::PowerOff => {
+                // в среде установки окно не закрываем: выход из него сам по себе означает перезагрузку
+                if self.mode == Mode::Pe { self.bye = false; self.msg = "Выключаю компьютер…".into(); let _ = sys::run_quiet("wpeutil.exe", &["shutdown"]); }
+                else { self.quit = true; }
+            }
+            Act::Stay => { self.bye = false; self.focus = 0; self.want_focus = Self::first_focus(self.screen); }
             Act::Cmd => crate::open_cmd(),
             Act::Retry => self.enter(Screen::Disk),
             Act::Close => self.quit = true,
@@ -512,7 +676,12 @@ impl App {
 
     fn next(&mut self) {
         match self.screen {
-            Screen::Disk if self.sel_disk.is_none() => self.msg = "Выбери диск из списка".into(),
+            Screen::Disk => {
+                if self.disk_busy() { return; }
+                let Some((d, t)) = self.sel_row().and_then(|r| self.target_of(r)) else { self.msg = "Выбери раздел или свободное место".into(); return };
+                if let Some(b) = parts::blocker(&self.disks[d], &t, self.uefi()) { self.msg = b; return; }
+                self.enter(Screen::Account);
+            }
             Screen::Account => {
                 if let Err(e) = sys::valid_user(&self.fields[0]) { self.msg = e.into(); return; }
                 let pc = self.fields[2].trim().to_uppercase();
@@ -530,13 +699,13 @@ impl App {
         }
     }
 
-    /// выбрать диск и перевести на него фокус: иначе Enter вернул бы выбор на диск, где фокус остался
-    fn pick_disk(&mut self, i: usize) {
-        self.sel_disk = Some(i);
-        self.want_focus = Some(Act::Disk(i));
+    /// выйти можно, пока ничего не пишется на диск
+    fn can_leave(&self) -> bool {
+        !matches!(self.screen, Screen::Installing | Screen::Post | Screen::PostDone) && !self.disk_busy() && self.rstate.lock().unwrap().busy.is_none()
     }
 
     fn back(&mut self) {
+        if self.disk_busy() { return; }
         if self.screen == Screen::Repair {
             if self.rstate.lock().unwrap().busy.is_none() { self.enter(Screen::Welcome); }
             return;
@@ -562,7 +731,11 @@ impl App {
 
     pub fn wheel(&mut self, delta: i32) {
         if self.panel { return; }
-        if self.screen == Screen::Disk && self.disks.len() > 4 && delta != 0 { self.key(if delta < 0 { 0x28 } else { 0x26 }, false); }
+        if self.screen == Screen::Disk && self.ask.is_none() {
+            let rows = self.rows();
+            if delta < 0 && self.list_top + Self::visible(&rows, self.list_top) < rows.len() { self.list_top += 1; }
+            if delta > 0 && self.list_top > 0 { self.list_top -= 1; }
+        }
         if self.screen == Screen::Drivers {
             if delta < 0 && self.drv_scroll + 4 < self.drivers.len() { self.drv_scroll += 1; }
             if delta > 0 && self.drv_scroll > 0 { self.drv_scroll -= 1; }
@@ -587,6 +760,25 @@ impl App {
             }
             return;
         }
+        if self.bye {
+            match vk {
+                TAB if n > 0 => self.focus = if shift { (self.focus + n - 1) % n } else { (self.focus + 1) % n },
+                ENTER | SPACE => if let Some(a) = self.focusables.get(self.focus).copied() { self.act(a); },
+                ESC => self.act(Act::Stay),
+                _ => {}
+            }
+            return;
+        }
+        if self.ask.is_some() {
+            match vk {
+                TAB if n > 0 => self.focus = if shift { (self.focus + n - 1) % n } else { (self.focus + 1) % n },
+                ENTER | SPACE => if let Some(a) = self.focusables.get(self.focus).copied() { self.act(a); },
+                ESC => self.act(Act::AskNo),
+                0x08 => { self.size.pop(); self.msg.clear(); }
+                _ => {}
+            }
+            return;
+        }
         match vk {
             TAB if n > 0 => {
                 self.focus = if shift { (self.focus + n - 1) % n } else { (self.focus + 1) % n };
@@ -596,23 +788,21 @@ impl App {
                 if !self.typing_done() { self.skip_typing = true; }
                 match self.focusables.get(self.focus).copied() {
                     Some(Act::Field(_)) | None => self.next(),
-                    Some(Act::Disk(i)) if self.sel_disk == Some(i) => self.next(),
+                    Some(Act::Row(i)) if self.rows().get(i).and_then(|r| self.key_of(*r)) == self.sel => self.next(),
                     Some(a) => self.act(a),
                 }
             }
             SPACE => {
-                if let Some(a @ (Act::Driver(_) | Act::Disk(_) | Act::Sound | Act::RShell | Act::RReset | Act::RRescue | Act::App(_) | Act::Theme(_) | Act::Wall(_) | Act::Avatar(_) | Act::Rotate)) = self.focusables.get(self.focus).copied() { self.act(a); }
+                if let Some(a @ (Act::Driver(_) | Act::Row(_) | Act::PFormat | Act::PDelete | Act::PCreate | Act::PClean | Act::Sound | Act::RShell | Act::RReset | Act::RRescue | Act::App(_) | Act::Theme(_) | Act::Wall(_) | Act::Avatar(_) | Act::Rotate)) = self.focusables.get(self.focus).copied() { self.act(a); }
             }
-            UP | DOWN if self.screen == Screen::Disk && !self.disks.is_empty() => {
-                let cur = self.sel_disk.unwrap_or(0) as i32;
-                let mut i = cur;
-                loop {
-                    i += if vk == UP { -1 } else { 1 };
-                    if i < 0 || i >= self.disks.len() as i32 { break; }
-                    if !self.disks[i as usize].is_media { self.pick_disk(i as usize); break; }
-                }
+            UP | DOWN if self.screen == Screen::Disk && !self.disk_busy() => {
+                let rows = self.rows();
+                let can: Vec<usize> = (0..rows.len()).filter(|i| self.key_of(rows[*i]).is_some()).collect();
+                let cur = can.iter().position(|i| self.key_of(rows[*i]) == self.sel);
+                let to = match cur { None => 0, Some(k) if vk == UP => k.saturating_sub(1), Some(k) => (k + 1).min(can.len().saturating_sub(1)) };
+                if let Some(&i) = can.get(to) { self.sel = self.key_of(rows[i]); self.msg.clear(); self.reveal(); self.want_focus = Some(Act::Row(i)); }
             }
-            ESC => self.back(),
+            ESC => if self.can_leave() { self.bye = true; self.msg.clear(); self.want_focus = Some(Act::PowerOff); },
             0x08 => self.backspace(),
             _ => {}
         }
@@ -626,7 +816,8 @@ impl App {
     }
 
     pub fn char(&mut self, c: char) {
-        if self.panel || self.screen != Screen::Account { return; }
+        if self.ask == Some(Ask::Create) && c.is_ascii_digit() && !self.panel { if self.size.len() < 6 { self.size.push(c); } self.msg.clear(); return; }
+        if self.panel || self.bye || self.screen != Screen::Account { return; }
         let f = &mut self.fields[self.field];
         match c {
             c if !c.is_control() => {
@@ -664,6 +855,10 @@ impl App {
         for (inf, st) in upd {
             if let Some(d) = self.drivers.iter_mut().find(|d| d.inf == inf) { d.load = st; }
         }
+        let done = self.djob.lock().unwrap().done.take();
+        if let Some(r) = done { self.refresh_disks(); self.msg = r.err().map(|e| e.lines().next().unwrap_or("").to_string()).unwrap_or_default(); }
+        let video = self.video.lock().unwrap().1.take();
+        if let Some(m) = video { self.panel_msg = m; self.screen_cmd = Some(Cmd::Find); }
         let p = self.prog.lock().unwrap().clone();
         match self.screen {
             Screen::Installing if p.error.is_some() => { self.msg = p.error.clone().unwrap(); let m = self.msg.clone(); self.enter(Screen::Error); self.msg = m; }
@@ -773,8 +968,9 @@ impl App {
         }
 
         // карточка
-        c.soft_shadow(CX0, CY0, CX1 - CX0, CY1 - CY0, 32.0, 22.0, 34);
-        c.rrect(CX0, CY0, CX1 - CX0, CY1 - CY0, 32.0, CARD);
+        let y1 = if matches!(self.screen, Screen::Disk | Screen::Check) { DISK_Y1 } else { CY1 };
+        c.soft_shadow(CX0, CY0, CX1 - CX0, y1 - CY0, 32.0, 22.0, 34);
+        c.rrect(CX0, CY0, CX1 - CX0, y1 - CY0, 32.0, CARD);
         let (t1, t2) = title(self.screen);
         let f = self.fonts;
         c.text(&f.extrabold, 32.0, CX0 + 48.0, CY0 + 66.0, INK, t1);
@@ -799,6 +995,7 @@ impl App {
         match self.screen {
             Screen::Welcome => self.draw_welcome(c),
             Screen::Drivers => self.draw_drivers(c, body_y),
+            Screen::Check => self.draw_check(c, body_y),
             Screen::Disk => self.draw_disks(c, body_y),
             Screen::Account => self.draw_account(c, body_y),
             Screen::Apps => self.draw_apps(c, body_y),
@@ -814,7 +1011,7 @@ impl App {
         self.focusables.push(Act::Screens);
 
         // сообщение под карточкой
-        if !self.msg.is_empty() && self.screen != Screen::Error {
+        if !self.msg.is_empty() && !matches!(self.screen, Screen::Error | Screen::Disk) {
             let m = self.msg.clone();
             let tw = c.text_width(&self.fonts.semibold, 16.0, &m);
             c.rrect(CX0, CY1 + 24.0, tw + 36.0, 36.0, 18.0, CHIP);
@@ -822,11 +1019,13 @@ impl App {
         }
         // подсказка
         if self.mode != Mode::FirstLogon {
-            let hint = "Shift+F10 — командная строка";
+            let hint = if self.can_leave() { "Esc — выйти · Shift+F10 — командная строка" } else { "Shift+F10 — командная строка" };
             let w = c.text_width(&self.fonts.medium, 14.0, hint);
-            c.text(&self.fonts.medium, 14.0, CX1 - w, LH - 26.0, MUTED, hint);
+            c.text(&self.fonts.medium, 14.0, CX1 - w, LH - 20.0, MUTED, hint);
         }
 
+        if self.ask.is_some() { self.draw_ask(c); }
+        if self.bye { self.draw_bye(c); }
         if self.panel { self.draw_screens(c); }
 
         if let Some(pf) = self.want_focus.take().or(prev_focus) {
@@ -906,12 +1105,6 @@ impl App {
             let tw = c.text_width(&f.medium, 15.0, &m);
             c.text(&f.medium, 15.0, x + w - 44.0 - tw, by + 31.0, MUTED, &m);
         }
-    }
-
-    fn bottom_buttons(&mut self, c: &mut Canvas, back: bool, next_label: &str, next: Act) {
-        let y = CY1 - 86.0;
-        let w = self.button(c, CX0 + 48.0, y, next_label, true, next);
-        if back { self.button(c, CX0 + 48.0 + w + 14.0, y, "Назад", false, Act::Back); }
     }
 
     fn draw_welcome(&mut self, c: &mut Canvas) {
@@ -1041,42 +1234,205 @@ impl App {
         self.button(c, CX0 + 48.0 + w1 + w2 + 28.0, y, "Назад", false, Act::Back);
     }
 
-    fn draw_disks(&mut self, c: &mut Canvas, y0: f32) {
+    fn draw_check(&mut self, c: &mut Canvas, y0: f32) {
+        let f = self.fonts;
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
-        let rh = 60.0;
+        let rep = self.report.lock().unwrap().clone();
+        let mut y = y0 - 8.0;
+        match &rep {
+            None => { c.text(&f.semibold, 17.0, x, y + 30.0, MUTED, "Смотрю диски, память, питание и сеть…"); }
+            Some(r) => for it in &r.items {
+                let lines = c.wrap(&f.medium, 14.5, &it.text, w - 66.0);
+                let h = 36.0 + lines.len() as f32 * 19.0;
+                c.rrect(x, y, w, h, 14.0, if it.level == Level::Warn { DANGER_CHIP } else { Rgba::rgb(251, 246, 245) });
+                c.circle(x + 26.0, y + h / 2.0, 11.0, match it.level { Level::Good => OK, Level::Note => Rgba::rgb(190, 168, 161), Level::Warn => DANGER });
+                if it.level == Level::Good { c.check(x + 16.0, y + h / 2.0 - 10.0, 20.0, CARD); }
+                else {
+                    c.rrect(x + 24.7, y + h / 2.0 - 6.0, 2.6, 7.5, 1.3, CARD);
+                    c.circle(x + 26.0, y + h / 2.0 + 5.0, 1.6, CARD);
+                }
+                c.text(&f.bold, 16.0, x + 50.0, y + 23.0, INK, &it.title);
+                for (i, l) in lines.iter().enumerate() { c.text(&f.medium, 14.5, x + 50.0, y + 42.0 + i as f32 * 19.0, MUTED, l); }
+                y += h + 6.0;
+            }
+        }
+        let by = DISK_Y1 - 86.0;
+        let warns = rep.as_ref().map(|r| r.warns()).unwrap_or(0);
+        let mut bx = CX0 + 48.0;
+        bx += self.button(c, bx, by, if warns > 0 { "Всё равно дальше" } else { "Дальше" }, true, Act::Next) + 14.0;
+        if rep.is_some() { bx += self.button(c, bx, by, "Проверить ещё раз", false, Act::Recheck) + 14.0; }
+        self.button(c, bx, by, "Назад", false, Act::Back);
+    }
+
+    fn draw_disks(&mut self, c: &mut Canvas, y0: f32) {
+        let f = self.fonts;
+        let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
+        let rows = self.rows();
+        let busy = self.disk_busy();
         if self.disks.is_empty() {
             c.rrect(x, y0, w, 96.0, 16.0, DANGER_CHIP);
-            c.text(&self.fonts.semibold, 17.0, x + 20.0, y0 + 38.0, INK, "Не вижу ни одного диска");
-            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 66.0, MUTED, "Вернись назад и добавь драйвер контроллера (RAID, Intel RST, NVMe)");
+            c.text(&f.semibold, 17.0, x + 20.0, y0 + 38.0, INK, "Не вижу ни одного диска");
+            c.text(&f.medium, 15.0, x + 20.0, y0 + 66.0, MUTED, "Вернись назад и добавь драйвер контроллера (RAID, Intel RST, NVMe)");
         }
-        // видно четыре диска; список едет за выбранным
-        let first = self.sel_disk.map(|i| (i + 1).saturating_sub(4)).unwrap_or(0);
-        if self.disks.len() > 4 {
-            let t = format!("Показаны {}–{} из {}, листать стрелками или колесом", first + 1, first + 4, self.disks.len());
-            c.text(&self.fonts.medium, 14.0, x + 4.0, y0 + 4.0 * (rh + 8.0) + 12.0, MUTED, &t);
+        let top = self.list_top;
+        let shown = Self::visible(&rows, top);
+        let mut ry = y0 - 4.0;
+        for (i, row) in rows.iter().enumerate().skip(top).take(shown) {
+            let (name, tag, info, kind) = match *row {
+                Row::Head(d) => {
+                    let d = &self.disks[d];
+                    let model: String = d.model.chars().take(34).collect();
+                    c.text(&f.bold, 14.5, x + 4.0, ry + 20.0, MUTED, &format!("Диск {} · {}", d.num, model));
+                    let mut t = sys::gib(d.size);
+                    if !d.bus.is_empty() { t += &format!(" · {}", d.bus); }
+                    if d.is_media { t = "установочная флешка".into(); } else if d.style == Style::Unknown { t = "разметка не читается".into(); }
+                    let tw = c.text_width(&f.medium, 14.0, &t);
+                    c.text(&f.medium, 14.0, x + w - tw - 14.0, ry + 20.0, MUTED, &t);
+                    ry += HEAD_H;
+                    continue;
+                }
+                Row::Part(d, p) => {
+                    let p = &self.disks[d].parts[p];
+                    let mut t = sys::size(p.len);
+                    if let (Some(fr), PKind::Data) = (p.free, p.kind) { t += &format!(" · свободно {}", sys::size(fr)); }
+                    (p.title(), if p.windows { "Windows" } else { "" }, t, p.kind)
+                }
+                Row::Gap(_, _, len) => ("Свободное место".to_string(), "", sys::size(len), PKind::Other),
+            };
+            let gap = matches!(row, Row::Gap(..));
+            let sel = self.key_of(*row) == self.sel && self.sel.is_some();
+            let h = ROW_H - 5.0;
+            c.rrect(x, ry, w, h, 12.0, if sel { CHIP } else { Rgba::rgb(251, 246, 245) });
+            if sel { c.rrect_stroke(x, ry, w, h, 12.0, 2.0, ACCENT); }
+            else if self.focused(Act::Row(i)) { c.rrect_stroke(x, ry, w, h, 12.0, 2.0, ACCENT.alpha(140)); }
+            c.circle(x + 22.0, ry + h / 2.0, 8.0, if sel { ACCENT } else { CARD });
+            if sel { c.circle(x + 22.0, ry + h / 2.0, 3.2, CARD); } else { c.rrect_stroke(x + 14.0, ry + h / 2.0 - 8.0, 16.0, 16.0, 8.0, 1.5, Rgba::rgb(206, 186, 180)); }
+            let plain = gap || kind != PKind::Data;
+            let name: String = name.chars().take(30).collect();
+            let nw = c.text(if plain { &f.medium } else { &f.bold }, 16.0, x + 42.0, ry + 23.0, if plain { MUTED } else { INK }, &name);
+            if !tag.is_empty() {
+                let tw = c.text_width(&f.semibold, 12.5, tag) + 18.0;
+                c.rrect(x + 52.0 + nw, ry + 7.0, tw, 21.0, 10.5, if sel { CARD } else { CHIP });
+                c.text(&f.semibold, 12.5, x + 61.0 + nw, ry + 22.0, ACCENT, tag);
+            }
+            let tw = c.text_width(&f.medium, 14.0, &info);
+            c.text(&f.medium, 14.0, x + w - tw - 14.0, ry + 22.0, MUTED, &info);
+            self.hit(x, ry, w, h, Act::Row(i));
+            ry += ROW_H;
         }
-        for (i, d) in self.disks.clone().iter().enumerate().skip(first).take(4) {
-            let ry = y0 + (i - first) as f32 * (rh + 8.0);
-            let sel = self.sel_disk == Some(i);
-            let bg = if d.is_media { Rgba::rgb(245, 239, 237) } else if sel { CHIP } else { Rgba::rgb(251, 246, 245) };
-            c.rrect(x, ry, w, rh, 16.0, bg);
-            if sel { c.rrect_stroke(x, ry, w, rh, 16.0, 2.0, ACCENT); }
-            c.circle(x + 26.0, ry + rh / 2.0, 10.0, if sel { ACCENT } else { CARD });
-            if !sel { c.rrect_stroke(x + 16.0, ry + rh / 2.0 - 10.0, 20.0, 20.0, 10.0, 1.5, Rgba::rgb(206, 186, 180)); }
-            if sel { c.circle(x + 26.0, ry + rh / 2.0, 4.0, CARD); }
-            let ink = if d.is_media { MUTED } else { INK };
-            let model: String = d.model.chars().take(40).collect();
-            c.text(&self.fonts.bold, 18.0, x + 50.0, ry + 27.0, ink, &format!("Диск {} · {}", d.num, model));
-            let mut info = format!("{}", sys::gib(d.size));
-            if !d.bus.is_empty() { info.push_str(&format!(" · {}", d.bus)); }
-            if d.is_media { info.push_str(" · это установочная флешка"); }
-            c.text(&self.fonts.medium, 15.0, x + 50.0, ry + 48.0, MUTED, &info);
-            if !d.is_media { self.hit(x, ry, w, rh, Act::Disk(i)); }
+        // полоса прокрутки
+        if shown < rows.len() {
+            let k = LIST_H / rows.len() as f32;
+            c.rrect(x + w + 10.0, y0 - 4.0, 5.0, LIST_H, 2.5, Rgba::rgb(240, 228, 225));
+            c.rrect(x + w + 10.0, y0 - 4.0 + top as f32 * k, 5.0, shown as f32 * k, 2.5, Rgba::rgb(206, 186, 180));
         }
-        let y = CY1 - 86.0;
-        let w1 = self.button(c, CX0 + 48.0, y, "Дальше", true, Act::Next);
-        let w2 = self.button(c, CX0 + 48.0 + w1 + 14.0, y, "Обновить", false, Act::Refresh);
-        self.button(c, CX0 + 48.0 + w1 + w2 + 28.0, y, "Назад", false, Act::Back);
+        // действия с выбранной строкой
+        let ay = y0 + LIST_H + 4.0;
+        if busy {
+            c.text(&f.semibold, 16.0, x + 4.0, ay + 25.0, ACCENT, "Меняю разметку, не выключай компьютер…");
+        } else {
+            let mut acts: Vec<(&str, Act)> = Vec::new();
+            match self.sel_row() {
+                Some(Row::Part(d, p)) => {
+                    if self.disks[d].parts[p].kind == PKind::Data { acts.push(("Форматировать", Act::PFormat)); }
+                    acts.push(("Удалить", Act::PDelete));
+                    acts.push(("Очистить весь диск", Act::PClean));
+                }
+                Some(Row::Gap(d, ..)) => {
+                    acts.push(("Создать раздел", Act::PCreate));
+                    if !self.disks[d].parts.is_empty() { acts.push(("Очистить весь диск", Act::PClean)); }
+                }
+                _ => { c.text(&f.medium, 15.0, x + 4.0, ay + 25.0, MUTED, "Выбери раздел или свободное место"); }
+            }
+            let mut ax = x;
+            for (t, a) in acts { ax += self.chip(c, ax, ay, t, false, a) + 8.0; }
+        }
+        let y = DISK_Y1 - 72.0;
+        let w1 = self.button(c, x, y, "Дальше", true, Act::Next);
+        let w2 = self.button(c, x + w1 + 12.0, y, "Обновить", false, Act::Refresh);
+        let w3 = self.button(c, x + w1 + w2 + 24.0, y, "Назад", false, Act::Back);
+        if !self.msg.is_empty() && self.ask.is_none() {
+            let mx = x + w1 + w2 + w3 + 42.0;
+            let lines = c.wrap(&f.semibold, 13.5, &self.msg, x + w - mx);
+            let n = lines.len().min(3);
+            for (i, l) in lines.iter().take(3).enumerate() { c.text(&f.semibold, 13.5, mx, y + 30.0 - (n - 1) as f32 * 8.5 + i as f32 * 17.0, DANGER, l); }
+        }
+    }
+
+    /// вопрос перед изменением диска
+    fn draw_bye(&mut self, c: &mut Canvas) {
+        self.hits.clear();
+        self.focusables.clear();
+        let f = self.fonts;
+        let (w, h) = (640.0, 230.0);
+        let (x, y) = ((LW - w) / 2.0, (LH - h) / 2.0);
+        c.rrect(-2000.0, -2000.0, LW + 4000.0, LH + 4000.0, 0.0, Rgba(51, 33, 28, 110));
+        c.soft_shadow(x, y, w, h, 32.0, 26.0, 60);
+        c.rrect(x, y, w, h, 32.0, CARD);
+        let (t, d) = match self.screen {
+            Screen::Done => ("Закончить?", "MimiOS уже установлена. Флешку можно вынуть после выключения."),
+            Screen::Error => ("Выйти из установки?", "Она не закончена. Начать заново можно в любой момент, с этой же флешки."),
+            Screen::Repair => ("Выйти?", "Починить систему можно и в другой раз, с этой же флешки."),
+            _ => ("Выйти из установки?", "Систему я ещё не ставила. Вернуться можно в любой момент, с этой же флешки."),
+        };
+        c.text(&f.extrabold, 28.0, x + 44.0, y + 60.0, INK, t);
+        for (i, l) in c.wrap(&f.medium, 17.0, d, w - 88.0).iter().take(2).enumerate() { c.text(&f.medium, 17.0, x + 44.0, y + 94.0 + i as f32 * 25.0, INK, l); }
+        let (mut bx, by) = (x + 44.0, y + h - 78.0);
+        bx += self.button(c, bx, by, "Выключить", true, Act::PowerOff) + 12.0;
+        bx += self.button(c, bx, by, "Перезагрузить", false, Act::Reboot) + 12.0;
+        self.button(c, bx, by, "Остаться", false, Act::Stay);
+    }
+
+    /// для --shot
+    pub fn debug_bye(&mut self) { self.key(0x1B, false); }
+
+    fn draw_ask(&mut self, c: &mut Canvas) {
+        let (Some(ask), Some(row)) = (self.ask, self.sel_row()) else { self.ask = None; return };
+        self.hits.clear();
+        self.focusables.clear();
+        let f = self.fonts;
+        let (w, h) = (640.0, 300.0);
+        let (x, y) = ((LW - w) / 2.0, (LH - h) / 2.0);
+        c.rrect(-2000.0, -2000.0, LW + 4000.0, LH + 4000.0, 0.0, Rgba(51, 33, 28, 110));
+        c.soft_shadow(x, y, w, h, 32.0, 26.0, 60);
+        c.rrect(x, y, w, h, 32.0, CARD);
+        let name = match row {
+            Row::Part(d, p) => { let p = &self.disks[d].parts[p]; format!("{} · {}", p.title(), sys::size(p.len)) }
+            Row::Gap(_, _, len) => format!("Свободное место · {}", sys::size(len)),
+            Row::Head(_) => String::new(),
+        };
+        let di = self.target_of(row).map(|t| t.0).unwrap_or(0);
+        let kind = if let Row::Part(d, p) = row { Some(self.disks[d].parts[p].kind) } else { None };
+        let (t, sub, text, yes) = match ask {
+            Ask::Format => ("Форматировать раздел?", name, "Все файлы на этом разделе будут стёрты. Другие разделы не изменятся.".to_string(), "Форматировать"),
+            Ask::Delete if matches!(kind, Some(PKind::Efi)) => ("Удалить загрузчик?", name, "Без этого раздела не загрузится ни одна система на диске, пока не поставишь новую.".to_string(), "Удалить"),
+            Ask::Delete => ("Удалить раздел?", name, "Раздел и все файлы на нём исчезнут, место станет свободным. Другие разделы не изменятся.".to_string(), "Удалить"),
+            Ask::Clean => {
+                let d = &self.disks[di];
+                let list: Vec<String> = d.parts.iter().filter(|p| p.kind == PKind::Data).map(|p| p.title()).collect();
+                let what = if list.is_empty() { "Все разделы и файлы исчезнут.".to_string() } else { format!("Исчезнут все разделы и файлы: {}.", list.join(", ")) };
+                ("Очистить весь диск?", format!("Диск {} · {} · {}", d.num, d.model, sys::gib(d.size)), what, "Стереть всё")
+            }
+            Ask::Create => ("Новый раздел", name, String::new(), "Создать"),
+        };
+        c.text(&f.extrabold, 28.0, x + 44.0, y + 60.0, INK, t);
+        c.text(&f.semibold, 17.0, x + 44.0, y + 92.0, ACCENT, &sub.chars().take(60).collect::<String>());
+        if ask == Ask::Create {
+            let (fx, fy) = (x + 44.0, y + 118.0);
+            c.rrect(fx, fy, 170.0, 50.0, 14.0, Rgba::rgb(251, 246, 245));
+            c.rrect_stroke(fx, fy, 170.0, 50.0, 14.0, 2.0, ACCENT);
+            let tw = c.text(&f.semibold, 20.0, fx + 18.0, fy + 32.0, INK, &self.size);
+            if (self.start.elapsed().as_millis() / 530) % 2 == 0 { c.rrect(fx + 20.0 + tw, fy + 13.0, 2.0, 24.0, 1.0, ACCENT); }
+            c.text(&f.medium, 17.0, fx + 128.0, fy + 32.0, MUTED, "ГБ");
+            self.chip(c, fx + 186.0, fy + 6.0, "Всё место", false, Act::SizeAll);
+            let note = if self.msg.is_empty() { "Напиши размер цифрами. Остаток останется свободным." } else { self.msg.as_str() };
+            c.text(&f.medium, 15.0, fx, fy + 78.0, if self.msg.is_empty() { MUTED } else { DANGER }, note);
+        } else {
+            for (i, l) in c.wrap(&f.medium, 17.0, &text, w - 88.0).iter().take(4).enumerate() { c.text(&f.medium, 17.0, x + 44.0, y + 130.0 + i as f32 * 25.0, INK, l); }
+        }
+        let by = y + h - 78.0;
+        let bw = self.button(c, x + 44.0, by, yes, ask == Ask::Create, Act::AskYes);
+        self.button(c, x + 58.0 + bw, by, "Отмена", false, Act::AskNo);
     }
 
     fn draw_account(&mut self, c: &mut Canvas, y0: f32) {
@@ -1210,19 +1566,31 @@ impl App {
 
     fn draw_confirm(&mut self, c: &mut Canvas, y0: f32) {
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
-        if let Some(d) = self.sel_disk.and_then(|i| self.disks.get(i)).cloned() {
+        if let Some((row, (di, _))) = self.sel_row().and_then(|r| self.target_of(r).map(|t| (r, t))) {
+            let d = self.disks[di].clone();
             c.rrect(x, y0, w, 112.0, 16.0, DANGER_CHIP);
-            c.text(&self.fonts.bold, 18.0, x + 20.0, y0 + 34.0, INK, &format!("Диск {} · {} · {}", d.num, d.model, sys::gib(d.size)));
-            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 62.0, Rgba::rgb(150, 40, 60), "Все разделы и файлы на этом диске будут удалены.");
-            let fw = if sys::is_uefi() || self.mode != Mode::Pe { "UEFI, разметка GPT" } else { "BIOS, разметка MBR" };
+            let (head, what, me) = match row {
+                Row::Part(_, p) => (format!("{} · {}", d.parts[p].title(), sys::size(d.parts[p].len)), "Файлы на этом разделе будут стёрты.", Some(p)),
+                Row::Gap(_, _, len) => (format!("Свободное место · {}", sys::size(len)), "Здесь появится новый раздел.", None),
+                Row::Head(_) => return,
+            };
+            c.text(&self.fonts.bold, 18.0, x + 20.0, y0 + 34.0, INK, &format!("{head} · диск {}", d.num).chars().take(58).collect::<String>());
+            let keep: Vec<String> = d.parts.iter().enumerate().filter(|(i, p)| Some(*i) != me && p.kind == PKind::Data).map(|(_, p)| p.title().replace("  ", " ")).collect();
+            let keep = if keep.is_empty() { String::new() } else { format!(" Не трогаю: {}.", keep.join(", ")) };
+            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 62.0, Rgba::rgb(150, 40, 60), &format!("{what}{keep}").chars().take(76).collect::<String>());
+            let fw = if self.uefi() { "UEFI" } else { "BIOS" };
             c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 88.0, MUTED, &format!("Пользователь: {} · Компьютер: {} · {}", self.fields[0].trim(), self.fields[2].trim().to_uppercase(), fw));
+            if self.report.lock().unwrap().as_ref().is_some_and(|r| r.bad.contains(&d.num)) {
+                c.text(&self.fonts.bold, 15.0, x + 4.0, y0 + 164.0, DANGER, "Этот диск сообщает, что скоро откажет. Лучше выбрать другой");
+            }
             let n = self.apps.iter().filter(|a| **a).count();
             let progs = if n == 0 { "без доп. программ".to_string() } else { format!("программ: {n}") };
             c.text(&self.fonts.medium, 15.0, x + 4.0, y0 + 140.0, MUTED, &format!("После установки: {progs} · тема {} · аватар {}",
                 ["по времени суток", "светлая", "тёмная"][self.theme as usize], if self.avatar == 0 { "Astolfo" } else { "Mimi" }));
         }
         let y = CY1 - 86.0;
-        let w = self.button(c, CX0 + 48.0, y, "Стереть и установить", true, Act::Install);
+        let label = if matches!(self.sel_row(), Some(Row::Gap(..))) { "Установить" } else { "Стереть и установить" };
+        let w = self.button(c, CX0 + 48.0, y, label, true, Act::Install);
         self.button(c, CX0 + 48.0 + w + 14.0, y, "Назад", false, Act::Back);
     }
 

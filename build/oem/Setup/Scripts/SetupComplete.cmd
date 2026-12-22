@@ -9,6 +9,9 @@ echo [%date% %time%] start>>"%L%"
 >>"%L%" echo 7zip %errorlevel%
 del /f /q "%P%\firefox.exe" "%P%\7zip.exe"
 powercfg -h off
+rem задача, которая ставит обновления из Mimi Store
+start "" /wait "%WINDIR%\MimiOS\Mimi.exe" --admin update-setup
+>>"%L%" echo update-setup %errorlevel%
 rem ненужные фоновые задачи. Первая при выключенной синхронизации зависает и не даёт перезагрузиться
 for %%t in (
   "International\Synchronize Language Settings"

@@ -502,6 +502,7 @@ impl View for Dock {
                     super::wall_tick();
                     crate::look::tick();
                     if st.wMinute == 0 { crate::sys::update::background_check(); }
+                    crate::sys::update::tick(with(|s| s.fullscreen));
                     true
                 } else { false }
             }
@@ -589,6 +590,8 @@ impl View for Dock {
                 None
             }
             WM_SETTINGCHANGE => {
+                // программы, запущенные из дока и Пуска, получают наши переменные среды
+                if lp != 0 && unsafe { from_pwstr(lp as *const u16) } == "Environment" { fresh_env(); }
                 // смена темы Windows (например, из старых Параметров)
                 host::later(|| { crate::look::wallpaper_changed(); host::set_dark(theme_dark()); host::redraw_all(); });
                 None

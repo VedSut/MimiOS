@@ -1,8 +1,9 @@
-﻿# Выпуск обновления Mimi на GitHub: тег vX.Y.Z из apps\mimi\Cargo.toml, вложение Mimi.exe.
+﻿# Выпуск обновления Mimi на GitHub: тег vX.Y.Z из apps\mimi\Cargo.toml, вложения Mimi.exe (для версий до 1.2) и подписанный
+# пакет обновления, который ставит Mimi Store. Скрипт пакета: -UpdateScript путь.cmd, перезагрузка: -Reboot.
 # Образ и прочие файлы: -Files путь1,путь2 (каждый меньше 2 ГБ), текст выпуска: -NotesFile notes.md.
-# С вложениями выпуск сначала черновик и публикуется, когда всё загружено.
+# Выпуск сначала черновик и публикуется, когда всё загружено.
 # Токен берётся из Git Credential Manager (тот же вход, что для git push).
-param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @())
+param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
 $ErrorActionPreference = 'Stop'
 if ($NotesFile) { $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8) }
 foreach ($f in $Files) { if ((Get-Item $f).Length -ge 2GB) { throw "$f больше 2 ГБ: GitHub не примет" } }
@@ -10,6 +11,8 @@ $SRC = Split-Path $PSScriptRoot -Parent
 $exe = "$SRC\apps\mimi\target\release\Mimi.exe"
 $ver = (Select-String -Path "$SRC\apps\mimi\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $tag = "v$ver"
+& "$PSScriptRoot\13_update.ps1" -Script $UpdateScript -Reboot:$Reboot
+$pack = 'D:\MimiOS-build\out\update\MimiOS-update.zip', 'D:\MimiOS-build\out\update\MimiOS-update.sig'
 
 $cred = "protocol=https`nhost=github.com`n`n" | & git credential fill
 $token = ($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
@@ -21,7 +24,7 @@ $rel = $null
 try { $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$Repo/releases/tags/$tag" } catch { }
 if (-not $rel) {
   if (-not $Notes) { $Notes = "MimiOS $ver" }
-  $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $Notes; target_commitish = 'main'; draft = [bool]$Files.Count } | ConvertTo-Json
+  $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $Notes; target_commitish = 'main'; draft = $true } | ConvertTo-Json
   $rel = Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) "https://api.github.com/repos/$Repo/releases"
 }
 # curl передаёт файл потоком; токен идёт через stdin, а не в командной строке
@@ -35,7 +38,7 @@ function Send-Asset($path) {
   if ($got.size -ne (Get-Item $path).Length) { throw "$name загружен не полностью" }
   "$name -> $($got.size) байт, $($got.digest)"
 }
-foreach ($f in @($exe) + $Files) { Send-Asset $f }
+foreach ($f in @($exe) + $pack + $Files) { Send-Asset $f }
 if ($rel.draft) {
   $rel = Invoke-RestMethod -Method Patch -Headers $h -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' $rel.url
 }

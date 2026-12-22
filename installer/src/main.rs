@@ -6,8 +6,10 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod check;
 mod audio;
 mod gfx;
+mod parts;
 #[path = "../../apps/mimi/src/puppet.rs"]
 mod puppet;
 mod screens;
@@ -55,9 +57,9 @@ fn main() {
 
 fn shot(name: &str, out: &str, w: u32, h: u32) {
     let screen = match name {
-        "welcome" => Screen::Welcome, "drivers" => Screen::Drivers, "disk" => Screen::Disk,
+        "welcome" => Screen::Welcome, "drivers" => Screen::Drivers, "check" => Screen::Check, "disk" => Screen::Disk,
         "account" => Screen::Account, "apps" => Screen::Apps, "look" => Screen::Look, "confirm" => Screen::Confirm, "installing" => Screen::Installing,
-        "done" => Screen::Done, "repair" => Screen::Repair, "error" => Screen::Error, "post" => Screen::Post, _ => Screen::PostDone,
+        "done" => Screen::Done, "repair" => Screen::Repair, "error" => Screen::Error, "diskask" | "bye" => Screen::Disk, "post" => Screen::Post, _ => Screen::PostDone,
     };
     let mode = if matches!(screen, Screen::Post | Screen::PostDone) { Mode::FirstLogon } else { Mode::Demo };
     audio::MUTE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -65,6 +67,8 @@ fn shot(name: &str, out: &str, w: u32, h: u32) {
     a.sound = false;
     audio::stop();
     a.debug_goto(screen);
+    if name == "diskask" { a.debug_ask(); }
+    if name == "bye" { a.debug_bye(); }
     let mut c = Canvas::new(w, h);
     a.draw(&mut c);
     a.draw(&mut c);

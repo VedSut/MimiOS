@@ -85,6 +85,7 @@ pub fn open_admin(cmd: bool) -> bool { shell_open(&mimi_exe().to_string_lossy(),
 
 pub fn run(args: &[String]) {
     host::init_process();
+    fresh_env();
     let mut shell = Shell::Ps;
     let mut dir = String::new();
     let mut i = 0;

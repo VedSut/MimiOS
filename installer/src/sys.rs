@@ -38,6 +38,34 @@ pub fn is_winpe() -> bool {
     }
 }
 
+/// подразделы ключа HKLM
+pub fn reg_keys(path: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut v = Vec::new();
+    unsafe {
+        let mut k: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(path).as_ptr(), 0, KEY_READ, &mut k) != 0 { return v; }
+        for i in 0.. {
+            let mut b = [0u16; 256];
+            let mut n = b.len() as u32;
+            if RegEnumKeyExW(k, i, b.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 { break; }
+            v.push(String::from_utf16_lossy(&b[..n as usize]));
+        }
+        RegCloseKey(k);
+    }
+    v
+}
+
+/// список строк из значения HKLM
+pub fn reg_multi(path: &str, name: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut b = vec![0u16; 8192];
+    let mut n = (b.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), b.as_mut_ptr() as _, &mut n) };
+    if r != 0 { return Vec::new(); }
+    b[..n as usize / 2].split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
 pub fn is_uefi() -> bool {
     use windows_sys::Win32::System::SystemInformation::{GetFirmwareType, FIRMWARE_TYPE};
     let mut t: FIRMWARE_TYPE = 0;
@@ -83,6 +111,14 @@ pub struct Disk {
     pub size: u64,
     pub bus: &'static str,
     pub is_media: bool,
+    pub style: crate::parts::Style,
+    pub parts: Vec<crate::parts::Part>,
+    /// расширенные разделы MBR (сами логические диски лежат в parts)
+    pub ext: Vec<(u64, u64)>,
+    /// область, где могут лежать разделы
+    pub area: (u64, u64),
+    /// метка диска: GUID у GPT, подпись у MBR
+    pub id: [u8; 16],
 }
 
 #[repr(C)]
@@ -91,7 +127,7 @@ struct StoragePropertyQuery { property_id: u32, query_type: u32, extra: [u8; 4] 
 #[repr(C)]
 struct StorageDeviceNumber { device_type: u32, device_number: u32, partition_number: u32 }
 
-fn open_dev(path: &str) -> Option<*mut c_void> {
+pub fn open_dev(path: &str) -> Option<*mut c_void> {
     let p = wide(path);
     let h = unsafe {
         CreateFileW(p.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(),
@@ -100,7 +136,7 @@ fn open_dev(path: &str) -> Option<*mut c_void> {
     if h == INVALID_HANDLE_VALUE || h.is_null() { None } else { Some(h) }
 }
 
-fn ioctl(h: *mut c_void, code: u32, inp: &[u8], out: &mut [u8]) -> Option<u32> {
+pub fn ioctl(h: *mut c_void, code: u32, inp: &[u8], out: &mut [u8]) -> Option<u32> {
     let mut ret = 0u32;
     let ok = unsafe {
         DeviceIoControl(h, code, inp.as_ptr() as *const c_void, inp.len() as u32,
@@ -156,8 +192,9 @@ pub fn list_disks() -> Vec<Disk> {
         unsafe { CloseHandle(h) };
         if size < 8 * 1024 * 1024 * 1024 { continue; } // меньше 8 ГБ: картридеры и прочее
         if model.is_empty() { model = "Диск".into(); }
-        v.push(Disk { num: n, model, size, bus, is_media: Some(n) == media });
+        v.push(Disk { num: n, model, size, bus, is_media: Some(n) == media, style: Default::default(), parts: Vec::new(), ext: Vec::new(), area: (0, 0), id: [0; 16] });
     }
+    crate::parts::fill(&mut v);
     v
 }
 
@@ -180,14 +217,18 @@ pub struct Driver {
     pub load: LoadState,
 }
 
-fn inf_class(p: &Path) -> String {
+pub fn inf_text(p: &Path) -> String {
     let Ok(bytes) = std::fs::read(p) else { return String::new() };
-    let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
-    };
+    }
+}
+
+fn inf_class(p: &Path) -> String {
+    let text = inf_text(p);
     for line in text.lines().take(400) {
         let l = line.trim();
         let lower = l.to_ascii_lowercase();
@@ -313,7 +354,9 @@ pub struct Progress {
 pub type Shared = Arc<Mutex<Progress>>;
 
 pub struct Plan {
-    pub disk: u32,
+    pub target: crate::parts::Target,
+    /// диск, каким он был на экране подтверждения
+    pub disk: Disk,
     pub user: String,
     pub pass: String,
     pub pc: String,
@@ -361,26 +404,16 @@ fn install_demo(p: &Shared) -> Result<(), String> {
 
 fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     let uefi = is_uefi();
-    let (_, image) = find_media().ok_or("Не нашла установочный носитель (sources\\install.esd). Флешка на месте?")?;
+    let (media, image) = find_media().ok_or("Не нашла установочный носитель (sources\\install.esd). Флешка на месте?")?;
     let w = free_letter(&['W'], &[]);
     let s = free_letter(&['S'], &[w]);
-    log(p, &format!("uefi={uefi} disk={} image={} W={w} S={s}", plan.disk, image.display()));
+    log(p, &format!("uefi={uefi} target={:?} image={} W={w} S={s}", plan.target, image.display()));
 
     // 1. разметка
     set(p, 0, 1.0, STEPS[0]);
-    let script = if uefi {
-        format!("select disk {d}\nclean\nconvert gpt\ncreate partition efi size=260\nformat quick fs=fat32 label=\"System\"\nassign letter={s}\n\
-                 create partition msr size=16\ncreate partition primary\nformat quick fs=ntfs label=\"MimiOS\"\nassign letter={w}\nexit\n", d = plan.disk)
-    } else {
-        format!("select disk {d}\nclean\nconvert mbr\ncreate partition primary\nformat quick fs=ntfs label=\"MimiOS\"\nactive\nassign letter={w}\nexit\n", d = plan.disk)
-    };
-    let sp = std::env::temp_dir().join("mimios_diskpart.txt");
-    std::fs::write(&sp, script).map_err(|e| e.to_string())?;
-    let (code, out) = run_quiet("diskpart.exe", &["/s", sp.to_string_lossy().as_ref()]).map_err(|e| e.to_string())?;
+    let drivers = keep_drivers(plan)?;
+    let (out, boot) = crate::parts::prepare(&plan.target, &plan.disk, uefi, w, s)?;
     log(p, &out);
-    if code != 0 || !Path::new(&format!("{w}:\\")).exists() {
-        return Err(format!("Diskpart не смог разметить диск (код {code}).\n{}", last_lines(&out, 6)));
-    }
 
     // 2. образ
     set(p, 1, 5.0, STEPS[1]);
@@ -394,9 +427,9 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
 
     // 3. драйверы
     set(p, 2, 85.0, STEPS[2]);
-    let n = plan.drivers.len().max(1);
-    for (i, inf) in plan.drivers.iter().enumerate() {
-        set(p, 2, 85.0 + 7.0 * i as f32 / n as f32, &format!("{} ({}/{})", STEPS[2], i + 1, plan.drivers.len()));
+    let n = drivers.len().max(1);
+    for (i, inf) in drivers.iter().enumerate() {
+        set(p, 2, 85.0 + 7.0 * i as f32 / n as f32, &format!("{} ({}/{})", STEPS[2], i + 1, drivers.len()));
         let r = run_quiet("dism.exe", &["/English", &format!("/Image:{w}:\\"), "/Add-Driver", &format!("/Driver:{}", inf.display()), "/ForceUnsigned"]);
         if let Ok((c, o)) = r { log(p, &format!("driver {} -> {c}\n{}", inf.display(), last_lines(&o, 3))); }
     }
@@ -407,11 +440,19 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     let (code, out) = if uefi {
         run_quiet("bcdboot.exe", &[&win, "/s", &format!("{s}:"), "/f", "UEFI", "/l", "ru-RU"])
     } else {
-        run_quiet("bcdboot.exe", &[&win, "/s", &format!("{w}:"), "/f", "BIOS", "/l", "ru-RU"])
+        run_quiet("bcdboot.exe", &[&win, "/s", &format!("{boot}:"), "/f", "BIOS", "/l", "ru-RU"])
     }.map_err(|e| e.to_string())?;
     log(p, &out);
     if code != 0 {
         return Err(format!("Не получилось записать загрузчик (код {code}).\n{}", last_lines(&out, 4)));
+    }
+    if !uefi {
+        // код загрузки диска: там мог остаться загрузчик другой системы
+        let bs = format!("{media}:\\boot\\bootsect.exe");
+        match run_quiet(&bs, &["/nt60", &format!("{boot}:"), "/mbr", "/force"]) {
+            Ok((0, o)) => log(p, &o),
+            r => { log(p, &format!("bootsect: {r:?}")); return Err("Не получилось записать код загрузки на диск".into()); }
+        }
     }
     // логотип загрузки MimiOS (HackBGRT): только UEFI и только при выключенной Secure Boot
     if uefi {
@@ -447,10 +488,13 @@ fn bootlogo(esp: char, p: &Shared) {
     if !src.join("loader.efi").exists() { log(p, "bootlogo: no files"); return; }
     let dir = PathBuf::from(format!("{esp}:\\EFI\\HackBGRT"));
     let ms = PathBuf::from(format!("{esp}:\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
+    // копия от прошлой установки не годится: загрузчик только что записан заново
+    let mut kept = false;
     let r = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         for f in ["loader.efi", "config.txt", "splash.bmp"] { std::fs::copy(src.join(f), dir.join(f))?; }
         std::fs::copy(&ms, dir.join("bootmgfw-original.efi"))?;
+        kept = true;
         std::fs::copy(src.join("loader.efi"), &ms)?;
         Ok(())
     })();
@@ -459,13 +503,13 @@ fn bootlogo(esp: char, p: &Shared) {
         Err(e) => {
             // загрузчик Windows должен остаться рабочим в любом случае
             let orig = dir.join("bootmgfw-original.efi");
-            if orig.exists() { let _ = std::fs::copy(&orig, &ms); }
+            if kept { let _ = std::fs::copy(&orig, &ms); }
             log(p, &format!("bootlogo: failed {e}"));
         }
     }
 }
 
-fn last_lines(s: &str, n: usize) -> String {
+pub fn last_lines(s: &str, n: usize) -> String {
     let v: Vec<&str> = s.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.contains('%')).collect();
     v[v.len().saturating_sub(n)..].join("\n")
 }
@@ -685,7 +729,37 @@ pub fn find_installed(real: bool) -> Option<Installed> {
     None
 }
 
-fn dir_size(p: &Path) -> u64 {
+/// драйверы с раздела, который сейчас сотрётся, переносятся в память; остальные ставятся со своего места
+fn keep_drivers(plan: &Plan) -> Result<Vec<PathBuf>, String> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut out = Vec::new();
+    for inf in &plan.drivers {
+        let (Some(dir), Some(name)) = (inf.parent(), inf.file_name()) else { continue };
+        if !crate::parts::on_target(dir, &plan.target, &plan.disk) { out.push(inf.clone()); continue; }
+        if !moved.iter().any(|m| m.0 == dir) {
+            let to = PathBuf::from(format!("X:\\MimiOS\\kept\\{}", moved.len()));
+            if dir_size(dir) + (64 << 20) > crate::parts::free_space("X:\\") {
+                return Err("Папка Drivers лежит на разделе, который будет стёрт, и слишком большая, чтобы её сохранить. Перенеси её на флешку или сними галочки с драйверов. Диск не изменён".into());
+            }
+            copy_dir(dir, &to).map_err(|e| format!("Не получилось сохранить драйверы: {e}. Диск не изменён"))?;
+            moved.push((dir.to_path_buf(), to));
+        }
+        if let Some(m) = moved.iter().find(|m| m.0 == dir) { out.push(m.1.join(name)); }
+    }
+    Ok(out)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() { copy_dir(&e.path(), &to.join(e.file_name()))?; } else if t.is_file() { std::fs::copy(e.path(), to.join(e.file_name()))?; }
+    }
+    Ok(())
+}
+
+pub fn dir_size(p: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(p) else { return 0 };
     rd.flatten().map(|e| {
         let ft = e.file_type();
@@ -787,3 +861,6 @@ fn repair_real(inst: &Installed, job: RepairJob, st: &RepairShared) -> Result<St
         }
     }
 }
+
+/// размер с точностью, которой хватает и для служебных разделов
+pub fn size(b: u64) -> String { if b < 1 << 30 { format!("{} МБ", b >> 20) } else { gib(b) } }

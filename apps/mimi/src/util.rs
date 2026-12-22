@@ -250,7 +250,38 @@ pub fn user_dirs() -> UserDirs {
     }
 }
 
-pub fn windir() -> PathBuf { PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())) }
+/// папка Windows. Не из переменной среды: её может подменить любая программа пользователя, а по этому пути работают и процессы с правами системы
+pub fn windir() -> PathBuf {
+    let mut b = [0u16; 260];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(b.as_mut_ptr(), 260) };
+    if n == 0 || n >= 260 { PathBuf::from(r"C:\Windows") } else { PathBuf::from(from_wide(&b)) }
+}
+
+/// Переменные среды сейчас, а не на момент запуска: программы для разработчиков дописывают себя в PATH,
+/// и видеть их надо сразу, без нового входа
+pub fn fresh_env() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    #[link(name = "userenv")] extern "system" { fn CreateEnvironmentBlock(e: *mut *mut u16, t: HANDLE, i: i32) -> i32; fn DestroyEnvironmentBlock(e: *const u16) -> i32; }
+    unsafe {
+        let mut t: HANDLE = std::ptr::null_mut();
+        // TOKEN_DUPLICATE | TOKEN_QUERY
+        if OpenProcessToken(GetCurrentProcess(), 0x000A, &mut t) == 0 { return; }
+        let mut env: *mut u16 = std::ptr::null_mut();
+        if CreateEnvironmentBlock(&mut env, t, 0) != 0 {
+            let mut p = env;
+            while *p != 0 {
+                let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                // имена вида «=C:» служебные
+                if let Some((k, v)) = s.split_once('=') { if !k.is_empty() { std::env::set_var(k, v); } }
+                p = p.add(n + 1);
+            }
+            DestroyEnvironmentBlock(env);
+        }
+        CloseHandle(t);
+    }
+}
 
 pub fn mimi_exe() -> PathBuf { std::env::current_exe().unwrap_or_else(|_| windir().join(r"MimiOS\Mimi.exe")) }
 
