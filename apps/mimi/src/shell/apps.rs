@@ -243,7 +243,13 @@ pub fn draw_icon(c: &mut Canvas, ld: &mut Loader, src: &IconSrc, name: &str, x: 
             // не меньше 60 dp: в доке значок увеличивается под курсором, и картинка не должна подменяться на ходу
             let px = ((s.max(60.0) * c.s) as u32).next_power_of_two().clamp(32, 256);
             match ld.get(path, px, false) {
-                Some(img) => c.image(&img, x, y, s, s, 1.0),
+                Some(img) => {
+                    // у программ разные поля вокруг рисунка: приводим видимую часть к размеру плиток Mimi
+                    let (cx, cy, part) = ld.content(path, px);
+                    let k = (0.88 / part).min(1.15);
+                    let d = s * k;
+                    c.image(&img, x + s / 2.0 - d * cx, y + s / 2.0 - d * cy, d, d, 1.0)
+                }
                 None => {
                     c.rrect(x + s * 0.1, y + s * 0.1, s * 0.8, s * 0.8, s * 0.24, p.chip);
                     let ch: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();

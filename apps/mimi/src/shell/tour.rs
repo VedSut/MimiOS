@@ -95,6 +95,7 @@ fn spot_rect(sp: Spot, hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
             let mut r: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetWindowRect(p, &mut r); }
             // окно питомца выше самой Mimi (место под реплику): подсвечиваем нижние две трети
+            r.bottom -= (r.bottom - r.top) * 18 / 100;
             r.top += (r.bottom - r.top) / 3;
             r
         }

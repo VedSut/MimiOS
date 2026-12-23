@@ -75,6 +75,9 @@ Step 'registry'
 & reg.exe load HKLM\zSYS  "$W\System32\config\SYSTEM"   | Out-Null
 & reg.exe load HKLM\zSOFT "$W\System32\config\SOFTWARE" | Out-Null
 & reg.exe load HKLM\zDEF  "$M\Users\Default\NTUSER.DAT" | Out-Null
+# без кустов реестра образ вышел бы без служб и настроек. В контейнере приложения (сессия Claude) reg load не работает:
+# запускать через планировщик
+foreach ($h in 'zSYS', 'zSOFT', 'zDEF') { & reg.exe query "HKLM\$h" 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw "реестр образа не подключился: $h" } }
 try {
   $SW = 'HKLM\zSOFT'
   $D = 'HKLM\zDEF'
@@ -140,6 +143,10 @@ try {
   # «Служба управления радио»: без неё не работают переключатели Wi-Fi и Bluetooth.
   # Ранняя версия 05_stage1 выключила её в образе, поэтому запуск вручную возвращаем явно
   ForceSet 'HKLM\zSYS\ControlSet001\Services\RmSvc' Start dword 3
+
+  # Платформа уведомлений Windows: без неё NVIDIA App не работает («Платформа уведомлений недоступна»).
+  # Ранняя версия 05_stage1 выключила её в образе, поэтому автозапуск возвращаем явно
+  foreach ($svc in 'WpnService', 'WpnUserService') { ForceSet "HKLM\zSYS\ControlSet001\Services\$svc" Start dword 2 }
 
   # курсоры-лапки по умолчанию (выключаются в Mimi Settings → Оформление)
   $cur = "$D\Control Panel\Cursors"

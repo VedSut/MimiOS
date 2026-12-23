@@ -328,6 +328,16 @@ pub fn primary_monitor() -> RECT {
 
 /// открыть файл/ссылку/программу через оболочку; verb: None = по умолчанию
 pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool {
+    // оболочка работает с высшими правами, но программам их не передаёт: те запускает Проводник
+    if verb != Some("runas") && is_admin() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
+        if crate::sys::desktop::explorer_open(target, args, verb, dir) { return true; }
+        if target.to_lowercase().ends_with(".exe") {
+            if let Some(h) = spawn_user(target, args.unwrap_or(""), dir, true) { unsafe { CloseHandle(h); } return true; }
+        }
+        log(&format!("open without rights failed: {target}"));
+        return false;
+    }
     unsafe {
         let t = wide(target);
         let a = args.map(wide);
@@ -407,8 +417,72 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
     std::process::Command::new(exe).args(args).creation_flags(0x0000_0008 | 0x0000_0200).spawn().is_ok()
 }
 
-/// запустить ещё одно приложение MimiOS
-pub fn spawn_mimi(args: &[&str]) -> bool { spawn_detached(&mimi_exe(), args) }
+/// запустить ещё одно приложение MimiOS. Настройки, магазин и монитор получают права оболочки и ничего не спрашивают;
+/// Файлы и Терминал — обычные: из них запускают чужие программы и команды
+pub fn spawn_mimi(args: &[&str]) -> bool {
+    if matches!(args.first(), Some(&"--files" | &"--terminal")) && is_admin() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
+        let line = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+        return match spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { Some(h) => { unsafe { CloseHandle(h); } true } None => false };
+    }
+    spawn_detached(&mimi_exe(), args)
+}
+
+/// параметр командной строки по правилам Windows
+pub fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '"']) { return a.to_string(); }
+    let mut o = String::from("\"");
+    let mut back = 0;
+    for c in a.chars() {
+        match c {
+            '\\' => { back += 1; continue; }
+            '"' => { o.push_str(&"\\".repeat(back * 2 + 1)); }
+            _ => o.push_str(&"\\".repeat(back)),
+        }
+        back = 0;
+        o.push(c);
+    }
+    o.push_str(&"\\".repeat(back * 2));
+    o.push('"');
+    o
+}
+
+/// запустить с обычными правами из процесса с высшими: родителем становится Проводник, права берутся у него
+pub fn spawn_user(exe: &str, args: &str, dir: Option<&str>, window: bool) -> Option<HANDLE> {
+    use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+        if pid == 0 { return None; }
+        let parent = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
+        if parent.is_null() { return None; }
+        let mut size = 0usize;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        let mut buf = vec![0usize; size / std::mem::size_of::<usize>() + 1];
+        let list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        let mut out = None;
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) != 0 {
+            if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, &parent as *const HANDLE as _, std::mem::size_of::<HANDLE>(), std::ptr::null_mut(), std::ptr::null()) != 0 {
+                let mut si: STARTUPINFOEXW = std::mem::zeroed();
+                si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+                si.lpAttributeList = list;
+                let mut cmd = wide(&format!("\"{exe}\" {args}"));
+                let d = dir.map(wide);
+                let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+                let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP | if window { 0 } else { CREATE_NO_WINDOW };
+                if CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, flags, std::ptr::null(),
+                                  d.as_ref().map(|d| d.as_ptr()).unwrap_or(std::ptr::null()), &si.StartupInfo, &mut pi) != 0 {
+                    CloseHandle(pi.hThread);
+                    out = Some(pi.hProcess);
+                }
+            }
+            DeleteProcThreadAttributeList(list);
+        }
+        CloseHandle(parent);
+        out
+    }
+}
 
 // ------------------------------------------------------------------ буфер обмена
 
@@ -664,5 +738,15 @@ pub fn shell_cmd(cmd: &str) -> bool {
         let c = Cds { data: crate::shell::COPYDATA_CMD, len: (s.len() * 2) as u32, ptr: s.as_ptr() };
         let mut r = 0usize;
         SendMessageTimeoutW(dock, WM_COPYDATA, 0, &c as *const Cds as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    #[test]
+    fn arguments_survive() {
+        for (a, q) in [("--files", "--files"), (r"C:\Мои файлы", r#""C:\Мои файлы""#), (r"D:\a b\", r#""D:\a b\\""#), ("", "\"\""), (r#"a"b"#, r#""a\"b""#)] {
+            assert_eq!(super::quote_arg(a), q);
+        }
     }
 }

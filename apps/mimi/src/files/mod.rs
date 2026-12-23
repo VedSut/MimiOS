@@ -314,7 +314,7 @@ impl Files {
             }
         }
         let dir = e.path.parent().map(|p| p.to_string_lossy().to_string());
-        if !shell_open(&e.path.to_string_lossy(), None, None, dir.as_deref()) { fs::open_with(&e.path); }
+        open_away(e.path, dir);
     }
 
     fn open_selected(&mut self) {
@@ -830,7 +830,7 @@ impl Files {
                 ui.c.text_right(F::Medium, 12.5, lx + iw - 4.0, cy + 25.0, p.muted, &fmt_filetime(e.mtime));
                 if ui.clicked(lx - 6.0, cy, iw + 12.0, 40.0) {
                     let dir = e.path.parent().map(|x| x.to_string_lossy().to_string());
-                    shell_open(&e.path.to_string_lossy(), None, None, dir.as_deref());
+                    open_away(e.path.clone(), dir);
                 }
                 cy += 42.0;
             }
@@ -1202,6 +1202,26 @@ impl Files {
             ui.c.text_right(F::Semi, 12.5, x + w - 22.0, y + 23.0, p.muted, &format!("{} свободно {}", d.root.to_string_lossy().trim_end_matches('\\'), fmt_size(d.free)));
         }
     }
+}
+
+fn archiver(path: &std::path::Path) -> Option<String> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "7z" | "zip" | "rar" | "tar" | "gz" | "xz" | "bz2" | "cab") { return None; }
+    let dir = ["Path64", "Path"].iter().find_map(|v| reg_str(HKLM, r"SOFTWARE\7-Zip", v)).unwrap_or_else(|| r"C:\Program Files\7-Zip".into());
+    let z = PathBuf::from(dir).join("7zFM.exe");
+    z.is_file().then(|| z.to_string_lossy().to_string())
+}
+
+/// открыть файл в стороне: пока Windows запускает программу, окно не ждёт и не теряет щелчки
+fn open_away(path: PathBuf, dir: Option<String>) {
+    std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+        // у архивов в MimiOS свой значок, а программы к ним не привязано: открываем в 7-Zip, если он есть
+        let done = shell_open(&path.to_string_lossy(), None, None, dir.as_deref())
+            || archiver(&path).is_some_and(|z| shell_open(&z, Some(&quote_arg(&path.to_string_lossy())), None, dir.as_deref()));
+        if !done { fs::open_with(&path); }
+        windows::Win32::System::Ole::OleUninitialize();
+    });
 }
 
 impl View for Files {

@@ -6,6 +6,9 @@
 # Токен берётся из Git Credential Manager (тот же вход, что для git push).
 param([string]$Repo = 'VedSut/MimiOS-src', [string]$UpdateRepo = 'VedSut/MimiOS', [string]$UpdateNotesFile = '', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
 $ErrorActionPreference = 'Stop'
+# без метки BOM: с ней git и curl не понимают то, что им подают на вход
+$OutputEncoding = New-Object Text.UTF8Encoding $false
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 if ($NotesFile) { $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8) }
 $UpdateNotes = ''
 if ($UpdateNotesFile) { $UpdateNotes = [IO.File]::ReadAllText((Resolve-Path $UpdateNotesFile), [Text.Encoding]::UTF8) }
@@ -49,5 +52,5 @@ function Publish-Release($repo, $text, $list) {
   "$tag -> $($rel.html_url)"
 }
 # закрытый — первым: обновление появляется у людей, только когда всё остальное уже загружено
-Publish-Release $Repo $Notes (@($exe) + $pack + $Files)
+if ($Repo) { Publish-Release $Repo $Notes (@($exe) + $pack + $Files) }  # -Repo "" — только обновление, без закрытого выпуска
 if ($UpdateRepo) { Publish-Release $UpdateRepo $UpdateNotes $pack }

@@ -205,6 +205,7 @@ pub struct App {
     djob: Arc<Mutex<DiskJob>>,
     /// драйвер видеокарты для второго экрана: идёт загрузка, чем кончилась
     video: Arc<Mutex<(bool, Option<String>)>>,
+    video_auto: bool,
     fields: [String; 3],
     field: usize,
     msg: String,
@@ -265,6 +266,7 @@ impl App {
             size: String::new(),
             djob: Default::default(),
             video: Default::default(),
+            video_auto: false,
             fields: [String::new(), String::new(), "MIMI-PC".into()],
             field: 0,
             msg: String::new(),
@@ -312,7 +314,7 @@ impl App {
     pub fn debug_goto(&mut self, s: Screen) {
         self.fields = ["Yax".into(), "secret".into(), "MIMI-PC".into()];
         self.drivers_scanned = true;
-        let mk = |n: &str, c: &str, st: LoadState| Driver { inf: PathBuf::from(n), name: n.into(), class: c.into(), checked: true, load: st };
+        let mk = |n: &str, c: &str, st: LoadState| Driver { inf: PathBuf::from(n), name: n.into(), class: c.into(), checked: true, load: st, missing: Vec::new() };
         self.drivers = vec![
             mk("IntelRST / iaStorVD.inf", "SCSIAdapter", LoadState::Loaded),
             mk("Realtek LAN / rt640x64.inf", "Net", LoadState::Loaded),
@@ -321,6 +323,7 @@ impl App {
             mk("Intel Wi-Fi / Netwtw10.inf", "Net", LoadState::Failed),
         ];
         self.drivers[3].checked = false;
+        self.drivers[2].missing = vec!["NvTelemetry64.dll".into()];
         self.enter(s);
         self.disks = parts::sample();
         self.sel = Some((0, self.disks[0].parts[2].start));
@@ -390,6 +393,9 @@ impl App {
         }
         if self.sound { crate::audio::play(line(s).key); }
     }
+
+    /// для --shot: установка прошла, но драйвер не встал
+    pub fn debug_failed(&mut self) { self.prog.lock().unwrap().failed = vec!["NVIDIA GeForce RTX 2070: нет файла NvTelemetry64.dll".into()]; }
 
     /// для --shot: окно вопроса
     pub fn debug_ask(&mut self) { self.sel = parts::gaps(&self.disks[1]).first().map(|g| (1, g.0)); self.act(Act::PCreate); }
@@ -492,26 +498,32 @@ impl App {
     }
 
     /// второй экран часто подключён к видеокарте, для которой в среде установки нет драйвера: пробуем взять его из папки Drivers
+    /// один экран при запуске: второй может ждать драйвера, поэтому пробуем сами, без кнопки.
+    /// Если в прошлый раз компьютер на этом завис, осталась метка, и сами больше не пробуем.
+    fn auto_screens(&mut self) {
+        self.video_auto = true;
+        if self.mode != Mode::Pe || self.mons.len() != 1 { return; }
+        self.video.lock().unwrap().0 = true;
+        let v = self.video.clone();
+        std::thread::spawn(move || {
+            let infs: Vec<(PathBuf, bool)> = sys::scan_driver_roots().iter()
+                .filter(|d| d.class.eq_ignore_ascii_case("display") && !crate::slim::hung(&d.inf))
+                .map(|d| (d.inf.clone(), !d.missing.is_empty())).collect();
+            let m = if infs.is_empty() { None } else { Some(load_video(infs)) };
+            *v.lock().unwrap() = (false, m);
+        });
+    }
+
     fn find_screens(&mut self) {
         if self.mode != Mode::Pe || self.mons.len() > 1 { self.panel_msg = "Экраны обновлены".into(); self.screen_cmd = Some(Cmd::Find); return; }
-        if self.video.lock().unwrap().0 { return; }
+        if self.video.lock().unwrap().0 { self.panel_msg = "Пробую драйвер видеокарты…".into(); return; }
         if !self.drivers_scanned { self.drivers = sys::scan_driver_roots(); self.drivers_scanned = true; self.load_in_pe(); }
-        let infs: Vec<PathBuf> = self.drivers.iter().filter(|d| d.class.eq_ignore_ascii_case("display")).map(|d| d.inf.clone()).collect();
+        let infs: Vec<(PathBuf, bool)> = self.drivers.iter().filter(|d| d.class.eq_ignore_ascii_case("display")).map(|d| (d.inf.clone(), !d.missing.is_empty())).collect();
         if infs.is_empty() { self.panel_msg = "Нет драйвера видеокарты в папке Drivers".into(); self.screen_cmd = Some(Cmd::Find); return; }
         self.panel_msg = "Пробую драйвер видеокарты…".into();
         self.video.lock().unwrap().0 = true;
         let v = self.video.clone();
-        std::thread::spawn(move || {
-            let (mut ok, mut big) = (false, false);
-            for inf in infs {
-                let need = inf.parent().map(sys::dir_size).unwrap_or(0);
-                if need + (64 << 20) > parts::free_space("X:\\") { big = true; continue; }
-                ok |= sys::drvload(&inf);
-            }
-            if ok { std::thread::sleep(std::time::Duration::from_secs(4)); }
-            let m = if ok { "Драйвер загружен, экраны обновлены" } else if big { "Драйвер видеокарты слишком большой для установщика" } else { "Драйвер видеокарты не подошёл" };
-            *v.lock().unwrap() = (false, Some(m.into()));
-        });
+        std::thread::spawn(move || { let m = load_video(infs); *v.lock().unwrap() = (false, Some(m)); });
     }
 
     /// драйверы контроллеров дисков и сети нужны уже в среде установки
@@ -857,6 +869,7 @@ impl App {
         }
         let done = self.djob.lock().unwrap().done.take();
         if let Some(r) = done { self.refresh_disks(); self.msg = r.err().map(|e| e.lines().next().unwrap_or("").to_string()).unwrap_or_default(); }
+        if !self.video_auto && !self.mons.is_empty() { self.auto_screens(); }
         let video = self.video.lock().unwrap().1.take();
         if let Some(m) = video { self.panel_msg = m; self.screen_cmd = Some(Cmd::Find); }
         let p = self.prog.lock().unwrap().clone();
@@ -865,7 +878,8 @@ impl App {
             Screen::Installing if p.done => self.enter(Screen::Done),
             Screen::Post if p.done => self.enter(Screen::PostDone),
             Screen::Done => {
-                if self.done_at.map(|t| t.elapsed().as_secs() >= 15).unwrap_or(false) { self.reboot(); }
+                // о невставших драйверах надо успеть прочитать: сами не перезагружаемся
+                if p.failed.is_empty() && self.done_at.map(|t| t.elapsed().as_secs() >= 15).unwrap_or(false) { self.reboot(); }
             }
             Screen::PostDone => {
                 if self.done_at.map(|t| t.elapsed().as_secs() >= 25).unwrap_or(false) { self.quit = true; }
@@ -1003,7 +1017,7 @@ impl App {
             Screen::Look => self.draw_look(c, body_y),
             Screen::Confirm => self.draw_confirm(c, body_y),
             Screen::Installing | Screen::Post => self.draw_progress(c, body_y),
-            Screen::Done | Screen::PostDone => self.draw_done(c),
+            Screen::Done | Screen::PostDone => self.draw_done(c, body_y),
             Screen::Error => self.draw_error(c, body_y),
         }
 
@@ -1216,6 +1230,8 @@ impl App {
                     LoadState::Failed => ("не подошёл", DANGER),
                     _ => ("", MUTED),
                 };
+                let lost = sys::missing_text(&d.missing);
+                let (st, col) = if lost.is_empty() { (st, col) } else { (lost.as_str(), DANGER) };
                 let cls = if d.class.is_empty() { "?" } else { d.class.as_str() };
                 let tag = if st.is_empty() { cls.to_string() } else { format!("{cls} · {st}") };
                 let tw = c.text_width(&f.medium, 14.0, &tag);
@@ -1616,12 +1632,23 @@ impl App {
         }
     }
 
-    fn draw_done(&mut self, c: &mut Canvas) {
+    fn draw_done(&mut self, c: &mut Canvas, y0: f32) {
         let left = self.done_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let y = CY1 - 86.0;
         if self.screen == Screen::Done {
-            let s = 15u64.saturating_sub(left);
-            self.button(c, CX0 + 48.0, y, &format!("Перезагрузить сейчас ({s})"), true, Act::Reboot);
+            let failed = self.prog.lock().unwrap().failed.clone();
+            let label = if failed.is_empty() { format!("Перезагрузить сейчас ({})", 15u64.saturating_sub(left)) } else { "Перезагрузить".to_string() };
+            if !failed.is_empty() {
+                let f = self.fonts;
+                let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
+                c.rrect(x, y0, w, 150.0, 16.0, DANGER_CHIP);
+                c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, "Эти драйверы не установились, их нужно поставить заново:");
+                let lines = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0);
+                for (i, l) in lines.iter().take(5).enumerate() {
+                    c.text(&f.medium, 14.0, x + 20.0, y0 + 54.0 + i as f32 * 19.0, Rgba::rgb(120, 30, 50), l);
+                }
+            }
+            self.button(c, CX0 + 48.0, y, &label, true, Act::Reboot);
         } else {
             self.button(c, CX0 + 48.0, y, "Поехали!", true, Act::Close);
         }
@@ -1639,4 +1666,36 @@ impl App {
         let w2 = self.button(c, CX0 + 48.0 + w1 + 14.0, y, "Командная строка", false, Act::Cmd);
         self.button(c, CX0 + 48.0 + w1 + w2 + 28.0, y, "Перезагрузить", false, Act::Reboot);
     }
+}
+
+/// загрузить драйверы видеокарты и дождаться второго экрана; ответ — что сказать человеку
+fn load_video(infs: Vec<(PathBuf, bool)>) -> String {
+    use crate::slim::{self, Fail};
+    let (mut ok, mut big, mut broken) = (false, false, false);
+    let dirs: Vec<PathBuf> = infs.iter().map(|i| i.0.clone()).collect();
+    for d in &dirs { slim::mark(d, true); }
+    for (inf, lost) in infs {
+        let need = inf.parent().map(sys::dir_size).unwrap_or(0);
+        // небольшой драйвер загружаем целиком, большой — только то, без чего экран не загорится
+        if !lost && need * 2 + (64 << 20) < parts::free_space("X:\\") && sys::drvload(&inf) { ok = true; continue; }
+        match slim::load(&inf) {
+            Ok(()) => ok = true,
+            Err(Fail::Big) => big = true,
+            Err(Fail::Broken) => broken = true,
+            Err(Fail::Rejected) => {}
+        }
+    }
+    // видеокарта просыпается не сразу: ждём экран до 20 секунд
+    let mut many = false;
+    if ok {
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            crate::screens::extend();
+            many = crate::screens::list().len() > 1;
+            if many { break; }
+        }
+        slim::note(&format!("screens after driver: {}", crate::screens::list().len()));
+    }
+    for d in &dirs { slim::mark(d, false); }
+    if many { "Второй экран найден" } else if ok { "Драйвер загружен, второго экрана не видно" } else if broken { "Драйвер видеокарты неполный" } else if big { "Экран включится после установки" } else { "Драйвер видеокарты не подошёл" }.into()
 }

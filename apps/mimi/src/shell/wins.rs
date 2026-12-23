@@ -114,3 +114,29 @@ pub fn class_name(h: isize) -> String { class_of(h as HWND) }
 pub fn title(h: isize) -> String { title_of(h as HWND) }
 #[allow(dead_code)]
 pub fn wtext(b: &[u16]) -> String { from_wide(b) }
+
+// ------------------------------------------------------------------ значки для Alt+Tab и Win+Tab
+
+use crate::gfx::Img;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+thread_local! { static ICONS: RefCell<HashMap<isize, Rc<Img>>> = RefCell::new(HashMap::new()); }
+static FOUND: std::sync::Mutex<Vec<(isize, crate::icons::Raw)>> = std::sync::Mutex::new(Vec::new());
+
+/// Значок даёт сама программа и может отвечать долго, поэтому спрашиваем в стороне: окно card их не ждёт
+pub fn ask_icons(wins: Vec<isize>, card: HWND) {
+    ICONS.with(|i| i.borrow_mut().retain(|k, _| wins.contains(k)));
+    let h = card as isize;
+    std::thread::spawn(move || {
+        for w in wins { if let Some(r) = window_icon(w) { if let Ok(mut f) = FOUND.lock() { f.push((w, r)); } } }
+        crate::host::redraw(h as HWND);
+    });
+}
+
+/// значок, если он уже известен
+pub fn icon_now(win: isize) -> Option<Rc<Img>> {
+    if let Ok(mut f) = FOUND.lock() { for (w, r) in f.drain(..) { if let Some(img) = crate::icons::raw_to_img(r) { ICONS.with(|i| i.borrow_mut().insert(w, Rc::new(img))); } } }
+    ICONS.with(|i| i.borrow().get(&win).cloned())
+}

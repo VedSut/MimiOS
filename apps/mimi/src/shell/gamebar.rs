@@ -1,10 +1,10 @@
-//! Игровая панель, Win+G: нагрузка, громкость, музыка и снимок экрана поверх игры.
-//! Закреплённая сворачивается в строку в углу экрана и не ловит мышь.
+//! Игровая панель, Win+G: FPS и нагрузка, громкость, музыка, снимок экрана, показатели и откаты поверх игры.
 
-use super::with;
+use super::{stats, with};
+use crate::replay;
 use crate::gfx::{Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
-use crate::sys::{audio, net, procs};
+use crate::sys::{audio, net};
 use crate::util::*;
 use crate::widgets::*;
 use std::cell::Cell;
@@ -13,16 +13,14 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const W: f32 = 620.0;
-const H: f32 = 268.0;
+const W: f32 = 860.0;
+const H: f32 = 366.0;
 const SH: f32 = 18.0;
-const MINI_W: f32 = 348.0;
-const MINI_H: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Off, Full, Mini }
+enum State { Off, Full }
 
-struct Bar { state: State, cpu: procs::CpuTotal, cpu_now: f32, mem: (u64, u64), net: (f64, f64), prev: Option<(u64, u64, f64)>, hist: [VecDeque<f32>; 3], vol: f32, muted: bool, back: isize }
+struct Bar { state: State, m: stats::Meter, net: (f64, f64), prev: Option<(u64, u64, f64)>, hist: [VecDeque<f32>; 5], vol: f32, muted: bool, back: isize, rec: replay::State }
 
 thread_local! { static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) }; }
 
@@ -34,13 +32,13 @@ fn with_b<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
     host::with_view(h, |v| f(unsafe { &mut *(v as *mut dyn View as *mut Bar) }))
 }
 
-/// Win+G: открыть, а если закреплена — раскрыть обратно, раскрытую — убрать
+/// Win+G: открыть или убрать
 pub fn toggle() {
     if !flag("GamePanel", true) { return; }
     if win().is_null() {
         let mut sp = Spec::layered("MimiGame");
         sp.noactivate = false;
-        let b = Bar { state: State::Off, cpu: procs::CpuTotal::new(), cpu_now: 0.0, mem: (0, 1), net: (0.0, 0.0), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0 };
+        let b = Bar { state: State::Off, m: stats::Meter::new(), net: (0.0, 0.0), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::Off };
         let h = host::create(sp, Box::new(b));
         WIN.with(|w| w.set(h));
     }
@@ -57,21 +55,13 @@ fn monitor_of_fg() -> RECT {
     }
 }
 
-fn click_through(on: bool) {
-    unsafe {
-        let h = win();
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let bits = (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
-        SetWindowLongPtrW(h, GWL_EXSTYLE, if on { ex | bits } else { ex & !bits });
-    }
-}
-
 fn open() {
     let h = win();
     let m = monitor_of_fg();
     let fg = unsafe { GetForegroundWindow() } as isize;
-    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
-    click_through(false);
+    stats::game();
+    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); b.rec = replay::state(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
+    stats::panel_open(true);
     let s = host::dpi_scale(h);
     let (w, hh) = ((W * s) as i32, (H * s) as i32);
     unsafe { SetWindowPos(h, HWND_TOPMOST, m.left + (m.right - m.left - w) / 2, m.top + (12.0 * s) as i32, w, hh, SWP_NOACTIVATE); }
@@ -85,25 +75,36 @@ fn close() {
     let back = with_b(|b| { b.state = State::Off; b.prev = None; b.back }).unwrap_or(0);
     host::kill_timer(h, 1);
     host::hide(h);
+    stats::panel_open(false);
     if back != 0 { unsafe { SetForegroundWindow(back as HWND); } }
 }
 
-fn pin() {
-    let h = win();
-    let back = with_b(|b| { b.state = State::Mini; b.back }).unwrap_or(0);
-    let m = monitor_of_fg();
-    let s = host::dpi_scale(h);
-    host::hide(h);
-    click_through(true);
-    unsafe { SetWindowPos(h, HWND_TOPMOST, m.left + (12.0 * s) as i32, m.top + (12.0 * s) as i32, (MINI_W * s) as i32, (MINI_H * s) as i32, SWP_NOACTIVATE); }
-    host::show(h, false);
-    if back != 0 { unsafe { SetForegroundWindow(back as HWND); } }
+fn settings() { close(); spawn_mimi(&["--settings", "games"]); }
+
+/// Win+Alt+G: сохранить последние минуты
+pub fn save_replay() {
+    let Some((h, _)) = stats::game() else { return };
+    if !flag("Replay", false) { stats::flash("Откаты выключены", "Включить их можно здесь: Win+G", false); return; }
+    if !replay::save(h) { replay::sync(); stats::flash("Запись ещё не началась", "Попробуй через пару секунд", false); }
+}
+
+/// ответ процесса записи: saved:путь, failed:почему, broken:
+pub fn replay_said(s: &str) {
+    let (k, v) = s.split_once(':').unwrap_or((s, ""));
+    match k {
+        "saved" => {
+            let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            stats::flash("Откат сохранён", &name, true);
+            super::notify::push("Откат сохранён", &name, &format!("open:{v}"), None);
+        }
+        "failed" => stats::flash("Откат не сохранился", v, false),
+        "broken" => super::notify::push("Откаты не записываются", "Видеокарта не смогла начать запись. Проверь, стоит ли её драйвер.", "settings:drivers", None),
+        _ => {}
+    }
 }
 
 fn shot() {
-    let h = win();
-    let was = with_b(|b| b.state).unwrap_or(State::Off);
-    if was != State::Mini { close(); } else { host::hide(h); }
+    close();
     // дать экрану перерисоваться без панели
     host::set_timer(with(|s| s.dock), 8, 180);
 }
@@ -113,13 +114,13 @@ pub fn shot_now() { super::snip::full_now(); }
 
 impl Bar {
     fn sample(&mut self) {
-        self.cpu_now = self.cpu.sample();
-        self.mem = procs::memory();
+        self.m.sample();
         let (rx, tx) = net::counters();
         let t = host::now();
         if let Some((a, b, pt)) = self.prev { let dt = (t - pt).max(0.3); self.net = (rx.saturating_sub(a) as f64 / dt, tx.saturating_sub(b) as f64 / dt); }
         self.prev = Some((rx, tx, t));
-        let v = [self.cpu_now, self.mem.0 as f32 / self.mem.1.max(1) as f32 * 100.0, (self.net.0 + self.net.1) as f32];
+        let n = self.m.now;
+        let v = [n.fps.map_or(0.0, |f| f.fps), n.gpu.load.unwrap_or(0.0), n.cpu, n.mem.0 as f32 / n.mem.1.max(1) as f32 * 100.0, (self.net.0 + self.net.1) as f32];
         for (h, v) in self.hist.iter_mut().zip(v) { h.push_back(v); while h.len() > 40 { h.pop_front(); } }
     }
 }
@@ -132,19 +133,7 @@ impl View for Bar {
         let p = base.on_cocoa();
         ui.p = p;
         let (bg, tray) = base.dock();
-        let gb = |b: u64| format!("{:.1}", b as f64 / 1073741824.0).replace('.', ",");
-        let mem_pc = self.mem.0 as f32 / self.mem.1.max(1) as f32 * 100.0;
-        if self.state == State::Mini {
-            ui.c.rrect(0.0, 0.0, ui.w, ui.h, 14.0, Rgba(bg.0, bg.1, bg.2, 215));
-            let mut x = 16.0;
-            for (k, v, w) in [("ЦП", format!("{:.0}%", self.cpu_now), 86.0), ("Память", format!("{mem_pc:.0}%"), 116.0), ("Сеть", crate::monitor::fmt_speed(self.net.0 + self.net.1), 130.0)] {
-                ui.c.text(F::Semi, 13.5, x, 25.0, p.muted, k);
-                let kw = ui.c.text_width(F::Semi, 13.5, k);
-                ui.c.text(F::Extra, 14.0, x + kw + 7.0, 25.0, p.ink, &v);
-                x += w;
-            }
-            return;
-        }
+        let n = self.m.now;
         let (w, h) = (ui.w - SH * 2.0, ui.h - SH * 2.0);
         ui.c.shadow(SH, SH, w, h, 26.0, 16.0, Rgba::rgb(24, 12, 8), 130);
         ui.c.rrect(SH, SH, w, h, 26.0, bg);
@@ -152,20 +141,29 @@ impl View for Bar {
         ui.c.image(&crate::art::get(crate::art::Pose::Head), x, y - 2.0, 34.0, 34.0, 1.0);
         ui.c.text(F::Extra, 17.0, x + 44.0, y + 21.0, p.ink, "Игровая панель");
         let mut bx = SH + w - 18.0;
-        for (t, i) in [("Закрыть", 2), ("Закрепить", 1), ("Снимок экрана", 0)] {
+        for (t, i) in [("Закрыть", 2), ("Настроить", 1), ("Снимок экрана", 0)] {
             let bw = ui.c.text_width(F::Bold, 13.5, t) + 28.0;
             bx -= bw;
-            if button(ui, bx, y - 2.0, bw, 36.0, t, if i == 0 { Btn::Primary } else { Btn::Soft }) { host::later(match i { 0 => shot, 1 => pin, _ => close }); }
+            if button(ui, bx, y - 2.0, bw, 36.0, t, if i == 0 { Btn::Primary } else { Btn::Soft }) { host::later(match i { 0 => shot, 1 => settings, _ => close }); }
             bx -= 8.0;
         }
-        // три плитки
         let gap = 10.0;
-        let tw = (w - 36.0 - gap * 2.0) / 3.0;
-        let (ty, th) = (y + 48.0, 96.0);
+        let tw = (w - 36.0 - gap * 4.0) / 5.0;
+        let (ty, th) = (y + 48.0, 112.0);
         let sp = crate::monitor::fmt_speed(self.net.0 + self.net.1);
         let (sv, su) = sp.split_once(' ').unwrap_or((&sp, ""));
-        let tiles = [("Процессор", format!("{:.0}", self.cpu_now), "%".to_string(), 100.0, p.glow), ("Память", gb(self.mem.0), format!("ГБ из {:.0}", self.mem.1 as f64 / 1073741824.0), 100.0, Rgba::rgb(222, 178, 152)), ("Сеть", sv.to_string(), su.to_string(), self.hist[2].iter().cloned().fold(65536.0, f32::max) * 1.15, Rgba::rgb(232, 184, 100))];
-        for (i, (n, v, u, mx, col)) in tiles.iter().enumerate() {
+        let peak = |h: &VecDeque<f32>, least: f32| h.iter().cloned().fold(least, f32::max) * 1.15;
+        let g = n.gpu;
+        let gsub = [g.temp.map(|t| format!("{t}°")), g.watts.map(|t| format!("{t:.0} Вт")), g.used.map(|t| format!("{} ГБ", stats::gb(t)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let blue = Rgba::rgb(170, 190, 250);
+        let tiles = [
+            ("FPS", n.fps.map_or("—".into(), |f| format!("{:.0}", f.fps)), String::new(), n.fps.map_or("Игра не открыта".into(), |f| format!("1 % низких: {:.0}", f.low)), peak(&self.hist[0], 60.0), p.glow),
+            ("Видеокарта", g.load.map_or("—".into(), |v| format!("{v:.0}")), "%".to_string(), gsub, 100.0, p.warn),
+            ("Процессор", format!("{:.0}", n.cpu), "%".to_string(), String::new(), 100.0, p.glow),
+            ("Память", stats::gb(n.mem.0), "ГБ".to_string(), format!("из {:.0} ГБ", n.mem.1 as f64 / 1073741824.0), 100.0, Rgba::rgb(222, 178, 140)),
+            ("Сеть", sv.to_string(), su.to_string(), String::new(), peak(&self.hist[4], 100_000.0), blue),
+        ];
+        for (i, (n, v, u, sub, mx, col)) in tiles.iter().enumerate() {
             let tx = x + i as f32 * (tw + gap);
             ui.c.rrect(tx, ty, tw, th, 18.0, tray);
             let s: Vec<f32> = self.hist[i].iter().cloned().collect();
@@ -182,10 +180,11 @@ impl View for Bar {
             ui.c.text(F::Extra, 26.0, tx + 15.0, ty + 52.0, p.ink, v);
             let vw = ui.c.text_width(F::Extra, 26.0, v);
             ui.c.text(F::Bold, 13.5, tx + 21.0 + vw, ty + 52.0, p.muted, u);
+            ui.c.text_fit(F::Semi, 12.5, tx + 16.0, ty + 71.0, tw - 24.0, p.muted, sub);
         }
         // громкость и музыка
         let ry = ty + th + 14.0;
-        let media = with(|s| s.media.clone());
+        let media = super::try_with(|s| s.media.clone()).flatten();
         let vw = if media.is_some() { 190.0 } else { w - 36.0 - 100.0 };
         let ic = if self.muted || self.vol < 0.01 { Ic::Mute } else { Ic::Speaker(if self.vol < 0.34 { 0 } else if self.vol < 0.67 { 1 } else { 2 }) };
         if icon_button(ui, x - 4.0, ry, 36.0, ic, p.ink) { self.muted = !self.muted; audio::set_mute(self.muted); }
@@ -200,6 +199,32 @@ impl View for Bar {
             let tx = x + 112.0 + vw;
             ui.c.text_fit(F::Bold, 13.5, tx, ry + 23.0, mx - tx - 10.0, p.ink, &m.title);
         }
+        // показатели поверх игры и откаты
+        let (cy, ch) = (ry + 50.0, 72.0);
+        let lw = 330.0;
+        ui.c.rrect(x, cy, lw, ch, 18.0, tray);
+        ui.c.text(F::Bold, 14.5, x + 18.0, cy + 31.0, p.ink, "Показатели поверх игры");
+        ui.c.text(F::Semi, 12.5, x + 18.0, cy + 51.0, p.muted, "Win+Alt+F");
+        if crate::widgets::toggle(ui, x + lw - 62.0, cy + 24.0, stats::on()) { host::later(stats::toggle); }
+        let (rx, rw) = (x + lw + gap, w - 36.0 - lw - gap);
+        ui.c.rrect(rx, cy, rw, ch, 18.0, tray);
+        let len = replay::TIMES.iter().find(|t| t.0 == replay::cfg().secs).map_or(String::new(), |t| t.1.to_string());
+        let sub = match self.rec {
+            replay::State::Off => format!("{len} до нажатия Win+Alt+G"),
+            replay::State::Starting => "Включаю запись…".into(),
+            replay::State::On => format!("Запись идёт · {len} · Win+Alt+G"),
+            replay::State::Waiting => "Жду, когда откроется игра".into(),
+            replay::State::Failed => "Записать не получается".into(),
+        };
+        ui.c.text(F::Bold, 14.5, rx + 18.0, cy + 31.0, p.ink, "Откаты");
+        ui.c.text_fit(F::Semi, 12.5, rx + 18.0, cy + 51.0, rw - 190.0, p.muted, &sub);
+        if self.rec == replay::State::On && button(ui, rx + rw - 172.0, cy + 18.0, 100.0, 36.0, "Сохранить", Btn::Primary) { host::later(|| { close(); save_replay(); }); }
+        let on = flag("Replay", false);
+        if crate::widgets::toggle(ui, rx + rw - 62.0, cy + 24.0, on) {
+            set_flag("Replay", !on);
+            self.rec = if on { replay::State::Off } else { replay::State::Starting };
+            host::later(|| { replay::sync(); stats::sync(); });
+        }
         if ui.hover(SH, SH, w, 40.0) { ui.cursor(Cursor::Arrow); }
         if ui.key(VK_ESCAPE) { host::later(close); }
     }
@@ -207,9 +232,25 @@ impl View for Bar {
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
         if id != 1 { return false; }
         self.sample();
+        self.rec = replay::state();
         if let Some((v, m)) = audio::get() { self.vol = v; self.muted = m; }
         true
     }
 
     fn message(&mut self, _hwnd: HWND, _msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// картинка для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shot() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On };
+        b.m.now = stats::Now { fps: Some(crate::sys::fps::Stat { fps: 144.0, low: 98.0, ms: 6.9 }), gpu: crate::sys::gpu::Gpu { load: Some(97.0), temp: Some(71), mhz: Some(1600), watts: Some(84.0), used: Some(5 << 30), total: Some(8 << 30) }, cpu: 38.0, mem: (11 << 30, 16 << 30) };
+        for (i, h) in b.hist.iter_mut().enumerate() { for k in 0..40 { h.push_back([140.0, 95.0, 38.0, 70.0, 1e6][i] * (0.85 + 0.15 * (k as f32 * 0.7).sin())); } }
+        host::snapshot(&mut b, W, H, 1.25, &format!("{dir}/gamebar.png"), true, None);
+    }
 }

@@ -49,7 +49,7 @@ pub fn volume(what: usize) {
         let s = host::dpi_scale(h);
         let m = crate::util::primary_monitor();
         let (w, hh) = (((W + PAD * 2.0) * s) as i32, ((H + PAD * 2.0) * s) as i32);
-        let up = (104.0 * s * super::dock::zoom()) as i32;
+        let up = super::dock::height() + (26.0 * s) as i32;
         unsafe { SetWindowPos(h, HWND_TOPMOST, m.left + (m.right - m.left - w) / 2, m.bottom - up - hh, w, hh, SWP_NOACTIVATE); }
         host::show(h, false);
     }

@@ -101,8 +101,7 @@ try {
   $off = @(
     # печать и сканеры
     'Spooler', 'PrintNotify', 'PrintWorkflowUserSvc', 'Fax', 'StiSvc',
-    # уведомления и центр уведомлений
-    'WpnService', 'WpnUserService',
+    # WpnService и WpnUserService не трогаем: без платформы уведомлений NVIDIA App не запускает свою фоновую часть
     # диагностика, отчёты, телеметрия
     'DPS', 'WdiServiceHost', 'WdiSystemHost', 'diagsvc', 'WerSvc', 'wercplsupport', 'TroubleshootingSvc',
     'dmwappushservice', 'TrkWks', 'DusmSvc',

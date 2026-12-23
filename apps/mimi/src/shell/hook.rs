@@ -28,6 +28,9 @@ pub static DESK_ON: AtomicBool = AtomicBool::new(true);
 pub static GAME_ON: AtomicBool = AtomicBool::new(true);
 pub const MSG_GAME: u32 = WM_APP + 29;
 pub const MSG_RUN: u32 = WM_APP + 31;
+/// Win+Alt+G — сохранить откат, Win+Alt+F — показатели поверх игры
+pub const MSG_REPLAY: u32 = WM_APP + 34;
+pub const MSG_STATS: u32 = WM_APP + 35;
 pub const MSG_OVERVIEW: u32 = WM_APP + 32;
 /// wParam: 0 — без звука, 1 — тише, 2 — громче
 pub const MSG_VOLUME: u32 = WM_APP + 33;
@@ -109,7 +112,10 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             OTHER.store(true, Ordering::Relaxed);
             let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
             if repeat && matches!(vk, 0x45 | 0x47 | 0x49 | 0x53 | 0x51 | 0x56 | 0x52 | VK_TAB) { return 1; }
+            let alt = k.flags & LLKHF_ALTDOWN != 0 || held(VK_MENU);
             match vk {
+                0x47 if alt => { post(MSG_REPLAY); return 1; }  // Win+Alt+G
+                0x46 if alt => { if !repeat { post(MSG_STATS); } return 1; } // Win+Alt+F
                 0x45 => { post(MSG_FILES); return 1; }      // E
                 0x49 => { post(MSG_SETTINGS); return 1; }   // I
                 0x47 if !shift && GAME_ON.load(Ordering::Relaxed) => { post(MSG_GAME); return 1; } // G

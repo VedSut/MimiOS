@@ -9,7 +9,9 @@ use crate::gfx::{Img, Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::util::*;
 use crate::widgets::{icon, Ic};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -22,7 +24,7 @@ const HEAD: f32 = 40.0;
 const GAP: f32 = 30.0;
 const FLY: f32 = 0.30;
 
-struct Item { win: isize, title: String, app: String, icon: Option<Img>, mimi: Option<super::apps::MimiApp>, th: isize, min: bool, real: R4, from: R4, to: R4, cur: R4, on: bool }
+struct Item { win: isize, title: String, app: String, icon: Option<Rc<Img>>, mimi: Option<super::apps::MimiApp>, th: isize, min: bool, real: R4, from: R4, to: R4, cur: R4, on: bool }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { Off, Open, Close }
@@ -33,18 +35,44 @@ pub struct Overview {
     holder: HWND,
     phase: Phase,
     at: f64,
-    /// когда открыли или начали закрывать: проявление фона
-    born: f64,
+    /// картинки ещё летят на места: ими занимается entering, фон и подписи уже нарисованы
+    flying: bool,
     q: String,
     go: Option<isize>,
     last_m: (f32, f32),
+    /// что нарисовано: если ничего не поменялось, экран не перерисовываем
+    sig: String,
+    busy: bool,
+    hand: bool,
 }
 
 thread_local! {
     static WND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
-    /// размытые обои: путь, размер экрана, готовая картинка
-    static BACK: RefCell<Option<(String, u32, u32, tiny_skia::Pixmap)>> = const { RefCell::new(None) };
 }
+
+struct Back { path: String, w: u32, h: u32, pm: tiny_skia::Pixmap }
+/// размытые обои: готовятся заранее и в стороне
+static BACK: Mutex<Option<Arc<Back>>> = Mutex::new(None);
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// приготовить фон, если обои или размер экрана сменились
+pub fn prepare(w: u32, h: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let file = crate::settings::current_wallpaper();
+    let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let path = format!("{file}|{stamp:?}");
+    if BACK.lock().map(|b| b.as_ref().is_some_and(|b| b.path == path && b.w == w && b.h == h)).unwrap_or(true) || BUSY.swap(true, SeqCst) { return; }
+    let hw = wnd() as isize;
+    std::thread::spawn(move || {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let b = Arc::new(Back { path, w, h, pm: backdrop(&file, w, h) });
+        if let Ok(mut g) = BACK.lock() { *g = Some(b); }
+        BUSY.store(false, SeqCst);
+        host::redraw(hw as HWND);
+    });
+}
+
+fn back_ready() -> bool { BACK.lock().map(|b| b.is_some()).unwrap_or(false) }
 
 fn wnd() -> HWND { WND.with(|c| c.get()) }
 
@@ -61,7 +89,7 @@ unsafe extern "system" fn holder_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 pub fn create() {
     let mut sp = Spec::layered("MimiOverview");
     sp.noactivate = false;
-    let h = host::create(sp, Box::new(Overview { items: Vec::new(), sel: 0, holder: std::ptr::null_mut(), phase: Phase::Off, at: 0.0, born: 0.0, q: String::new(), go: None, last_m: (-1.0, -1.0) }));
+    let h = host::create(sp, Box::new(Overview { items: Vec::new(), sel: 0, holder: std::ptr::null_mut(), phase: Phase::Off, at: 0.0, flying: false, q: String::new(), go: None, last_m: (-1.0, -1.0), sig: String::new(), busy: false, hand: false }));
     WND.with(|c| c.set(h));
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -75,16 +103,21 @@ pub fn create() {
         let holder = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT, cls.as_ptr(), cls.as_ptr(), WS_POPUP, 0, 0, 10, 10, h, std::ptr::null_mut(), hinst, std::ptr::null());
         with_o(|o| o.holder = holder);
     }
+    prepare_primary();
+}
+
+pub fn prepare_primary() {
+    if wnd().is_null() { return; }
+    let m = primary_monitor();
+    prepare((m.right - m.left) as u32, (m.bottom - m.top) as u32);
 }
 
 /// размытые и притушенные обои на весь экран
-fn backdrop(w: u32, h: u32) {
-    let path = crate::settings::current_wallpaper();
-    if BACK.with(|b| b.borrow().as_ref().map(|b| b.0 == path && b.1 == w && b.2 == h).unwrap_or(false)) { return; }
+fn backdrop(path: &str, w: u32, h: u32) -> tiny_skia::Pixmap {
     let base = [40.0f32, 26.0, 22.0];
     let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(tiny_skia::Color::from_rgba8(40, 26, 22, 255));
-    if let Some(r) = crate::icons::shell_image(&path, 256, true) {
+    if let Some(r) = crate::icons::shell_image(path, 256, true) {
         let (sw, sh) = (r.w as usize, r.h as usize);
         let mut px: Vec<[f32; 3]> = r.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
         // три прохода усреднения почти неотличимы от гауссова размытия
@@ -126,7 +159,7 @@ fn backdrop(w: u32, h: u32) {
             }
         }
     }
-    BACK.with(|b| *b.borrow_mut() = Some((path, w, h, pm)));
+    pm
 }
 
 fn area() -> RECT {
@@ -144,7 +177,7 @@ pub fn active() -> bool { with_o(|o| o.phase != Phase::Off).unwrap_or(false) }
 
 pub fn toggle() {
     match with_o(|o| o.phase) {
-        Some(Phase::Open) => { with_o(|o| o.leave(None)); host::redraw(wnd()); }
+        Some(Phase::Open) => { with_o(|o| o.leave(None)); }
         Some(Phase::Off) => open(),
         _ => {}
     }
@@ -157,7 +190,7 @@ fn open() {
     let h = wnd();
     let m = area();
     let (w, hh) = (m.right - m.left, m.bottom - m.top);
-    backdrop(w as u32, hh as u32);
+    prepare(w as u32, hh as u32);
     unsafe { SetWindowPos(h, HWND_TOPMOST, m.left, m.top, w, hh, SWP_NOACTIVATE | SWP_NOREDRAW); }
     let s = host::dpi_scale(h);
     let mut list = wins::list();
@@ -176,22 +209,25 @@ fn open() {
         let real = if w.minimized { ((m.right - m.left) as f32 / s / 2.0 - 180.0, (m.bottom - m.top) as f32 / s, 360.0, 230.0) }
                    else { ((r.left - m.left) as f32 / s, (r.top - m.top) as f32 / s, ((r.right - r.left) as f32 / s).max(60.0), ((r.bottom - r.top) as f32 / s).max(40.0)) };
         let app = std::path::Path::new(&w.exe).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        items.push(Item { win: w.hwnd, title: w.title.clone(), app, icon: wins::window_icon(w.hwnd).and_then(crate::icons::raw_to_img), mimi: super::apps::MimiApp::from_class(&w.class), th, min: w.minimized, real, from: real, to: real, cur: real, on: true });
+        items.push(Item { win: w.hwnd, title: w.title.clone(), app, icon: wins::icon_now(w.hwnd), mimi: super::apps::MimiApp::from_class(&w.class), th, min: w.minimized, real, from: real, to: real, cur: real, on: true });
     }
     items.reverse();
+    wins::ask_icons(items.iter().map(|i| i.win).collect(), h);
     with_o(|o| {
         o.items = items;
         o.sel = if n > 1 { 1 } else { 0 };
         o.phase = Phase::Open;
         o.at = host::now();
-        o.born = o.at;
+        o.flying = !host::reduced_motion();
         o.q.clear();
         o.go = None;
         o.last_m = (-1.0, -1.0);
+        o.sig.clear();
         o.layout(w as f32 / s, hh as f32 / s);
         o.thumbs(s);
     });
-    host::show(h, true);
+    // фон проявляет сама Windows, картинки двигает entering: полный кадр нужен один
+    host::show_enter(h, FLY, 0.0);
     unsafe { SetWindowPos(holder, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
     host::set_timer(h, 1, 300);
 }
@@ -261,8 +297,9 @@ impl Overview {
         if self.phase != Phase::Open { return; }
         self.phase = Phase::Close;
         self.at = host::now();
-        self.born = self.at;
+        self.flying = true;
         self.go = go;
+        host::later(|| host::fade_out(wnd(), FLY));
         // выбранное окно летит поверх остальных: порядок картинок — порядок их создания
         if let Some(it) = go.and_then(|w| self.items.iter_mut().find(|i| i.win == w)) {
             if it.th != 0 { unsafe { DwmUnregisterThumbnail(it.th); let mut th = 0isize; it.th = if DwmRegisterThumbnail(self.holder, it.win as HWND, &mut th) == 0 { th } else { 0 }; } }
@@ -310,29 +347,53 @@ impl Overview {
 }
 
 impl View for Overview {
-    fn dismiss(&mut self, hwnd: HWND) { self.leave(None); host::later(move || host::redraw(hwnd)); }
+    fn dismiss(&mut self, _hwnd: HWND) { self.leave(None); }
+
+    fn entering(&mut self, k: f32) {
+        for it in &mut self.items {
+            let l = |a: f32, b: f32| a + (b - a) * k;
+            it.cur = (l(it.from.0, it.to.0), l(it.from.1, it.to.1), l(it.from.2, it.to.2), l(it.from.3, it.to.3));
+        }
+        self.thumbs(host::dpi_scale(wnd()));
+        if k >= 1.0 { self.flying = false; }
+    }
+
+    fn left(&mut self) { host::later(hide); }
+
+    fn keeps(&self) -> bool { true }
 
     fn frame(&mut self, ui: &mut Ui) {
         if self.phase == Phase::Off { return; }
         let p = ui.p.on_cocoa();
         let s = ui.c.s;
-        let still = host::reduced_motion();
-        let t = if still { 1.0 } else { ((ui.now - self.at) as f32 / FLY).clamp(0.0, 1.0) };
-        let k = host::ease_out(t);
-        let b = if still { 1.0 } else { host::ease_out(((ui.now - self.born) as f32 / FLY).clamp(0.0, 1.0)) };
-        let shade = if self.phase == Phase::Close { 1.0 - b } else { b };
-        for it in &mut self.items {
-            let l = |a: f32, b: f32| a + (b - a) * k;
-            it.cur = (l(it.from.0, it.to.0), l(it.from.1, it.to.1), l(it.from.2, it.to.2), l(it.from.3, it.to.3));
+        for it in &mut self.items { if it.icon.is_none() { it.icon = wins::icon_now(it.win); } }
+        if !self.flying && self.phase == Phase::Open {
+            let t = if host::reduced_motion() { 1.0 } else { ((ui.now - self.at) as f32 / FLY).clamp(0.0, 1.0) };
+            let k = host::ease_out(t);
+            for it in &mut self.items {
+                let l = |a: f32, b: f32| a + (b - a) * k;
+                it.cur = (l(it.from.0, it.to.0), l(it.from.1, it.to.1), l(it.from.2, it.to.2), l(it.from.3, it.to.3));
+            }
+            self.thumbs(s);
+            if t < 1.0 { ui.animate(); }
         }
-        self.thumbs(s);
-        if t < 1.0 { ui.animate(); }
-        BACK.with(|b| if let Some((_, _, _, pm)) = b.borrow().as_ref() { if pm.data().len() == ui.c.pm.data().len() { ui.c.pm.data_mut().copy_from_slice(pm.data()); } });
-        if self.phase == Phase::Close {
-            ui.c.fade_shift(shade.max(0.004), 0.0);
-            if t >= 1.0 { host::later(hide); }
+        // мышь просто едет по картинке: рисовать весь экран заново незачем
+        let over = self.items.iter().position(|it| it.on && ui.hover(it.cur.0, it.cur.1 - HEAD, it.cur.2.max(120.0), it.cur.3 + HEAD));
+        let cross = over.is_some_and(|i| { let r = self.items[i].cur; ui.hover(r.0 + r.2 - 26.0, r.1 - 35.0, 26.0, 26.0) });
+        let sig = format!("{over:?} {cross} {} {} {} {} {}", self.sel, self.q, self.items.len(), self.items.iter().filter(|i| i.icon.is_some()).count(), back_ready());
+        let quiet = ui.inp.chars.is_empty() && ui.inp.keys.is_empty() && !ui.inp.pressed && !ui.inp.released && !ui.inp.rpressed;
+        let same = sig == self.sig && quiet && !self.busy && !ui.out.fresh && !ui.out.animate;
+        self.sig = sig;
+        if same {
+            ui.out.dirty = Some(Vec::new());
+            self.last_m = (ui.inp.mx, ui.inp.my);
+            if self.hand { ui.cursor(Cursor::Hand); }
             return;
         }
+        self.hand = over.is_some();
+        let back = BACK.lock().ok().and_then(|b| b.clone());
+        match back { Some(b) if b.pm.data().len() == ui.c.pm.data().len() => ui.c.pm.data_mut().copy_from_slice(b.pm.data()), _ => ui.c.clear(Rgba::rgb(40, 26, 22)) }
+        if self.phase == Phase::Close { return; }
         // поиск: просто печатают
         let mut dirty = false;
         for c in std::mem::take(&mut ui.inp.chars) { if !(c == ' ' && self.q.is_empty()) && self.q.chars().count() < 40 { self.q.push(c); dirty = true; } }
@@ -364,12 +425,12 @@ impl View for Overview {
             let it = &self.items[i];
             if !it.on { continue; }
             any = true;
-            let (x, y, w, h) = it.cur;
+            let (x, y, w, h) = if self.flying { it.to } else { it.cur };
             let hov = ui.hover(x, y - HEAD, w.max(120.0), h + HEAD);
             if hov && moved { self.sel = i; }
             let on = i == self.sel;
             let a = ui.anim(0x0F1E ^ i as u64, if on { 1.0 } else { 0.0 }, 0.05);
-            ui.c.shadow(x, y, w, h, 11.0, 22.0, Rgba::rgb(0, 0, 0), 110);
+            ui.c.shadow_around(x, y, w, h, 11.0, 22.0, Rgba::rgb(0, 0, 0), 110);
             if a > 0.01 { ui.c.rrect(x - 5.0, y - 5.0, w + 10.0, h + 10.0, 15.0, p.accent.a((255.0 * a) as u8)); }
             if it.th == 0 {
                 ui.c.rrect(x, y, w, h, 11.0, p.side_in);
@@ -413,7 +474,7 @@ impl View for Overview {
             self.at = ui.now;
             ui.animate();
         }
-        if shade < 1.0 { ui.c.fade_shift(shade.max(0.004), 0.0); }
+        self.busy = ui.out.animate;
     }
 
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
@@ -431,7 +492,7 @@ impl View for Overview {
         true
     }
 
-    fn activated(&mut self, hwnd: HWND, active: bool) {
-        if !active && self.phase == Phase::Open && host::now() - self.at > 0.4 { self.leave(None); host::later(move || host::redraw(hwnd)); }
+    fn activated(&mut self, _hwnd: HWND, active: bool) {
+        if !active && self.phase == Phase::Open && host::now() - self.at > 0.4 { self.leave(None); }
     }
 }

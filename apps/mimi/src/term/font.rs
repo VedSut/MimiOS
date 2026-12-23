@@ -54,6 +54,35 @@ fn cap(cw: i32, ch: i32, left: bool) -> Glyph {
     Glyph { w: cw, h: ch, ox: 0, oy: 0, cov }
 }
 
+/// Знаки-блоки (U+2580…U+259F) точно по клетке: из них собирают картинки, и щелей между соседями быть не должно.
+fn block(ch: char, cw: i32, h: i32) -> Option<Glyph> {
+    let n = ch as u32;
+    if !(0x2580..=0x259F).contains(&n) { return None; }
+    let mut cov = vec![0u8; (cw * h) as usize];
+    let mut put = |x0: i32, y0: i32, x1: i32, y1: i32, v: u8| for y in y0..y1 { for x in x0..x1 { cov[(y * cw + x) as usize] = v; } };
+    // доля клетки в восьмых
+    let part = |all: i32, k: i32| ((all * k) as f32 / 8.0).round() as i32;
+    let (mx, my) = (part(cw, 4), part(h, 4));
+    match n {
+        0x2580 => put(0, 0, cw, my, 255),
+        0x2581..=0x2588 => put(0, part(h, 0x2588 - n as i32), cw, h, 255),
+        0x2589..=0x258F => put(0, 0, part(cw, 0x2590 - n as i32).max(1), h, 255),
+        0x2590 => put(mx, 0, cw, h, 255),
+        0x2591..=0x2593 => put(0, 0, cw, h, [64, 128, 191][n as usize - 0x2591]),
+        0x2594 => put(0, 0, cw, part(h, 1).max(1), 255),
+        0x2595 => put(cw - part(cw, 1).max(1), 0, cw, h, 255),
+        _ => {
+            // четверти: слева сверху, справа сверху, слева снизу, справа снизу
+            let q = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][n as usize - 0x2596];
+            if q & 1 != 0 { put(0, 0, mx, my, 255); }
+            if q & 2 != 0 { put(mx, 0, cw, my, 255); }
+            if q & 4 != 0 { put(0, my, mx, h, 255); }
+            if q & 8 != 0 { put(mx, my, cw, h, 255); }
+        }
+    }
+    Some(Glyph { w: cw, h, ox: 0, oy: 0, cov })
+}
+
 pub fn fill(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, col: Rgba) {
     let (pw, ph) = (c.pw() as i32, c.ph() as i32);
     let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w).min(pw), (y + h).min(ph));
@@ -74,6 +103,7 @@ pub fn draw(c: &mut Canvas, ch: char, bold: bool, px: f32, x: i32, y: i32, wide:
         let g = m.entry((ch, bold, (px * 4.0) as u32)).or_insert_with(|| {
             let (cw, chh) = cell(px);
             if ch == '\u{E0B6}' || ch == '\u{E0B4}' { return Some(cap(cw, chh, ch == '\u{E0B6}')); }
+            if let Some(g) = block(ch, cw, chh) { return Some(g); }
             if let Some(g) = outline(face(bold), ch, px, None) { return g; }
             SPARE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -100,4 +130,42 @@ pub fn draw(c: &mut Canvas, ch: char, bold: bool, px: f32, x: i32, y: i32, wide:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_fill_cells() {
+        for (cw, h) in [(8, 17), (9, 20), (11, 23)] {
+            let on = |c: char, x: i32, y: i32| block(c, cw, h).unwrap().cov[(y * cw + x) as usize] == 255;
+            for y in 0..h { for x in 0..cw {
+                assert!(on('█', x, y));
+                // половинки и четверти сходятся без щели и нахлёста
+                assert!(on('▀', x, y) != on('▄', x, y));
+                assert!(on('▌', x, y) != on('▐', x, y));
+                assert!(on('▛', x, y) != on('▗', x, y));
+                assert!(on('▜', x, y) != on('▖', x, y));
+                assert!(on('▙', x, y) != on('▝', x, y));
+                assert!(on('▟', x, y) != on('▘', x, y));
+                assert!(on('▚', x, y) != on('▞', x, y));
+            } }
+            assert!(on('▘', 0, 0) && on('▝', cw - 1, 0) && on('▖', 0, h - 1) && on('▗', cw - 1, h - 1) && on('▚', 0, 0));
+        }
+    }
+
+    /// картинка для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shot() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        let px = 20.0;
+        let (cw, h) = cell(px);
+        let mut c = Canvas::new(260, 120, 1.0);
+        c.clear(Rgba::rgb(28, 18, 16));
+        for (j, l) in [" ▐▛███▜▌ Ab", "▝▜█████▛▘ ░▒▓", "  ▘▘ ▝▝  ▁▂▃▄▅▆▇█"].iter().enumerate() {
+            for (i, ch) in l.chars().enumerate() { draw(&mut c, ch, false, px, 10 + i as i32 * cw, 20 + j as i32 * h, false, Rgba::rgb(215, 119, 87)); }
+        }
+        let _ = c.pm.save_png(std::path::Path::new(&dir).join("blocks.png"));
+    }
 }

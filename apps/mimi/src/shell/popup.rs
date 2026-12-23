@@ -132,10 +132,9 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
 /// открыть посередине над доком (из поиска, экскурсии)
 pub fn open_over_dock(kind: Kind) {
     let d = with(|s| s.dock);
-    let s = host::dpi_scale(d);
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(d, &mut rc); }
-    open(kind, (rc.left + rc.right) / 2, rc.bottom - ((super::dock::MARGIN + super::dock::PILL_H) * s) as i32);
+    open(kind, (rc.left + rc.right) / 2, rc.bottom - super::dock::height());
 }
 
 pub fn close() {
@@ -207,8 +206,13 @@ impl Popup {
             let cy = y + 48.0 + (i / 6) as f32 * 50.0;
             let hov = ui.hover(cx, cy, 44.0, 44.0);
             if hov { ui.c.rrect(cx, cy, 44.0, 44.0, 12.0, p.hover); ui.cursor(Cursor::Hand); tip = Some(t.tip.clone()); }
-            if let Some(Some(img)) = self.tray_img.get(i) { ui.c.image(img, cx + 10.0, cy + 10.0, 24.0, 24.0, 1.0); }
-            else { icon(ui.c, Ic::Apps, cx + 10.0, cy + 10.0, 24.0, p.muted); }
+            if let Some(Some(img)) = self.tray_img.get(i) {
+                // значки рисовали под 16 точек: близкие по размеру показываем как есть, без растяжения
+                let own = img.w().max(img.h()) as f32 / ui.c.s;
+                let k = if (13.0..=20.0).contains(&own) { own } else { 17.0 } / img.w().max(img.h()) as f32;
+                let (iw, ih) = (img.w() as f32 * k, img.h() as f32 * k);
+                ui.c.image(img, cx + (44.0 - iw) / 2.0, cy + (44.0 - ih) / 2.0, iw, ih, 1.0);
+            } else { icon(ui.c, Ic::Apps, cx + 13.0, cy + 13.0, 18.0, p.muted); }
             if ui.clicked(cx, cy, 44.0, 44.0) { super::tray::click(t, false); host::later(close); }
             if ui.rclicked(cx, cy, 44.0, 44.0) { super::tray::click(t, true); host::later(close); }
         }

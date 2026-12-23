@@ -5,6 +5,8 @@ pub mod apps;
 pub mod clip;
 pub mod dock;
 pub mod drag;
+pub mod foreign;
+pub mod stats;
 pub mod hook;
 pub mod gamebar;
 pub mod media;
@@ -230,8 +232,11 @@ pub fn on_settings_changed() {
     start::reload_avatar();
     with(|s| s.clock = (flag("DockSeconds", false), flag("DockDate", true)));
     media::refresh();
+    dock::load_flags();
     dock::resize();
     hook::load_flags();
+    stats::sync();
+    crate::replay::sync();
     deskwidgets::sync();
     let pet = with(|s| s.pet);
     let want = flag("Pet", true);
@@ -305,9 +310,12 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
     let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(c.ptr, c.len as usize / 2) });
     host::later(move || match s.as_str() {
         "tour" => tour::start(),
+        "start" => start::toggle(start::Mode::Start),
+        "climb" => crate::pet::climb(),
         "timer" => popup::open_over_dock(popup::Kind::Timer),
         "quick" => popup::open_over_dock(popup::Kind::Quick),
         "night" => crate::sys::quick::sync_night(true),
+        c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),
         _ => {}
     });
     true
@@ -371,6 +379,7 @@ unsafe extern "system" fn fault(e: *const *const i32) -> i32 {
 }
 
 pub fn run() {
+    if crate::sys::update::shell_raise() { return; }
     // одна оболочка на сеанс
     unsafe {
         // после сбоя прошлая оболочка ещё закрывается: даём ей до пяти секунд
@@ -422,9 +431,11 @@ pub fn run() {
     switcher::create();
     snip::create();
     snap::create();
+    foreign::create();
     overview::create();
     run::create();
     osd::create();
+    stats::create();
     clip::create(dock);
     with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
     refresh_windows();
@@ -441,6 +452,7 @@ pub fn run() {
         let pet = crate::pet::create();
         with(|s| s.pet = pet);
     }
+    crate::replay::sync();
     crate::sys::update::hello();
     crate::sys::update::background_check();
     deskwidgets::sync();

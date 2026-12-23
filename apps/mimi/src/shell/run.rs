@@ -9,7 +9,6 @@ use crate::widgets::*;
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 660.0;
 const PAD: f32 = 30.0;
@@ -45,6 +44,30 @@ struct Sug { run: String, title: String, sub: String, pic: Pic }
 pub struct RunBox { q: TextEdit, typed: String, list: Vec<Sug>, sel: Option<usize>, admin: bool, err: Option<String>, shown_at: f64, h: f32, ld: Loader }
 
 thread_local! { static WND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) }; }
+
+/// номер последнего запроса подсказок и готовый ответ
+static ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANSWER: Mutex<Option<(u64, Vec<Sug>)>> = Mutex::new(None);
+
+/// подсказки ищутся в стороне: диск и реестр не задерживают буквы
+fn ask(q: &str) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let n = ASK.fetch_add(1, SeqCst) + 1;
+    let (q, h, apps) = (q.to_string(), WND.with(|w| w.get()) as isize, app_paths());
+    std::thread::spawn(move || {
+        // печатают дальше — ответ уже не нужен
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        if ASK.load(SeqCst) != n { return; }
+        let v = suggest(&q, &apps);
+        if ASK.load(SeqCst) != n { return; }
+        if let Ok(mut a) = ANSWER.lock() { *a = Some((n, v)); }
+        host::redraw(h as HWND);
+    });
+}
+
+fn app_paths() -> Vec<(String, String)> {
+    super::with(|s| s.apps.iter().filter_map(|a| if let super::apps::Launch::Path(p) = &a.launch { Some((a.name.clone(), p.clone())) } else { None }).collect())
+}
 
 /// имена программ из папок PATH: собираются один раз в стороне
 fn path_exes() -> &'static Mutex<Vec<(String, String)>> {
@@ -96,13 +119,14 @@ pub fn toggle() {
         r.err = None;
         r.shown_at = host::now();
         r.h = 0.0;
-        r.list = suggest("");
+        ASK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        r.list = suggest("", &[]);
     });
     let s = host::dpi_scale(h);
     let m = primary_monitor();
     let (w, hh) = (((W + PAD * 2.0) * s) as i32, ((176.0 + ROW * MAX as f32 + 16.0 + PAD * 2.0) * s) as i32);
-    unsafe { SetWindowPos(h, HWND_TOPMOST, m.left + (m.right - m.left - w) / 2, m.top + ((m.bottom - m.top) as f32 * 0.2) as i32, w, hh, SWP_NOACTIVATE); }
-    host::show(h, true);
+    host::place_entering(h, m.left + (m.right - m.left - w) / 2, m.top + ((m.bottom - m.top) as f32 * 0.2) as i32, w, hh);
+    host::show_enter(h, 0.2, -16.0);
 }
 
 fn history() -> Vec<String> { reg_multi(HKCU, MIMI_KEY, "RunHistory") }
@@ -133,7 +157,7 @@ fn describe(t: &str) -> (String, Pic) {
     ("Запускали раньше".into(), Pic::Glyph(Ic::Clock))
 }
 
-fn suggest(q: &str) -> Vec<Sug> {
+fn suggest(q: &str, apps: &[(String, String)]) -> Vec<Sug> {
     let mut v: Vec<Sug> = Vec::new();
     let ql = q.trim().to_lowercase();
     let mut push = |s: Sug| if v.len() < MAX && !v.iter().any(|x| x.run.eq_ignore_ascii_case(&s.run)) { v.push(s) };
@@ -173,8 +197,7 @@ fn suggest(q: &str) -> Vec<Sug> {
             push(Sug { run: short.clone(), title: short, sub: p.clone(), pic: Pic::File(p.clone()) });
         }
     }
-    let apps: Vec<(i32, super::apps::App)> = super::with(|s| s.apps.iter().filter_map(|a| { let sc = super::search::score(&a.name.to_lowercase(), &ql); if sc >= 70 { Some((sc, a.clone())) } else { None } }).collect());
-    for (_, a) in apps { if let super::apps::Launch::Path(p) = &a.launch { push(Sug { run: p.clone(), title: a.name.clone(), sub: "Программа из Пуска".into(), pic: Pic::File(p.clone()) }); } }
+    for (name, p) in apps.iter().filter(|a| super::search::score(&a.0.to_lowercase(), &ql) >= 70) { push(Sug { run: p.clone(), title: name.clone(), sub: "Программа из Пуска".into(), pic: Pic::File(p.clone()) }); }
     v
 }
 
@@ -255,6 +278,9 @@ impl View for RunBox {
 
     fn frame(&mut self, ui: &mut Ui) {
         self.ld.set_hwnd(ui.hwnd);
+        if let Some((n, v)) = ANSWER.lock().ok().and_then(|mut a| a.take()) {
+            if n == ASK.load(std::sync::atomic::Ordering::SeqCst) { self.list = v; self.sel = None; }
+        }
         let base = ui.p;
         let p = base.on_cocoa();
         let (bg, tray) = base.dock();
@@ -290,7 +316,7 @@ impl View for RunBox {
             self.typed = self.q.text.clone();
             self.sel = None;
             self.err = None;
-            self.list = suggest(&self.typed);
+            ask(&self.typed);
         }
         let n = self.list.len();
         let mut pick = None;
@@ -301,7 +327,7 @@ impl View for RunBox {
             self.q.set(&self.list[i].run.clone());
             self.typed = self.q.text.clone();
             self.sel = None;
-            self.list = suggest(&self.typed);
+            ask(&self.typed);
         }
         if let Some(i) = pick { self.sel = Some(i); self.err = None; self.q.set(&self.list[i].run.clone()); }
         if r.submit { let a = self.admin || (sh && ct); self.go(a); }
@@ -331,14 +357,10 @@ impl View for RunBox {
         if let Some(t) = run {
             // папка из подсказки раскрывается, остальное запускается
             self.q.set(&t);
-            if t.ends_with('\\') && self.typed.contains('\\') { self.typed = t; self.sel = None; self.list = suggest(&self.typed); ui.animate(); } else { let a = self.admin; self.go(a); }
+            if t.ends_with('\\') && self.typed.contains('\\') { self.typed = t; self.sel = None; ask(&self.typed); ui.animate(); } else { let a = self.admin; self.go(a); }
         }
         if ui.inp.pressed && !ui.inside(x, y, w, h) { host::later(hide); }
         ui.p = base;
-        if !host::reduced_motion() {
-            let t = ((host::now() - self.shown_at) as f32 / 0.2).clamp(0.0, 1.0);
-            if t < 1.0 { let k = host::ease_out(t); ui.c.fade_shift(k.max(0.02), (1.0 - k) * -16.0); ui.animate(); }
-        }
     }
 
     fn activated(&mut self, _hwnd: HWND, active: bool) { if !active && host::now() - self.shown_at > 0.3 { host::later(hide); } }

@@ -30,6 +30,51 @@ pub struct Snip {
     wins: Vec<RECT>,
     monitors: Vec<RECT>,
     shown_at: f64,
+    /// что на холсте с прошлого кадра: выделение и подпись (в пикселях) и вид панели; None — рисовать всё
+    was: Option<Was>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Was { sel: Option<RECT4>, label: Option<RECT4>, bar: (Mode, Option<usize>, bool, i32) }
+type RECT4 = (i32, i32, i32, i32);
+
+fn meet(a: RECT4, b: RECT4) -> Option<RECT4> { let r = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)); (r.2 > r.0 && r.3 > r.1).then_some(r) }
+fn grow(r: RECT4, d: i32) -> RECT4 { (r.0 - d, r.1 - d, r.2 + d, r.3 + d) }
+
+/// места, которые изменились между двумя выделениями; середина, общая для обоих, остаётся как есть
+fn changed(a: Option<RECT4>, b: Option<RECT4>) -> Vec<RECT4> {
+    const EDGE: i32 = 4;
+    match (a, b) {
+        (a, b) if a == b => Vec::new(),
+        (Some(a), Some(b)) => match meet(grow(a, -EDGE), grow(b, -EDGE)) {
+            Some(k) => {
+                let u = grow((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)), EDGE);
+                [(u.0, u.1, u.2, k.1), (u.0, k.3, u.2, u.3), (u.0, k.1, k.0, k.3), (k.2, k.1, u.2, k.3)].into_iter().filter(|r| r.2 > r.0 && r.3 > r.1).collect()
+            }
+            None => vec![grow(a, EDGE), grow(b, EDGE)],
+        },
+        (Some(a), None) | (None, Some(a)) => vec![grow(a, EDGE)],
+        _ => Vec::new(),
+    }
+}
+
+/// собрать кусок экрана заново: внутри выделения яркий, снаружи притушенный
+fn compose(out: &mut [u8], dim: &[u8], bright: &[u8], w: i32, h: i32, r: RECT4, sel: Option<RECT4>) {
+    let Some(r) = meet(r, (0, 0, w, h)) else { return };
+    let inn = sel.and_then(|s| meet(r, s));
+    let at = |x: i32, y: i32| ((y * w + x) * 4) as usize;
+    for y in r.1..r.3 {
+        let (a, b) = (at(r.0, y), at(r.2, y));
+        match inn.filter(|i| y >= i.1 && y < i.3) {
+            Some(i) => {
+                let (c, d) = (at(i.0, y), at(i.2, y));
+                out[a..c].copy_from_slice(&dim[a..c]);
+                out[c..d].copy_from_slice(&bright[c..d]);
+                out[d..b].copy_from_slice(&dim[d..b]);
+            }
+            None => out[a..b].copy_from_slice(&dim[a..b]),
+        }
+    }
 }
 
 thread_local! { static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) }; }
@@ -37,7 +82,7 @@ thread_local! { static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut())
 pub fn create() -> HWND {
     let mut sp = Spec::layered("MimiSnip");
     sp.noactivate = false;
-    let h = host::create(sp, Box::new(Snip { bright: None, dim: None, origin: (0, 0), mode: Mode::Region, drag: None, wins: Vec::new(), monitors: Vec::new(), shown_at: 0.0 }));
+    let h = host::create(sp, Box::new(Snip { bright: None, dim: None, origin: (0, 0), mode: Mode::Region, drag: None, wins: Vec::new(), monitors: Vec::new(), shown_at: 0.0, was: None }));
     WIN.with(|w| w.set(h));
     h
 }
@@ -121,7 +166,7 @@ pub fn start() {
     let wins = window_rects();
     let mons = monitors();
     let mode = match setting("SnipMode").as_deref() { Some("window") => Mode::Window, Some("full") => Mode::Full, _ => Mode::Region };
-    with_s(|s| { s.bright = Some(bright); s.dim = Some(dim); s.origin = origin; s.drag = None; s.wins = wins; s.monitors = mons; s.mode = mode; s.shown_at = host::now(); });
+    with_s(|s| { s.bright = Some(bright); s.dim = Some(dim); s.origin = origin; s.drag = None; s.wins = wins; s.monitors = mons; s.mode = mode; s.shown_at = host::now(); s.was = None; });
     unsafe { SetWindowPos(h, HWND_TOPMOST, origin.0, origin.1, w, hh, SWP_NOACTIVATE); }
     host::show(h, true);
     super::force_foreground(h);
@@ -221,13 +266,14 @@ fn contains(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y 
 impl View for Snip {
     fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
 
+    fn keeps(&self) -> bool { true }
+
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
         let s = ui.c.s;
         let (Some(dim), Some(bright)) = (self.dim.as_ref(), self.bright.as_ref()) else { return };
-        if ui.c.pm.width() == dim.width() && ui.c.pm.height() == dim.height() {
-            ui.c.pm.data_mut().copy_from_slice(dim.data());
-        }
+        let (cw, ch) = (dim.width() as i32, dim.height() as i32);
+        if ui.c.pm.width() as i32 != cw || ui.c.pm.height() as i32 != ch { return; }
         // курсор в экранных пикселях
         let (sx, sy) = ((ui.inp.mx * s) as i32 + self.origin.0, (ui.inp.my * s) as i32 + self.origin.1);
         let to_dp = |r: &RECT, o: (i32, i32)| (((r.left - o.0) as f32) / s, ((r.top - o.1) as f32) / s, ((r.right - r.left) as f32) / s, ((r.bottom - r.top) as f32) / s);
@@ -244,22 +290,6 @@ impl View for Snip {
             Mode::Window => { sel = self.wins.iter().find(|r| contains(r, sx, sy)).copied(); }
             Mode::Full => { sel = self.monitors.iter().find(|r| contains(r, sx, sy)).copied(); }
         }
-        if let Some(r) = sel {
-            let (x, y, w, h) = to_dp(&r, self.origin);
-            if w > 0.5 && h > 0.5 {
-                ui.c.push_clip(x, y, w, h);
-                let mask = ui.c.clip_mask();
-                ui.c.pm.draw_pixmap(0, 0, bright.as_ref(), &PixmapPaint::default(), Transform::identity(), mask.as_ref());
-                ui.c.pop_clip();
-                ui.c.rrect_stroke(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 2.0, 2.0, p.accent);
-                // размер в пикселях
-                let t = format!("{} × {}", r.right - r.left, r.bottom - r.top);
-                let tw = ui.c.text_width(F::Bold, 12.5, &t) + 18.0;
-                let ly = if y > 34.0 { y - 32.0 } else { y + h + 6.0 };
-                ui.c.rrect(x, ly, tw, 26.0, 8.0, Rgba(20, 16, 30, 220));
-                ui.c.text(F::Bold, 12.5, x + 9.0, ly + 17.5, Rgba(255, 255, 255, 255), &t);
-            }
-        }
         // панель режимов сверху по центру основного монитора
         let mon = self.monitors.iter().find(|r| r.left == 0 && r.top == 0).copied().unwrap_or(RECT { left: self.origin.0, top: self.origin.1, right: self.origin.0 + (ui.w * s) as i32, bottom: 0 });
         let (mx, _, mw, _) = to_dp(&mon, self.origin);
@@ -267,27 +297,74 @@ impl View for Snip {
         let bw = 128.0;
         let pw = modes.len() as f32 * bw + 52.0 + 16.0;
         let (px, py) = (mx + (mw - pw) / 2.0, 22.0 - (1.0 - ui.appear(0x5419, 0.2)) * 14.0);
-        ui.c.shadow(px, py, pw, 52.0, 16.0, 14.0, Rgba(0, 0, 0, 255), 120);
-        ui.c.rrect(px, py, pw, 52.0, 16.0, p.glass);
         let mut over_bar = ui.hover(px, py, pw, 52.0);
+        let cx = px + pw - 52.0;
+        let ch_x = ui.hover(cx, py + 8.0, 40.0, 36.0);
+        // что изменилось с прошлого кадра: рисуем и отправляем на экран только это
+        let now = sel.map(|r| (r.left - self.origin.0, r.top - self.origin.1, r.right - self.origin.0, r.bottom - self.origin.1)).filter(|r| r.2 > r.0 && r.3 > r.1);
+        let label = sel.filter(|_| now.is_some()).map(|r| {
+            let (x, y, _, h) = to_dp(&r, self.origin);
+            let t = format!("{} × {}", r.right - r.left, r.bottom - r.top);
+            let tw = ui.c.text_width(F::Bold, 12.5, &t) + 18.0;
+            (t, x, if y > 34.0 { y - 32.0 } else { y + h + 6.0 }, tw)
+        });
+        let px4 = |x: f32, y: f32, w: f32, h: f32| ((x * s).floor() as i32 - 1, (y * s).floor() as i32 - 1, ((x + w) * s).ceil() as i32 + 1, ((y + h) * s).ceil() as i32 + 1);
+        let hot = (0..modes.len()).find(|&i| ui.hover(px + 8.0 + i as f32 * bw, py + 8.0, bw - 4.0, 36.0));
+        let is = Was { sel: now, label: label.as_ref().map(|l| px4(l.1, l.2, l.3, 26.0)), bar: (self.mode, hot, ch_x, (py * 100.0) as i32) };
+        // место панели вместе с тенью и с её въездом сверху
+        let bar = px4(px - 18.0, 0.0, pw + 36.0, 22.0 + 52.0 + 26.0);
+        let mut parts = match self.was.as_ref().filter(|_| !ui.out.fresh) {
+            None => vec![(0, 0, cw, ch)],
+            Some(w) => {
+                let mut v = changed(w.sel, is.sel);
+                if w.label != is.label || w.sel != is.sel { v.extend(w.label); v.extend(is.label); }
+                if w.bar != is.bar { v.push(bar); }
+                v
+            }
+        };
+        let bar_on = parts.iter().any(|r| meet(*r, bar).is_some());
+        if bar_on && !parts.contains(&bar) { parts.push(bar); }
+        // полупрозрачную подпись рисуем только на чистом месте
+        let label_on = is.label.is_some_and(|l| parts.iter().any(|r| meet(*r, l).is_some()));
+        if label_on { parts.extend(is.label); }
+        for r in &parts { compose(ui.c.pm.data_mut(), dim.data(), bright.data(), cw, ch, *r, now); }
+        if let (Some(r), false) = (now, parts.is_empty()) {
+            let (o, i) = (grow(r, (2.0 * s).round() as i32), r);
+            for (a, b, c, d) in [(o.0, o.1, o.2, i.1), (o.0, i.3, o.2, o.3), (o.0, i.1, i.0, i.3), (i.2, i.1, o.2, i.3)] { ui.c.rect(a as f32 / s, b as f32 / s, (c - a) as f32 / s, (d - b) as f32 / s, p.accent); }
+        }
+        if let (Some((t, x, y, w)), true) = (&label, label_on) {
+            ui.c.rrect(*x, *y, *w, 26.0, 8.0, Rgba(20, 16, 30, 220));
+            ui.c.text(F::Bold, 12.5, x + 9.0, y + 17.5, Rgba(255, 255, 255, 255), t);
+        }
+        ui.out.dirty = self.was.is_some().then(|| parts.iter().map(|r| RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 }).collect());
+        if ui.out.fresh { ui.out.dirty = None; }
+        self.was = Some(is);
+        if bar_on {
+            ui.c.shadow(px, py, pw, 52.0, 16.0, 14.0, Rgba(0, 0, 0, 255), 120);
+            ui.c.rrect(px, py, pw, 52.0, 16.0, p.glass);
+        }
         for (i, (m, t, ic)) in modes.iter().enumerate() {
             let bx = px + 8.0 + i as f32 * bw;
             let on = self.mode == *m;
             let hv = ui.hover(bx, py + 8.0, bw - 4.0, 36.0);
-            if on { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.accent); } else if hv { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.hover); }
-            icon(ui.c, *ic, bx + 12.0, py + 17.0, 18.0, if on { p.on_accent } else { p.ink });
-            ui.c.text(F::Bold, 13.0, bx + 38.0, py + 31.0, if on { p.on_accent } else { p.ink }, t);
+            if bar_on {
+                if on { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.accent); } else if hv { ui.c.rrect(bx, py + 8.0, bw - 4.0, 36.0, 11.0, p.hover); }
+                icon(ui.c, *ic, bx + 12.0, py + 17.0, 18.0, if on { p.on_accent } else { p.ink });
+                ui.c.text(F::Bold, 13.0, bx + 38.0, py + 31.0, if on { p.on_accent } else { p.ink }, t);
+            }
             if hv { ui.cursor(Cursor::Hand); }
             if ui.clicked(bx, py + 8.0, bw - 4.0, 36.0) {
                 self.mode = *m;
                 set_setting("SnipMode", match m { Mode::Region => "region", Mode::Window => "window", Mode::Full => "full" });
                 ui.inp.used = true;
+                ui.animate();
             }
         }
-        let cx = px + pw - 52.0;
-        let ch = ui.hover(cx, py + 8.0, 40.0, 36.0);
-        if ch { ui.c.rrect(cx, py + 8.0, 40.0, 36.0, 11.0, p.hover); ui.cursor(Cursor::Hand); }
-        icon(ui.c, Ic::Close, cx + 11.0, py + 17.0, 18.0, p.ink);
+        if ch_x { ui.cursor(Cursor::Hand); }
+        if bar_on {
+            if ch_x { ui.c.rrect(cx, py + 8.0, 40.0, 36.0, 11.0, p.hover); }
+            icon(ui.c, Ic::Close, cx + 11.0, py + 17.0, 18.0, p.ink);
+        }
         if ui.clicked(cx, py + 8.0, 40.0, 36.0) { host::later(close); return; }
         if self.drag.is_some() { over_bar = false; }
         if !over_bar { ui.cursor(if self.mode == Mode::Region { Cursor::Cross } else { Cursor::Hand }); }
@@ -299,9 +376,9 @@ impl View for Snip {
             }
         }
         if self.mode == Mode::Region && self.drag.is_some() {
-            ui.animate();
             if ui.inp.released {
                 self.drag = None;
+                ui.animate();
                 if let Some(r) = sel { if r.right - r.left > 3 && r.bottom - r.top > 3 { host::later(move || finish(r)); } }
             }
         }
@@ -312,5 +389,28 @@ impl View for Snip {
 
     fn activated(&mut self, _hwnd: HWND, active: bool) {
         if !active && host::now() - self.shown_at > 0.5 { host::later(close); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// частями получается та же картинка, что и целиком
+    #[test]
+    fn parts_equal_whole() {
+        let (w, h) = (160, 120);
+        let n = (w * h * 4) as usize;
+        let (dim, bright): (Vec<u8>, Vec<u8>) = ((0..n).map(|i| (i % 97) as u8).collect(), (0..n).map(|i| (100 + i % 89) as u8).collect());
+        let steps = [None, Some((20, 20, 24, 25)), Some((20, 20, 90, 70)), Some((20, 20, 95, 64)), Some((5, 8, 20, 20)), Some((20, 3, 150, 20)), Some((100, 80, 140, 110)), None, Some((0, 0, 160, 120))];
+        let mut out = dim.clone();
+        let mut was = None;
+        for sel in steps {
+            for r in changed(was, sel) { compose(&mut out, &dim, &bright, w, h, r, sel); }
+            let mut all = vec![0; n];
+            compose(&mut all, &dim, &bright, w, h, (0, 0, w, h), sel);
+            assert!(out == all, "{was:?} -> {sel:?}");
+            was = sel;
+        }
     }
 }

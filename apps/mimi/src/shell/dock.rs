@@ -9,6 +9,7 @@ use crate::sys::net::Link;
 use crate::util::*;
 use crate::widgets::{icon, Ic};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const PILL_H: f32 = 68.0;
@@ -17,8 +18,8 @@ pub const TIP_ZONE: f32 = 72.0;
 /// на сколько dp растёт значок прямо под курсором
 const MAG: f32 = 14.0;
 pub const WIN_H: f32 = PILL_H + MARGIN + TIP_ZONE;
-const ICON: f32 = 40.0;
-const CELL: f32 = 56.0;
+const ICON: f32 = 36.0;
+const CELL: f32 = 52.0;
 /// поля вокруг светлого ряда приложений
 const PAD: f32 = 6.0;
 const TRAY_R: f32 = 20.0;
@@ -60,10 +61,13 @@ pub fn create() -> HWND {
     }
     place(h);
     let s = host::dpi_scale(h);
-    super::appbar_register(h, ((PILL_H + MARGIN + 6.0) * s) as i32);
+    super::appbar_register(h, reserve(s));
     host::set_timer(h, 1, 2000);
     host::set_timer(h, 2, 1000);
+    load_flags();
+    host::set_timer(h, 9, 100);
     host::show(h, false);
+    set_top(h, false);
     super::drag::register(h);
     h
 }
@@ -90,13 +94,137 @@ thread_local! { static DOCK_MSGS: std::cell::RefCell<(u32, u32)> = const { std::
 /// размер дока из настроек: 0,8…1,3
 pub fn zoom() -> f32 { setting("DockSize").and_then(|s| s.parse::<f32>().ok()).map(|v| v / 100.0).unwrap_or(1.0).clamp(0.8, 1.3) }
 
+/// док на больших экранах не увеличивается вместе с окнами: его размер задаёт ползунок в настройках
+fn base_k(h: HWND) -> f32 { host::hi_res(unsafe { GetDpiForWindow(h) }) }
+
+/// высота дока от низа экрана в точках экрана
+pub fn height() -> i32 { let h = with(|s| s.dock); ((PILL_H + MARGIN) * host::dpi_scale(h)) as i32 }
+
+// ------------------------------------------------------------------ док уступает место развёрнутому окну
+
+#[derive(Clone, Copy, Default)]
+struct Away {
+    /// есть развёрнутое окно: место под доком отдано ему
+    on: bool,
+    /// док сейчас выехал поверх окна
+    peek: bool,
+    left_at: f64,
+    /// Windows сообщила о программе на весь экран
+    rude: bool,
+    /// обычное окно лежит на доке
+    covered: bool,
+    /// док поднят над всеми окнами
+    top: bool,
+}
+
+thread_local! { static AWAY: std::cell::Cell<Away> = const { std::cell::Cell::new(Away { on: false, peek: false, left_at: 0.0, rude: false, covered: false, top: false }) }; }
+
+fn away() -> Away { AWAY.with(|a| a.get()) }
+
+/// док спрятан за нижний край
+pub fn hidden() -> bool { let a = away(); a.on && !a.peek }
+
+/// сколько места внизу держать для дока
+fn reserve(s: f32) -> i32 { if away().on { 0 } else { ((PILL_H + MARGIN + 6.0) * s) as i32 } }
+
+/// обычное окно, развёрнутое кнопкой: на экране без полосы внизу Windows принимает его за игру
+fn plain_max(h: HWND) -> bool { unsafe { IsZoomed(h) != 0 && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION } }
+
+fn set_full(full: bool) {
+    let was = with(|s| s.fullscreen);
+    if was == full { return; }
+    with(|s| s.fullscreen = full);
+    game_mode(was, full);
+    let (d, pet) = with(|s| (s.dock, s.pet));
+    if full { host::hide(d); if !pet.is_null() { host::hide(pet); } } else { host::show(d, false); if !pet.is_null() { host::show(pet, false); } }
+}
+
+fn check_full() {
+    // свои окна на весь экран (экскурсия, снимок экрана) — не игра
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, &mut pid); }
+    let own = pid == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    set_full(away().rude && !own && !plain_max(fg));
+}
+
+/// какие окна заходят на пилюлю дока
+fn on_pill(hwnd: HWND) -> Vec<isize> {
+    let Some((x, _, w, _)) = host::with_view(hwnd, |v| unsafe { &*(v as *mut dyn View as *mut Dock) }.pill) else { return Vec::new() };
+    let (m, s) = (primary_monitor(), host::dpi_scale(hwnd));
+    let (l, r) = (m.left + (x * s) as i32, m.left + ((x + w) * s) as i32);
+    let (t, b) = (m.bottom - ((PILL_H + MARGIN) * s) as i32, m.bottom - (MARGIN * s) as i32);
+    super::try_with(|s| s.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect::<Vec<_>>()).unwrap_or_default().into_iter().filter(|&h| unsafe {
+        let mut q: RECT = std::mem::zeroed();
+        IsWindowVisible(h as HWND) != 0 && GetWindowRect(h as HWND, &mut q) != 0 && q.left < r && q.right > l && q.top < b && q.bottom > t
+    }).collect()
+}
+
+/// Док — обычное окно: другие ложатся поверх. Поднимается, когда к нему тянутся, потом уходит обратно под них.
+fn set_top(hwnd: HWND, top: bool) {
+    let mut after = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    if !top {
+        // место — сразу под самым нижним из окон, которые на нём лежат
+        let over = on_pill(hwnd);
+        if !over.is_empty() {
+            let mut all: Vec<HWND> = Vec::new();
+            unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<HWND>)).push(h); 1 }
+            unsafe { EnumWindows(Some(cb), &mut all as *mut Vec<HWND> as LPARAM); }
+            if let Some(h) = all.into_iter().rev().find(|h| over.contains(&(*h as isize))) { after = h; }
+        }
+        // сначала снять «поверх всех»: иначе док остался бы в том же верхнем слое
+        unsafe { SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    }
+    if after != HWND_NOTOPMOST { unsafe { SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+}
+
+/// десять раз в секунду: не развернули ли окно и не подвели ли мышь к нижнему краю
+fn watch(hwnd: HWND) {
+    let m = primary_monitor();
+    let wins: Vec<(isize, bool)> = with(|s| s.wins.iter().map(|w| (w.hwnd, w.minimized)).collect());
+    let on = flag_hide() && wins.iter().any(|(h, _)| {
+        let h = *h as HWND;
+        unsafe {
+            if IsZoomed(h) == 0 || IsIconic(h) != 0 || IsWindowVisible(h) == 0 { return false; }
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            cx > m.left && cx < m.right && cy > m.top && cy < m.bottom
+        }
+    });
+    let was = away();
+    let mut a = was;
+    a.on = on;
+    a.covered = !on && !on_pill(hwnd).is_empty();
+    let s = host::dpi_scale(hwnd);
+    let mut p: POINT = unsafe { std::mem::zeroed() };
+    unsafe { GetCursorPos(&mut p); }
+    let below = |px: f32| p.x >= m.left && p.x < m.right && p.y < m.bottom && p.y as f32 >= m.bottom as f32 - px;
+    let busy = with(|s| [s.start, s.popup].iter().any(|h| !h.is_null() && host::visible(*h))) || super::tour::window().is_some();
+    let now = host::now();
+    if !on && !a.covered { a.peek = false; }
+    else if busy || below(if was.peek { (PILL_H + MARGIN + 18.0) * s } else { 2.0 }) { a.peek = true; a.left_at = now; }
+    else if was.peek && now - was.left_at > 0.45 { a.peek = false; }
+    // под развёрнутым окном док прячется сам и выезжает поверх него
+    a.top = a.on || a.peek;
+    AWAY.with(|c| c.set(a));
+    if a.top != was.top { set_top(hwnd, a.top); }
+    if a.on != was.on { super::appbar_pos(hwnd, reserve(s)); }
+    if (a.on, a.peek) != (was.on, was.peek) { host::redraw(hwnd); }
+    if a.rude { check_full(); }
+}
+
+fn flag_hide() -> bool { HIDE_ON.load(std::sync::atomic::Ordering::Relaxed) }
+static HIDE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn load_flags() { HIDE_ON.store(flag("DockHide", true), std::sync::atomic::Ordering::Relaxed); }
+
 pub fn place(h: HWND) {
-    host::set_zoom(h, zoom());
+    host::set_zoom(h, zoom() / base_k(h));
     let m = primary_monitor();
     let s = host::dpi_scale(h);
     let hh = (WIN_H * s) as i32;
     unsafe {
-        SetWindowPos(h, HWND_TOPMOST, m.left, m.bottom - hh, m.right - m.left, hh, SWP_NOACTIVATE);
+        SetWindowPos(h, std::ptr::null_mut(), m.left, m.bottom - hh, m.right - m.left, hh, SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }
 
@@ -104,17 +232,17 @@ pub fn place(h: HWND) {
 pub fn resize() {
     let h = with(|s| s.dock);
     let was = host::dpi_scale(h);
-    host::set_zoom(h, zoom());
+    host::set_zoom(h, zoom() / base_k(h));
     let s = host::dpi_scale(h);
     if (was - s).abs() < 0.001 { return; }
     place(h);
-    super::appbar_pos(h, ((PILL_H + MARGIN + 6.0) * s) as i32);
+    super::appbar_pos(h, reserve(s));
 }
 
 /// пилюля дока на экране в пикселях: (левый край, верх, правый край); None — док скрыт
 pub fn pill_screen() -> Option<(f32, f32, f32)> {
     let h = super::try_with(|s| s.dock)?;
-    if h.is_null() || !host::visible(h) || super::try_with(|s| s.fullscreen).unwrap_or(false) { return None; }
+    if h.is_null() || !host::visible(h) || hidden() || (away().covered && !away().peek) || super::try_with(|s| s.fullscreen).unwrap_or(false) { return None; }
     let s = host::dpi_scale(h);
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(h, &mut rc); }
@@ -317,7 +445,8 @@ impl View for Dock {
         }
         let total: f32 = kinds.iter().zip(&grow).map(|(k, g)| k.1 + g).sum::<f32>() + 16.0;
         let px = ((ui.w - total) / 2.0).round();
-        let py = ui.h - MARGIN - PILL_H;
+        let slide = ui.anim(0xD0C1, if hidden() { PILL_H + MARGIN + 34.0 } else { 0.0 }, 0.055);
+        let py = ui.h - MARGIN - PILL_H + slide;
         self.pill = (px, py, total, PILL_H);
         ui.c.shadow(px, py, total, PILL_H, 26.0, 14.0, Rgba::rgb(24, 12, 8), 110);
         ui.c.rrect(px, py, total, PILL_H, 26.0, dock_bg);
@@ -507,6 +636,7 @@ impl View for Dock {
                 } else { false }
             }
             8 => { host::kill_timer(hwnd, 8); host::later(super::gamebar::shot_now); false }
+            9 => { host::later(move || watch(hwnd)); false }
             7 => { host::kill_timer(hwnd, 7); host::later(super::deskmenu::rename_tick); false }
             _ => false,
         }
@@ -528,30 +658,20 @@ impl View for Dock {
             hook::MSG_OVERVIEW => { host::later(super::overview::toggle); Some(0) }
             hook::MSG_VOLUME => { host::later(move || super::osd::volume(wp)); Some(0) }
             hook::MSG_GAME => { host::later(super::gamebar::toggle); Some(0) }
+            hook::MSG_REPLAY => { host::later(super::gamebar::save_replay); Some(0) }
+            hook::MSG_STATS => { host::later(super::stats::toggle); Some(0) }
             hook::MSG_CLIP => { host::later(super::clip::toggle); Some(0) }
             hook::MSG_SNIP => { host::later(super::snip::start); Some(0) }
             hook::MSG_DESKMENU => { let (x, y) = (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32); host::later(move || super::deskmenu::open(x, y)); Some(0) }
             0x031D => { host::later(super::clip::on_update); Some(0) } // WM_CLIPBOARDUPDATE
+            WM_DROPFILES => { host::later(move || super::drag::dropped(wp)); Some(0) }
             WM_COPYDATA => { if super::notify::from_copydata(lp) || super::from_cmd_copydata(lp) { Some(1) } else { None } }
             m if m == super::APPBAR_MSG => {
                 match wp as u32 {
-                    1 => { let s = host::dpi_scale(hwnd); host::later(move || super::appbar_pos(hwnd, ((PILL_H + MARGIN + 6.0) * s) as i32)); }
+                    1 => { let s = host::dpi_scale(hwnd); host::later(move || super::appbar_pos(hwnd, reserve(s))); }
                     2 => {
-                        // свои окна на весь экран (экскурсия, снимок экрана) — не игра
-                        let own = unsafe {
-                            let fg = GetForegroundWindow();
-                            let mut pid = 0u32;
-                            GetWindowThreadProcessId(fg, &mut pid);
-                            pid == windows_sys::Win32::System::Threading::GetCurrentProcessId()
-                        };
-                        let full = lp != 0 && !own;
-                        host::later(move || {
-                            let was = with(|s| s.fullscreen);
-                            with(|s| s.fullscreen = full);
-                            game_mode(was, full);
-                            let (d, pet) = with(|s| (s.dock, s.pet));
-                            if full { host::hide(d); if !pet.is_null() { host::hide(pet); } } else { host::show(d, false); if !pet.is_null() { host::show(pet, false); } }
-                        });
+                        AWAY.with(|c| { let mut a = c.get(); a.rude = lp != 0; c.set(a); });
+                        host::later(check_full);
                     }
                     _ => {}
                 }
@@ -586,7 +706,7 @@ impl View for Dock {
                 Some(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                host::later(move || { place(hwnd); let s = host::dpi_scale(hwnd); super::appbar_pos(hwnd, ((PILL_H + MARGIN + 6.0) * s) as i32); });
+                host::later(move || { place(hwnd); let s = host::dpi_scale(hwnd); super::appbar_pos(hwnd, reserve(s)); });
                 None
             }
             WM_SETTINGCHANGE => {

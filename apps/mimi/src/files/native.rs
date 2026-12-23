@@ -161,6 +161,13 @@ pub struct DropState {
     pub own: Vec<PathBuf>,
 }
 
+/// что сделать с брошенным, если источник разрешает не всё: 7-Zip, например, даёт только копировать
+fn permitted(want: DROPEFFECT, allowed: DROPEFFECT) -> DROPEFFECT {
+    if want == DROPEFFECT_NONE || allowed.0 & want.0 != 0 { return want; }
+    for e in [DROPEFFECT_COPY, DROPEFFECT_MOVE] { if allowed.0 & e.0 != 0 { return e; } }
+    DROPEFFECT_NONE
+}
+
 pub type Shared = Rc<RefCell<DropState>>;
 
 #[implement(IDropTarget)]
@@ -220,7 +227,7 @@ impl IDropTarget_Impl for Target_Impl {
         let files = pdataobj.map(files_of).unwrap_or_default();
         { let mut st = self.st.borrow_mut(); st.files = files; st.over = true; }
         let dest = self.locate(pt);
-        let e = self.effect(grfkeystate, &dest);
+        let e = permitted(self.effect(grfkeystate, &dest), unsafe { *pdweffect });
         unsafe {
             *pdweffect = e;
             if let (Some(hp), Some(d)) = (&self.helper, pdataobj) { let _ = hp.DragEnter(HWND(self.st.borrow().hwnd as _), d, &POINT { x: pt.x, y: pt.y }, e); }
@@ -232,7 +239,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, grfkeystate: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let before = self.st.borrow().hover.clone();
         let dest = self.locate(pt);
-        let e = self.effect(grfkeystate, &dest);
+        let e = permitted(self.effect(grfkeystate, &dest), unsafe { *pdweffect });
         unsafe {
             *pdweffect = e;
             if let Some(hp) = &self.helper { let _ = hp.DragOver(&POINT { x: pt.x, y: pt.y }, e); }
@@ -249,8 +256,10 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn Drop(&self, pdataobj: Option<&IDataObject>, grfkeystate: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        // архиватор распаковывает файлы только теперь: список мог измениться
+        if let Some(f) = pdataobj.map(files_of).filter(|f| !f.is_empty()) { self.st.borrow_mut().files = f; }
         let dest = self.locate(pt);
-        let e = self.effect(grfkeystate, &dest);
+        let e = permitted(self.effect(grfkeystate, &dest), unsafe { *pdweffect });
         unsafe {
             if let (Some(hp), Some(d)) = (&self.helper, pdataobj) { let _ = hp.Drop(d, &POINT { x: pt.x, y: pt.y }, e); }
             // перенос выполняем сами, источнику сообщаем «ничего», чтобы он не удалял исходники повторно
@@ -259,12 +268,17 @@ impl IDropTarget_Impl for Target_Impl {
         let (files, hwnd) = { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; (std::mem::take(&mut st.files), st.hwnd) };
         if let (Some(dest), true) = (dest, e != DROPEFFECT_NONE) {
             let st = self.st.clone();
-            crate::host::later(move || {
+            // временные файлы архиватор удалит, как только мы ответим: их копируем, не откладывая
+            let tmp = std::env::temp_dir();
+            if files.iter().any(|f| f.starts_with(&tmp)) {
+                super::fs::copy_to(hwnd as _, &files, &dest);
+                st.borrow_mut().changed = true;
+            } else { crate::host::later(move || {
                 let ok = if e == DROPEFFECT_MOVE { super::fs::move_to(hwnd as _, &files, &dest) } else { super::fs::copy_to(hwnd as _, &files, &dest) };
                 let _ = ok;
                 st.borrow_mut().changed = true;
                 crate::host::redraw(hwnd as _);
-            });
+            }); }
         }
         self.redraw();
         Ok(())
@@ -288,5 +302,19 @@ pub fn drag_out(hwnd: windows_sys::Win32::Foundation::HWND, paths: &[PathBuf]) -
     unsafe {
         let Ok(data) = folder.GetUIObjectOf::<_, IDataObject>(h(hwnd), &kids, None) else { return 0 };
         SHDoDragDrop(h(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).map(|e| e.0).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archiver_only_copies() {
+        let both = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert_eq!(permitted(DROPEFFECT_MOVE, DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(permitted(DROPEFFECT_MOVE, both), DROPEFFECT_MOVE);
+        assert_eq!(permitted(DROPEFFECT_NONE, both), DROPEFFECT_NONE);
+        assert_eq!(permitted(DROPEFFECT_COPY, DROPEFFECT_LINK), DROPEFFECT_NONE);
     }
 }

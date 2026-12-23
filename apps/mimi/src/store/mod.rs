@@ -186,15 +186,30 @@ fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Resu
     let p = path.to_string_lossy().to_string();
     let code = match e.kind {
         Kind::Msi => run_elevated_wait("msiexec.exe", &format!("/i \"{p}\" /qn /norestart")),
-        Kind::Exe(args, admin) => if admin && !is_admin() { if args.is_empty() { run_elevated_visible(&p, args) } else { run_elevated_wait(&p, args) } } else { run_wait(&p, args) },
+        Kind::Exe(args, admin) => if admin && !is_admin() { if args.is_empty() { run_elevated_visible(&p, args) } else { run_elevated_wait(&p, args) } } else { run_wait(&p, args, admin) },
     };
     let _ = std::fs::remove_file(&path);
     match code {
         None => Err("Установку отменили".into()),
         // 3010 — нужна перезагрузка, но установлено
         Some(c) if c != 0 && c != 3010 && c != 1641 => Err(format!("Установщик завершился с кодом {c}")),
-        _ => Ok(()),
+        _ => {
+            if e.name == "Discord" { if let Some(d) = std::env::var_os("LOCALAPPDATA") { finish_discord(&std::path::Path::new(&d).join("Discord")); } }
+            Ok(())
+        }
     }
+}
+
+/// Тихая установка Discord не кладёт на место свою базу (`installer.db`): при запуске он считает, что не установлен,
+/// и падает с «Attempt to install host that is currently running». Готовая база лежит в папке версии.
+fn finish_discord(dir: &std::path::Path) {
+    let db = dir.join("installer.db");
+    if db.exists() { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let new = rd.flatten().filter(|x| x.file_name().to_string_lossy().starts_with("app-"))
+        .map(|x| x.path().join("installer.db")).filter(|p| p.is_file())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    if let Some(p) = new { if let Err(e) = std::fs::copy(&p, &db) { log(&format!("discord db: {e}")); } }
 }
 
 fn install_thread(i: usize, sh: Arc<Mutex<Shared>>, hwnd: isize) {
@@ -271,9 +286,22 @@ pub fn install_pending() -> i32 {
     if pending().is_empty() { 0 } else { 1 }
 }
 
-/// запустить и дождаться (без повышения прав)
-fn run_wait(exe: &str, args: &str) -> Option<u32> {
+/// запустить и дождаться. admin = false — программе высшие права не нужны, даже если они есть у магазина:
+/// иначе Discord и другие поставились бы от администратора
+fn run_wait(exe: &str, args: &str, admin: bool) -> Option<u32> {
     use std::os::windows::process::CommandExt;
+    if !admin && is_admin() {
+        use windows_sys::Win32::System::Threading::*;
+        if let Some(h) = spawn_user(exe, args, None, args.is_empty()) {
+            let mut c = 0u32;
+            unsafe {
+                if WaitForSingleObject(h, if args.is_empty() { INFINITE } else { 20 * 60 * 1000 }) == WAIT_TIMEOUT { TerminateProcess(h, 1460); c = 1460; }
+                else { GetExitCodeProcess(h, &mut c); }
+                CloseHandle(h);
+            }
+            return Some(c);
+        }
+    }
     let mut cmd = std::process::Command::new(exe);
     // консольным установщикам (Rust) окно не нужно
     cmd.creation_flags(0x0800_0000);
@@ -635,5 +663,25 @@ mod tests {
     #[ignore]
     fn live_links() {
         for e in CATALOG { println!("{}: {:?}", e.name, resolve(&e.source)); assert!(resolve(&e.source).is_ok(), "{}", e.name); }
+    }
+}
+
+#[cfg(test)]
+mod discord_tests {
+    #[test]
+    fn database_goes_to_its_place() {
+        let d = std::env::temp_dir().join(format!("mimi_discord_{}", std::process::id()));
+        let app = d.join("app-1.0.1");
+        std::fs::create_dir_all(&app).unwrap();
+        super::finish_discord(&d);
+        assert!(!d.join("installer.db").exists());
+        std::fs::write(app.join("installer.db"), "ready").unwrap();
+        super::finish_discord(&d);
+        assert_eq!(std::fs::read_to_string(d.join("installer.db")).unwrap(), "ready");
+        // рабочую базу не трогаем
+        std::fs::write(d.join("installer.db"), "used").unwrap();
+        super::finish_discord(&d);
+        assert_eq!(std::fs::read_to_string(d.join("installer.db")).unwrap(), "used");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

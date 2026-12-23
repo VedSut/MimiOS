@@ -135,6 +135,20 @@ pub fn shell_image(path: &str, size: u32, thumb: bool) -> Option<Raw> {
     }
 }
 
+/// видимая часть картинки без прозрачных полей и бледной тени
+pub fn content(r: &Raw) -> (f32, f32, f32) {
+    let (w, h) = (r.w as usize, r.h as usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (i, p) in r.rgba.chunks_exact(4).enumerate() {
+        if p[3] < 96 { continue; }
+        let (x, y) = (i % w, i / w);
+        x0 = x0.min(x); x1 = x1.max(x + 1); y0 = y0.min(y); y1 = y1.max(y + 1);
+    }
+    if x1 <= x0 || y1 <= y0 { return (0.5, 0.5, 1.0); }
+    let part = ((x1 - x0) as f32 / w as f32).max((y1 - y0) as f32 / h as f32);
+    ((x0 + x1) as f32 / 2.0 / w as f32, (y0 + y1) as f32 / 2.0 / h as f32, part)
+}
+
 // ------------------------------------------------------------------ фоновая загрузка
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -144,6 +158,8 @@ pub struct Loader {
     tx: Sender<(Key, usize)>,
     rx: Receiver<(Key, Option<Raw>)>,
     cache: HashMap<Key, Option<Rc<Img>>>,
+    /// середина и доля видимой части значка
+    parts: HashMap<Key, (f32, f32, f32)>,
     pending: HashSet<Key>,
     hwnd: usize,
 }
@@ -161,7 +177,7 @@ impl Loader {
                 unsafe { PostMessageW(h as _, crate::host::WM_APP_REDRAW, 0, 0); }
             }
         });
-        Loader { tx, rx, cache: HashMap::new(), pending: HashSet::new(), hwnd: hwnd as usize }
+        Loader { tx, rx, cache: HashMap::new(), parts: HashMap::new(), pending: HashSet::new(), hwnd: hwnd as usize }
     }
 
     pub fn set_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) { self.hwnd = hwnd as usize; }
@@ -169,6 +185,7 @@ impl Loader {
     fn pump(&mut self) {
         while let Ok((k, r)) = self.rx.try_recv() {
             self.pending.remove(&k);
+            if let (false, Some(r)) = (k.thumb, &r) { self.parts.insert(k.clone(), content(r)); }
             self.cache.insert(k, r.and_then(raw_to_img).map(Rc::new));
         }
     }
@@ -182,6 +199,11 @@ impl Loader {
         None
     }
 
+    /// где в загруженном значке рисунок: середина (доли стороны) и размер большей стороны
+    pub fn content(&self, path: &str, size: u32) -> (f32, f32, f32) {
+        self.parts.get(&Key { path: path.to_string(), size, thumb: false }).copied().unwrap_or((0.5, 0.5, 1.0))
+    }
+
     /// уже известно, что картинки нет (миниатюры не бывает)
     pub fn failed(&mut self, path: &str, size: u32, thumb: bool) -> bool {
         self.pump();
@@ -189,6 +211,20 @@ impl Loader {
     }
 
     pub fn clear(&mut self) {
-        if self.cache.len() > 3000 { self.cache.clear(); }
+        if self.cache.len() > 3000 { self.cache.clear(); self.parts.clear(); }
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    #[test]
+    fn finds_visible_part() {
+        // 10×10, рисунок в столбцах 2…5 и строках 4…9, вокруг бледная тень
+        let mut rgba = vec![0u8; 400];
+        for y in 0..10 { for x in 0..10 { rgba[(y * 10 + x) * 4 + 3] = if (2..6).contains(&x) && (4..10).contains(&y) { 255 } else { 40 }; } }
+        assert_eq!(content(&Raw { w: 10, h: 10, rgba }), (0.4, 0.7, 0.6));
+        assert_eq!(content(&Raw { w: 2, h: 2, rgba: vec![0; 16] }), (0.5, 0.5, 1.0));
     }
 }

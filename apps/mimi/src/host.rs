@@ -6,6 +6,8 @@ use crate::util::wide;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -17,9 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const WM_APP_REDRAW: u32 = WM_APP + 1;
 pub const WM_APP_THEME: u32 = WM_APP + 2;
 pub const WM_APP_USER: u32 = WM_APP + 10;
-const ANIM_TIMER: usize = 0xA11;
-/// отложенная перерисовка после движения мыши: все движения за ~10 мс дают один кадр
-const COALESCE_TIMER: usize = 0xD1;
+/// следующий кадр монитора: приходит, только если окно его просило
+const WM_APP_TICK: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +79,10 @@ pub struct Out {
     pub overlays: Vec<(f32, f32, f32, f32)>,
     pub animate: bool,
     pub tip: Option<String>,
+    /// холст новый, прошлого кадра на нём нет
+    pub fresh: bool,
+    /// изменились только эти места, в пикселях (для окон, которые хранят прошлый кадр)
+    pub dirty: Option<Vec<RECT>>,
 }
 
 pub struct Ui<'a> {
@@ -124,6 +129,14 @@ pub trait View {
     fn frame(&mut self, ui: &mut Ui);
     /// таймер, заведённый через set_timer; true = перерисовать
     fn timer(&mut self, _hwnd: HWND, _id: usize) -> bool { false }
+    /// true — timer(1) и перерисовка на каждый кадр монитора, пока идёт движение
+    fn paced(&self) -> bool { false }
+    /// окно само помнит прошлый кадр: холст перед новым не чистить
+    fn keeps(&self) -> bool { false }
+    /// шаг появления или растворения, 0…1
+    fn entering(&mut self, _k: f32) {}
+    /// окно растворилось
+    fn left(&mut self) {}
     /// свои сообщения окна; Some = обработано
     fn message(&mut self, _hwnd: HWND, _msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> { None }
     fn activated(&mut self, _hwnd: HWND, _active: bool) {}
@@ -136,6 +149,66 @@ pub trait View {
     fn min_size(&self) -> (f32, f32) { (420.0, 300.0) }
 }
 
+/// Появление окна-слоя: содержимое нарисовано один раз, сдвиг и прозрачность меняет Windows.
+/// Поэтому выезд идёт в частоте монитора, сколько бы ни стоил сам кадр.
+#[derive(Clone, Copy)]
+struct Enter { t0: Option<f64>, dur: f32, dy: f32, shift: i32, out: bool }
+
+impl Enter {
+    /// (сдвиг в точках экрана, непрозрачность, закончилось)
+    fn at(&self, t: f64, s: f32) -> (i32, u8, bool) {
+        let t = self.t0.map(|t0| ((t - t0) as f32 / self.dur).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let k = if self.out { 1.0 - ease_out(t) } else { ease_out(t) };
+        (((1.0 - k) * self.dy * s).round() as i32, (k * 255.0).round().max(1.0) as u8, t >= 1.0)
+    }
+}
+
+/// показать окно-слой с выездом на dy (в dp) за dur секунд
+pub fn show_enter(hwnd: HWND, dur: f32, dy: f32) {
+    if reduced_motion() || visible(hwnd) { show(hwnd, true); return; }
+    if let Some(st) = state(hwnd) { if let Ok(mut g) = st.try_borrow_mut() { g.enter = Some(Enter { t0: None, dur, dy, shift: 0, out: false }); } }
+    show(hwnd, true);
+    // отсчёт — с готового кадра: чтение списков и значков анимацию не съедает
+    if let Some(st) = state(hwnd) { if let Ok(mut g) = st.try_borrow_mut() { if let Some(e) = &mut g.enter { e.t0 = Some(now()); } } }
+    want_tick(hwnd, Instant::now());
+}
+
+/// растворить окно-слой за dur секунд; в конце вызывается View::left
+pub fn fade_out(hwnd: HWND, dur: f32) {
+    let dur = if reduced_motion() { 0.001 } else { dur };
+    if let Some(st) = state(hwnd) { if let Ok(mut g) = st.try_borrow_mut() { g.enter = Some(Enter { t0: Some(now()), dur, dy: 0.0, shift: 0, out: true }); } }
+    want_tick(hwnd, Instant::now());
+}
+
+/// переставить окно-слой, даже если оно ещё выезжает
+pub fn place_entering(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    let mut dy = 0;
+    if let Some(st) = state(hwnd) { if let Ok(g) = st.try_borrow() { if let (Some(e), true) = (&g.enter, visible(hwnd)) { dy = e.shift; } } }
+    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y + dy, w, h, SWP_NOACTIVATE); }
+}
+
+/// один шаг появления; true — кадр рисовать не нужно
+fn enter_step(hwnd: HWND, g: &mut WinState) -> bool {
+    let Some(e) = g.enter else { return false };
+    if g.canvas.is_none() || g.dib.is_none() || !visible(hwnd) { return false; }
+    let (shift, alpha, done) = e.at(now(), g.scale);
+    let rc = window_rect(hwnd);
+    let pos = POINT { x: rc.left, y: rc.top - e.shift + shift };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+    unsafe { UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &pos, std::ptr::null(), std::ptr::null_mut(), std::ptr::null(), 0, &blend, ULW_ALPHA); }
+    let t = e.t0.map(|t0| ((now() - t0) as f32 / e.dur).clamp(0.0, 1.0)).unwrap_or(0.0);
+    g.view.entering(ease_out(t));
+    if done {
+        g.enter = None;
+        if e.out { g.view.left(); }
+        return e.out;
+    }
+    g.enter = Some(Enter { shift, ..e });
+    g.pending = true;
+    want_tick(hwnd, Instant::now());
+    true
+}
+
 struct WinState {
     view: Box<dyn View>,
     kind: Kind,
@@ -146,11 +219,12 @@ struct WinState {
     buf: Vec<u8>,
     dib: Option<(HDC, HBITMAP, *mut u8, i32, i32)>,
     active: bool,
-    anim_on: bool,
     tracking: bool,
     anims: Anims,
     last_frame: f64,
     pending: bool,
+    /// появление окна-слоя, пока оно идёт
+    enter: Option<Enter>,
     /// первая половина суррогатной пары из WM_CHAR
     high: u32,
 }
@@ -195,6 +269,43 @@ pub fn redraw_all() {
 pub fn set_timer(hwnd: HWND, id: usize, ms: u32) { unsafe { SetTimer(hwnd, id, ms, None); } }
 pub fn kill_timer(hwnd: HWND, id: usize) { unsafe { KillTimer(hwnd, id); } }
 
+// ------------------------------------------------------------------ кадры
+
+/// окна, которые ждут кадр, и время, раньше которого он им не нужен
+static WANT: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
+static WAKE: Condvar = Condvar::new();
+
+/// прислать окну один WM_APP_TICK в ближайший кадр монитора после at.
+/// Таймеры Windows для этого не годятся: они не чаще 60 раз в секунду и ждут, пока не кончится ввод.
+fn want_tick(hwnd: HWND, at: Instant) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| { std::thread::spawn(pacer); });
+    let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.iter().any(|x| x.0 == hwnd as isize) { w.push((hwnd as isize, at)); }
+    WAKE.notify_one();
+}
+
+fn pacer() {
+    let mut short = 0;
+    loop {
+        {
+            let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
+            while w.is_empty() { w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner()); }
+        }
+        let t = Instant::now();
+        let ok = unsafe { DwmFlush() } == 0;
+        // экран погашен или DWM занят: ждать кадра не на чем
+        short = if t.elapsed() < Duration::from_micros(300) { short + 1 } else { 0 };
+        if !ok || short > 2 { std::thread::sleep(Duration::from_millis(8)); }
+        let now = Instant::now();
+        WANT.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(h, at)| {
+            if at > now { return true; }
+            unsafe { PostMessageW(h as HWND, WM_APP_TICK, 0, 0); }
+            false
+        });
+    }
+}
+
 pub fn window_count() -> usize { WINS.with(|w| w.borrow().len()) }
 
 /// доступ к виду окна другого окна (через later, чтобы не было повторного заимствования)
@@ -215,7 +326,13 @@ pub fn set_zoom(hwnd: HWND, k: f32) {
 pub fn dpi_scale(hwnd: HWND) -> f32 {
     let d = unsafe { GetDpiForWindow(hwnd) };
     let z = ZOOM.with(|z| z.borrow().get(&(hwnd as isize)).copied().unwrap_or(1.0));
-    (if d == 0 { 1.0 } else { d as f32 / 96.0 }) * z
+    (if d == 0 { 1.0 } else { d as f32 / 96.0 }) * z * hi_res(d)
+}
+
+/// На экране 2K и выше при масштабе Windows 100 % подписи выходят высотой в 8–9 точек и плохо читаются:
+/// оболочка рисует себя на четверть крупнее. Масштаб Windows и другие программы не меняются.
+pub fn hi_res(dpi: u32) -> f32 {
+    if dpi <= 96 && unsafe { GetSystemMetrics(SM_CYSCREEN) } >= 1400 { 1.25 } else { 1.0 }
 }
 
 pub fn init_process() {
@@ -245,7 +362,8 @@ pub struct Spec<'a> {
 impl<'a> Spec<'a> {
     pub fn app(class: &'a str, title: &'a str, w_dp: f32, h_dp: f32) -> Self {
         // по центру основного монитора с учётом масштаба
-        let dpi = unsafe { GetDpiForSystem() } as f32 / 96.0;
+        let d = unsafe { GetDpiForSystem() };
+        let dpi = d as f32 / 96.0 * hi_res(d);
         let (sw, sh) = crate::util::work_area();
         let w = ((w_dp * dpi) as i32).min(sw.2 - sw.0 - 40);
         let h = ((h_dp * dpi) as i32).min(sw.3 - sw.1 - 40);
@@ -297,11 +415,11 @@ pub fn create(spec: Spec, view: Box<dyn View>) -> HWND {
             buf: Vec::new(),
             dib: None,
             active: false,
-            anim_on: false,
             tracking: false,
             anims: Anims::default(),
             last_frame: 0.0,
             pending: false,
+            enter: None,
             high: 0,
         }));
         PENDING.with(|p| *p.borrow_mut() = Some(st.clone()));
@@ -310,6 +428,13 @@ pub fn create(spec: Spec, view: Box<dyn View>) -> HWND {
         PENDING.with(|p| *p.borrow_mut() = None);
         if hwnd.is_null() { return hwnd; }
         st.borrow_mut().scale = dpi_scale(hwnd);
+        if crate::util::is_admin() {
+            // Проводник и обычные программы шлют нам сообщения, а Windows не пускает их к окну с высшими правами
+            for m in [WM_COPYDATA, WM_SETTINGCHANGE, WM_DROPFILES, 0x0049, crate::shell::APPBAR_MSG, crate::util::theme_msg(), crate::util::settings_msg(),
+                      RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()), RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())] {
+                ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, std::ptr::null_mut());
+            }
+        }
         if spec.kind == Kind::App {
             // тень рисует DWM; рамку внутрь не расширяем, иначе в скруглённых углах видна её полоска
             let on: i32 = 2;
@@ -380,6 +505,10 @@ fn window_rect(hwnd: HWND) -> RECT {
 }
 
 fn frame_and_present(hwnd: HWND, g: &mut WinState) {
+    let began = Instant::now();
+    // окно уже растворяется: последний кадр менять незачем
+    if g.enter.is_some_and(|e| e.out) { return; }
+    g.pending = false;
     let (w, h) = if g.kind == Kind::Layered {
         let rc = window_rect(hwnd);
         (rc.right - rc.left, rc.bottom - rc.top)
@@ -392,13 +521,14 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
     if need_new { g.canvas = Some(Canvas::new(w as u32, h as u32, s)); }
     let p = pal();
     let maximized = unsafe { IsZoomed(hwnd) } != 0;
-    if g.pending { g.pending = false; unsafe { KillTimer(hwnd, COALESCE_TIMER); } }
     let t = now();
     let dt = if g.last_frame == 0.0 { 0.016 } else { ((t - g.last_frame) as f32).clamp(0.0, 0.1) };
     g.last_frame = t;
     let WinState { view, canvas, inp, out, active, kind, anims, .. } = g;
     let c = canvas.as_mut().unwrap();
-    if *kind == Kind::Layered { c.clear(crate::gfx::Rgba(0, 0, 0, 0)); } else { c.clear(p.bg); }
+    out.fresh = need_new;
+    out.dirty = None;
+    if !need_new && view.keeps() {} else if *kind == Kind::Layered { c.clear(crate::gfx::Rgba(0, 0, 0, 0)); } else { c.clear(p.bg); }
     let prev = std::mem::take(&mut out.overlays);
     out.caption.clear();
     out.nodrag.clear();
@@ -415,20 +545,26 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
     }
     g.inp.clear_transient();
     present(hwnd, g);
-    let want = g.out.animate;
-    if want != g.anim_on {
-        g.anim_on = want;
-        unsafe {
-            if want { SetTimer(hwnd, ANIM_TIMER, 16, None); } else { KillTimer(hwnd, ANIM_TIMER); }
-        }
+    if g.out.animate || g.view.paced() {
+        g.pending = true;
+        // тяжёлому кадру — передышка, чтобы ввод не ждал; невидимому окну частые кадры ни к чему
+        let rest = if visible(hwnd) { began.elapsed().mul_f32(0.3) } else { Duration::from_millis(30) };
+        want_tick(hwnd, Instant::now() + rest);
     }
     apply_cursor(g.out.cursor, g.inp.inside);
 }
 
-/// перерисовать чуть позже: таймер идёт после ввода, так что пачка движений мыши даёт один кадр
+/// ждёт ли окно ещё одно такое сообщение (его wParam)
+fn queued(hwnd: HWND, msg: u32) -> Option<usize> {
+    unsafe {
+        let mut m: MSG = std::mem::zeroed();
+        (PeekMessageW(&mut m, hwnd, msg, msg, PM_NOREMOVE) != 0).then_some(m.wParam)
+    }
+}
+
+/// перерисовать в ближайший кадр: сколько бы движений мыши ни пришло, рисуем один раз
 fn schedule(hwnd: HWND, g: &mut WinState) {
-    if g.anim_on { return; } // и так перерисуется по таймеру анимации
-    if !g.pending { g.pending = true; unsafe { SetTimer(hwnd, COALESCE_TIMER, 8, None); } }
+    if !g.pending { g.pending = true; want_tick(hwnd, Instant::now()); }
 }
 
 fn apply_cursor(c: Cursor, inside: bool) {
@@ -488,6 +624,11 @@ fn present(hwnd: HWND, g: &mut WinState) {
                     g.dib = Some((dc, bmp, bits as *mut u8, w, h));
                 }
                 let (dc, _, bits, _, _) = g.dib.unwrap();
+                if let (Some(rs), true, None) = (g.out.dirty.take(), ok, &g.enter) {
+                    present_parts(hwnd, dc, std::slice::from_raw_parts_mut(bits, d.len()), d, (w, h), &rs);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return;
+                }
                 let dst = std::slice::from_raw_parts_mut(bits, d.len());
                 for (o, i) in dst.chunks_exact_mut(4).zip(d.chunks_exact(4)) {
                     o[0] = i[2];
@@ -496,14 +637,50 @@ fn present(hwnd: HWND, g: &mut WinState) {
                     o[3] = i[3];
                 }
                 let rc = window_rect(hwnd);
-                let pos = POINT { x: rc.left, y: rc.top };
+                let (shift, alpha) = match &mut g.enter {
+                    Some(e) => { let (sh, a, _) = e.at(now(), g.scale); let d = sh - e.shift; e.shift = sh; (d, a) }
+                    None => (0, 255),
+                };
+                let pos = POINT { x: rc.left, y: rc.top + shift };
                 let size = SIZE { cx: w, cy: h };
                 let src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
                 UpdateLayeredWindow(hwnd, screen, &pos, &size, dc, &src, 0, &blend, ULW_ALPHA);
                 ReleaseDC(std::ptr::null_mut(), screen);
             }
         }
+    }
+}
+
+/// обновить только изменившиеся места окна-слоя: на большом экране полный кадр стоит десятки миллисекунд
+unsafe fn present_parts(hwnd: HWND, dc: HDC, dst: &mut [u8], d: &[u8], (w, h): (i32, i32), rs: &[RECT]) {
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let src = POINT { x: 0, y: 0 };
+    let size = SIZE { cx: w, cy: h };
+    for (n, r) in rs.iter().enumerate() {
+        // место внутри другого уже уйдёт вместе с ним
+        let within = |o: &RECT| o.left <= r.left && o.top <= r.top && o.right >= r.right && o.bottom >= r.bottom;
+        if rs.iter().enumerate().any(|(k, o)| k != n && within(o) && (k < n || !(o.left == r.left && o.top == r.top && o.right == r.right && o.bottom == r.bottom))) { continue; }
+        let r = RECT { left: r.left.clamp(0, w), top: r.top.clamp(0, h), right: r.right.clamp(0, w), bottom: r.bottom.clamp(0, h) };
+        if r.right <= r.left || r.bottom <= r.top { continue; }
+        for y in r.top..r.bottom {
+            let (a, b) = (((y * w + r.left) * 4) as usize, ((y * w + r.right) * 4) as usize);
+            for (o, i) in dst[a..b].chunks_exact_mut(4).zip(d[a..b].chunks_exact(4)) {
+                o[0] = i[2];
+                o[1] = i[1];
+                o[2] = i[0];
+                o[3] = i[3];
+            }
+        }
+        let mut u: UPDATELAYEREDWINDOWINFO = std::mem::zeroed();
+        u.cbSize = std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32;
+        u.psize = &size;
+        u.hdcSrc = dc;
+        u.pptSrc = &src;
+        u.pblend = &blend;
+        u.dwFlags = ULW_ALPHA;
+        u.prcDirty = &r;
+        UpdateLayeredWindowIndirect(hwnd, &u);
     }
 }
 
@@ -544,11 +721,14 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 }
 
 pub fn show(hwnd: HWND, activate: bool) {
+    // окно-слой помнит кадр с прошлого раза: без нового кадра оно сначала мелькнуло бы готовым, а потом появилось ещё раз
+    let fresh = !visible(hwnd);
+    if fresh { render(hwnd); }
     unsafe {
         ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
     }
     if activate { force_foreground(hwnd); }
-    render(hwnd);
+    if !fresh { render(hwnd); }
 }
 
 /// вывести своё окно на передний план, даже если система бережёт фокус чужого
@@ -610,7 +790,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let Ok(mut g) = st.try_borrow_mut() else { return DefWindowProcW(hwnd, msg, wp, lp) };
+    let Ok(mut g) = st.try_borrow_mut() else {
+        // окно занято (открыто меню Windows): кадр не теряем
+        if msg == WM_APP_TICK { want_tick(hwnd, Instant::now() + Duration::from_millis(16)); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    if msg == WM_DISPLAYCHANGE { g.scale = dpi_scale(hwnd); redraw(hwnd); }
     if let Some(r) = g.view.message(hwnd, msg, wp, lp) { return r; }
     let kind = g.kind;
     match msg {
@@ -682,7 +867,7 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             0
         }
         WM_DPICHANGED => {
-            g.scale = (wp & 0xFFFF) as f32 / 96.0;
+            g.scale = dpi_scale(hwnd);
             if kind == Kind::App {
                 let r = &*(lp as *const RECT);
                 drop(g);
@@ -724,9 +909,7 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
         }
         WM_ERASEBKGND => 1,
         WM_TIMER => {
-            if wp == ANIM_TIMER || wp == COALESCE_TIMER {
-                frame_and_present(hwnd, &mut g);
-            } else if wp == 0xB11C {
+            if wp == 0xB11C {
                 // мигание курсора в поле ввода: кадр сам заведёт таймер снова, если поле в фокусе
                 KillTimer(hwnd, wp);
                 frame_and_present(hwnd, &mut g);
@@ -735,6 +918,19 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             }
             0
         }
+        // щелчки и клавиши важнее анимации: кадр подождёт, пока они не обработаны
+        WM_APP_TICK if (GetQueueStatus(QS_MOUSEBUTTON | QS_KEY) >> 16) & (QS_MOUSEBUTTON | QS_KEY) != 0 && now() - g.last_frame < 0.12 => {
+            want_tick(hwnd, Instant::now());
+            0
+        }
+        WM_APP_TICK => {
+            if enter_step(hwnd, &mut g) { return 0; }
+            if g.view.paced() { g.view.timer(hwnd, 1); }
+            frame_and_present(hwnd, &mut g);
+            0
+        }
+        // догрузился значок, а окно ещё выезжает: полный кадр нарисуем, когда доедет
+        WM_APP_REDRAW if g.enter.is_some_and(|e| e.t0.is_some()) && visible(hwnd) => 0,
         WM_APP_REDRAW => {
             frame_and_present(hwnd, &mut g);
             0
@@ -753,13 +949,19 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             g.inp.mx = x as f32 / s;
             g.inp.my = y as f32 / s;
             g.inp.inside = true;
+            // кнопку отпустили, пока окно было занято: не считать её нажатой вечно
+            if g.inp.down && wp & 1 == 0 {
+                g.inp.down = false;
+                g.inp.active = 0;
+                ReleaseCapture();
+            }
             if !g.tracking {
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 TrackMouseEvent(&mut tme);
                 g.tracking = true;
             }
             mods(&mut g.inp);
-            if g.inp.down { frame_and_present(hwnd, &mut g); } else { schedule(hwnd, &mut g); }
+            schedule(hwnd, &mut g);
             0
         }
         WM_MOUSELEAVE => {
@@ -836,9 +1038,14 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // буква придёт следом отдельным сообщением: рисуем один раз, вместе с ней
+            let text = msg == WM_KEYDOWN && matches!(wp, 0x20 | 0x30..=0x5A | 0x60..=0x6F | 0xBA..=0xE7) && queued(hwnd, WM_CHAR).is_some_and(|c| c >= 32 && c != 127);
+            // управляющая клавиша после непоказанных букв: сначала буквы, иначе порядок собьётся
+            if !text && !g.inp.chars.is_empty() { frame_and_present(hwnd, &mut g); }
             mods(&mut g.inp);
             let k = Key { vk: wp as u16, ctrl: g.inp.ctrl, shift: g.inp.shift, alt: g.inp.alt };
             g.inp.keys.push(k);
+            if text { return 0; }
             frame_and_present(hwnd, &mut g);
             if msg == WM_SYSKEYDOWN { drop(g); return DefWindowProcW(hwnd, msg, wp, lp); }
             0
@@ -852,7 +1059,8 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             if let Some(c) = char::from_u32(u) {
                 if !c.is_control() {
                     g.inp.chars.push(c);
-                    frame_and_present(hwnd, &mut g);
+                    // печатают быстрее, чем рисуется окно: догоняем одним кадром
+                    if queued(hwnd, WM_KEYDOWN).is_none() || now() - g.last_frame > 0.05 { frame_and_present(hwnd, &mut g); }
                 }
             }
             0

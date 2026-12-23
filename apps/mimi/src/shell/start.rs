@@ -11,7 +11,6 @@ use crate::widgets::*;
 use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Start, Search }
@@ -75,7 +74,7 @@ fn geometry(h: HWND, mode: Mode, content_h: f32) -> (i32, i32, i32, i32) {
     let (pw, ph) = ((w * s) as i32, (hh * s) as i32);
     let x = m.left + (m.right - m.left - pw) / 2;
     let y = match mode {
-        Mode::Start => m.bottom - ((super::dock::PILL_H + super::dock::MARGIN + 10.0) * s) as i32 - ph + (PAD * s) as i32,
+        Mode::Start => m.bottom - super::dock::height() - (10.0 * s) as i32 - ph + (PAD * s) as i32,
         Mode::Search => m.top + ((m.bottom - m.top) as f32 * 0.2) as i32,
     };
     (x, y, pw, ph)
@@ -110,13 +109,15 @@ pub fn toggle(mode: Mode) {
         st.sel = 0;
         st.sc.reset();
         st.menu.open = false;
-        st.shown_at = host::now();
         st.want_h = 72.0;
         if mode == Mode::Start { st.recent = crate::files::fs::recent(6); }
+        // список файлов читается не мгновенно: отсчёт появления — после него
+        st.shown_at = host::now();
     });
     let (x, y, w, hh) = geometry(h, mode, 72.0);
-    unsafe { SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, SWP_NOACTIVATE); }
-    host::show(h, true);
+    host::place_entering(h, x, y, w, hh);
+    // ~200 мс: Пуск поднимается от дока, поиск опускается сверху
+    host::show_enter(h, 0.2, if mode == Mode::Start { 22.0 } else { -12.0 });
     super::force_foreground(h);
     host::redraw(with(|s| s.dock));
 }
@@ -433,7 +434,7 @@ impl View for Start {
                     let h = ui.hwnd;
                     host::later(move || {
                         let (x, y, w, hh) = geometry(h, Mode::Search, need);
-                        unsafe { SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, SWP_NOACTIVATE); }
+                        host::place_entering(h, x, y, w, hh);
                     });
                 }
             }
@@ -461,16 +462,6 @@ impl View for Start {
         // щелчок мимо карточки закрывает
         if ui.inp.pressed && !ui.inside(cx, cy, cw, ch) { host::later(hide); }
         if ui.key(VK_ESCAPE) { host::later(hide); }
-        // появление: ~200 мс, Пуск поднимается от дока, поиск опускается сверху
-        if !host::reduced_motion() {
-            let t = ((host::now() - self.shown_at) as f32 / 0.2).clamp(0.0, 1.0);
-            if t < 1.0 {
-                let k = host::ease_out(t);
-                let dy = (1.0 - k) * if self.mode == Mode::Start { 22.0 } else { -12.0 };
-                ui.c.fade_shift(k.max(0.02), dy);
-                ui.animate();
-            }
-        }
     }
 
     fn activated(&mut self, _hwnd: HWND, active: bool) {

@@ -1,0 +1,754 @@
+//! Откаты: последние секунды игры всегда под рукой, Win+Alt+G сохраняет их в видео.
+//! Пишет отдельный процесс (`--replay`): сбой видеодрайвера не должен задеть оболочку.
+//! Картинку сжимает сама видеокарта, готовые кадры лежат во временных файлах, которые исчезают вместе с процессом.
+
+use crate::util::*;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{Interface, Result, GUID, PCWSTR, VARIANT};
+use windows::Win32::Foundation::{BOOL, HMODULE, POINT, RECT as WRECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::*;
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+const CLASS: &str = "MimiReplay";
+const MSG_SAVE: u32 = wm::WM_APP + 1;
+const MSG_STATE: u32 = wm::WM_APP + 2;
+const RATE: u32 = 48000;
+/// 100 нс — единица времени в видео
+const SEC: i64 = 10_000_000;
+
+pub const TIMES: [(u32, &str); 7] = [(15, "15 секунд"), (30, "30 секунд"), (60, "1 минута"), (120, "2 минуты"), (300, "5 минут"), (600, "10 минут"), (1200, "20 минут")];
+pub const HEIGHTS: [(u32, &str); 4] = [(0, "Как на экране"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
+pub const FPS: [u32; 3] = [30, 60, 120];
+pub const MIN_MBPS: u32 = 5;
+pub const MAX_MBPS: u32 = 100;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cfg { pub secs: u32, pub height: u32, pub fps: u32, pub mbps: u32, pub hevc: bool, pub dir: PathBuf, pub sound: bool, pub mic: bool, pub games: bool }
+
+pub fn cfg() -> Cfg {
+    let num = |k: &str, d: u32, lo: u32, hi: u32| setting(k).and_then(|s| s.parse().ok()).unwrap_or(d).clamp(lo, hi);
+    Cfg {
+        secs: num("ReplaySecs", 60, 5, 1200),
+        height: num("ReplayHeight", 0, 0, 4320),
+        fps: num("ReplayFps", 60, 24, 120),
+        mbps: num("ReplayMbps", 30, MIN_MBPS, MAX_MBPS),
+        hevc: setting("ReplayCodec").as_deref() == Some("hevc"),
+        dir: setting("ReplayDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join("Videos").join("Откаты")),
+        sound: flag("ReplaySound", true),
+        mic: flag("ReplayMic", false),
+        games: flag("ReplayGames", false),
+    }
+}
+
+impl Cfg {
+    /// сколько места займёт один откат, байт
+    pub fn size(&self) -> u64 { self.secs as u64 * (self.mbps as u64 * 125_000 + if self.sound || self.mic { 24_000 } else { 0 }) }
+    fn sign(&self) -> String { format!("{self:?}") }
+}
+
+// ------------------------------------------------------------------ со стороны оболочки
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State { Off, Starting, On, Waiting, Failed }
+
+fn window() -> windows_sys::Win32::Foundation::HWND { unsafe { wm::FindWindowW(wide(CLASS).as_ptr(), std::ptr::null()) } }
+
+/// привести запись в соответствие с настройками
+pub fn sync() {
+    let h = window();
+    let want = flag("Replay", false);
+    if !h.is_null() {
+        let mut b = [0u16; 1024];
+        let n = unsafe { wm::GetWindowTextW(h, b.as_mut_ptr(), 1024) };
+        if want && String::from_utf16_lossy(&b[..n.max(0) as usize]) == cfg().sign() { return; }
+        unsafe { wm::PostMessageW(h, wm::WM_CLOSE, 0, 0); }
+    }
+    if want { spawn_mimi(&["--replay"]); }
+}
+
+pub fn state() -> State {
+    if !flag("Replay", false) { return State::Off; }
+    let h = window();
+    if h.is_null() { return State::Starting; }
+    let mut r = 0usize;
+    unsafe { wm::SendMessageTimeoutW(h, MSG_STATE, 0, 0, wm::SMTO_ABORTIFHUNG, 100, &mut r); }
+    match r { 1 => State::On, 2 => State::Waiting, 3 => State::Failed, _ => State::Starting }
+}
+
+/// сохранить откат; game — окно игры. false — запись не идёт
+pub fn save(game: isize) -> bool {
+    let h = window();
+    if h.is_null() || !flag("Replay", false) { return false; }
+    unsafe { wm::PostMessageW(h, MSG_SAVE, game as usize, 0) != 0 }
+}
+
+// ------------------------------------------------------------------ хранилище
+
+#[derive(Clone, Copy, Debug)]
+struct Pkt { off: u64, len: u32, t: i64, key: bool }
+
+struct Seg { file: File, pkts: Vec<Pkt>, size: u64 }
+
+/// сжатые кадры за последние секунды, кусками по несколько секунд
+struct Store { dir: PathBuf, keep: i64, segs: VecDeque<Arc<Mutex<Seg>>>, n: u32 }
+
+impl Store {
+    fn new(dir: PathBuf, secs: u32) -> Self { let _ = std::fs::create_dir_all(&dir); Store { dir, keep: secs as i64 * SEC, segs: VecDeque::new(), n: 0 } }
+
+    fn push(&mut self, data: &[u8], t: i64, key: bool) -> std::io::Result<()> {
+        let fresh = match self.segs.back() { None => true, Some(s) => key && s.lock().unwrap().pkts.first().is_some_and(|p| t - p.t >= 5 * SEC) };
+        if fresh {
+            if !key { return Ok(()); }
+            self.n += 1;
+            // временный и удаляется при закрытии: после сбоя ничего не остаётся
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).share_mode(7)
+                .attributes(0x100).custom_flags(0x0400_0000).open(self.dir.join(format!("{}-{}.tmp", std::process::id(), self.n)))?;
+            self.segs.push_back(Arc::new(Mutex::new(Seg { file, pkts: Vec::new(), size: 0 })));
+            // первый кусок не нужен, когда следующий уже покрывает всё время
+            while self.segs.len() > 1 && self.segs[1].lock().unwrap().pkts.first().is_some_and(|p| t - p.t > self.keep) { self.segs.pop_front(); }
+        }
+        let mut s = self.segs.back().unwrap().lock().unwrap();
+        let mut done = 0;
+        while done < data.len() { done += s.file.seek_write(&data[done..], s.size + done as u64)?; }
+        let off = s.size;
+        s.pkts.push(Pkt { off, len: data.len() as u32, t, key });
+        s.size += data.len() as u64;
+        Ok(())
+    }
+
+    /// кадры последних `keep`: начало — на опорном кадре
+    fn tail(&self) -> Vec<(Arc<Mutex<Seg>>, Pkt)> {
+        let all: Vec<_> = self.segs.iter().flat_map(|s| { let p = s.lock().unwrap().pkts.clone(); p.into_iter().map(move |p| (s.clone(), p)) }).collect();
+        let Some(end) = all.last().map(|p| p.1.t) else { return all };
+        let from = all.iter().rposition(|p| p.1.key && end - p.1.t >= self.keep).or_else(|| all.iter().position(|p| p.1.key)).unwrap_or(0);
+        all[from..].to_vec()
+    }
+}
+
+/// время записи: стоит, пока запись на паузе
+#[derive(Default)]
+struct Clock { since: Option<Instant>, acc: i64 }
+
+impl Clock {
+    fn now(&self) -> i64 { self.acc + self.since.map_or(0, |s| (s.elapsed().as_nanos() / 100) as i64) }
+    fn run(&mut self, on: bool) {
+        if on == self.since.is_some() { return; }
+        self.acc = self.now();
+        self.since = on.then(Instant::now);
+    }
+}
+
+/// звук без сжатия, с привязкой к времени записи
+struct Pcm { base: i64, data: VecDeque<[i16; 2]>, keep: usize }
+
+impl Pcm {
+    fn new(secs: u32) -> Self { Pcm { base: 0, data: VecDeque::new(), keep: (secs as usize + 8) * RATE as usize } }
+
+    /// кусок, который закончился в момент `end` (в отсчётах)
+    fn push(&mut self, end: i64, s: &[[i16; 2]]) {
+        let start = end - s.len() as i64;
+        let have = self.base + self.data.len() as i64;
+        let slack = RATE as i64 / 20;
+        if start > have + slack {
+            // тишина: Windows в это время ничего не присылает
+            let gap = (start - have) as usize;
+            if gap >= self.keep { self.data.clear(); self.base = start; } else { self.data.extend(std::iter::repeat([0; 2]).take(gap)); }
+        } else if have > end + slack { return; }
+        self.data.extend(s);
+        while self.data.len() > self.keep { self.data.pop_front(); self.base += 1; }
+    }
+
+    fn get(&self, i: i64) -> [i16; 2] { if i < self.base { [0; 2] } else { self.data.get((i - self.base) as usize).copied().unwrap_or([0; 2]) } }
+}
+
+struct Shared { cfg: Cfg, clock: Mutex<Clock>, store: Mutex<Store>, kind: Mutex<Option<Kind>>, sound: Option<Mutex<Pcm>>, mic: Option<Mutex<Pcm>> }
+
+/// описание видео для файла
+#[derive(Clone)]
+struct Kind(IMFMediaType);
+unsafe impl Send for Kind {}
+
+static STATE: AtomicU32 = AtomicU32::new(0);
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+// ------------------------------------------------------------------ процесс записи
+
+static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+
+unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize) -> isize {
+    match msg {
+        MSG_SAVE => {
+            if let Some(s) = SHARED.lock().ok().and_then(|s| s.clone()) {
+                if !SAVING.swap(true, Ordering::SeqCst) {
+                    std::thread::spawn(move || {
+                        let r = save_now(&s, w as isize);
+                        SAVING.store(false, Ordering::SeqCst);
+                        match r {
+                            Ok(p) => { shell_cmd(&format!("replay:saved:{}", p.display())); }
+                            Err(e) => { log(&format!("replay save: {e}")); shell_cmd(&format!("replay:failed:{e}")); }
+                        }
+                    });
+                }
+            }
+            0
+        }
+        MSG_STATE => STATE.load(Ordering::SeqCst) as isize,
+        // дописать файл, если он сохраняется прямо сейчас
+        wm::WM_CLOSE | wm::WM_ENDSESSION if msg == wm::WM_CLOSE || w != 0 => {
+            wm::DestroyWindow(h);
+            let t = Instant::now();
+            while SAVING.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            std::process::exit(0);
+        }
+        _ => wm::DefWindowProcW(h, msg, w, l),
+    }
+}
+
+pub fn run() {
+    let cfg = cfg();
+    // прежняя запись закрывается по просьбе оболочки
+    let t = Instant::now();
+    while !window().is_null() { if t.elapsed() > Duration::from_secs(4) { return; } std::thread::sleep(Duration::from_millis(50)); }
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) { log(&format!("replay: {e}")); shell_cmd("replay:broken:"); return; }
+        let class = wide(CLASS);
+        let mut wc: wm::WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(proc);
+        wc.lpszClassName = class.as_ptr();
+        wm::RegisterClassW(&wc);
+        wm::CreateWindowExW(wm::WS_EX_TOOLWINDOW, class.as_ptr(), wide(&cfg.sign()).as_ptr(), wm::WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+    }
+    let tmp = PathBuf::from(env("LOCALAPPDATA")).join("MimiOS").join("replay");
+    let s = Arc::new(Shared {
+        clock: Mutex::default(), store: Mutex::new(Store::new(tmp, cfg.secs)), kind: Mutex::new(None),
+        sound: cfg.sound.then(|| Mutex::new(Pcm::new(cfg.secs))), mic: cfg.mic.then(|| Mutex::new(Pcm::new(cfg.secs))), cfg,
+    });
+    *SHARED.lock().unwrap() = Some(s.clone());
+    for mic in [false, true] { let s = s.clone(); if (if mic { &s.mic } else { &s.sound }).is_some() { std::thread::spawn(move || listen(&s, mic)); } }
+    std::thread::spawn(move || video(&s));
+    unsafe {
+        let mut m: wm::MSG = std::mem::zeroed();
+        while wm::GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { wm::DispatchMessageW(&m); }
+    }
+}
+
+// ------------------------------------------------------------------ звук
+
+fn listen(s: &Shared, mic: bool) {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    loop {
+        // устройство сменили или вытащили — начинаем заново с новым основным
+        let _ = unsafe { listen_device(s, mic) };
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+unsafe fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<(IMMDevice, String)> {
+    let d = en.GetDefaultAudioEndpoint(flow, eConsole)?;
+    let p = d.GetId()?;
+    let id = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as _));
+    Ok((d, id))
+}
+
+unsafe fn listen_device(s: &Shared, mic: bool) -> Result<()> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let flow = if mic { eCapture } else { eRender };
+    let (dev, id) = default_id(&en, flow)?;
+    let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let f = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | if mic { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
+    c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SEC / 5, 0, &f, None)?;
+    let cap: IAudioCaptureClient = c.GetService()?;
+    c.Start()?;
+    let ring = if mic { &s.mic } else { &s.sound }.as_ref().unwrap();
+    let mut check = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        loop {
+            let mut n = cap.GetNextPacketSize()?;
+            if n == 0 { break; }
+            let (mut p, mut fl) = (std::ptr::null_mut(), 0u32);
+            cap.GetBuffer(&mut p, &mut n, &mut fl, None, None)?;
+            let (t, on) = { let c = s.clock.lock().unwrap(); (c.now(), c.since.is_some()) };
+            if on && n > 0 {
+                let end = t * RATE as i64 / SEC;
+                let silent = fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                if silent { ring.lock().unwrap().push(end, &vec![[0; 2]; n as usize]); }
+                else { ring.lock().unwrap().push(end, std::slice::from_raw_parts(p as *const [i16; 2], n as usize)); }
+            }
+            cap.ReleaseBuffer(n)?;
+        }
+        if check.elapsed() > Duration::from_secs(2) {
+            check = Instant::now();
+            if default_id(&en, flow)?.1 != id { let _ = c.Stop(); return Ok(()); }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ картинка
+
+fn video(s: &Shared) {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    let mut fails = 0;
+    loop {
+        let began = Instant::now();
+        let r = unsafe { session(s) };
+        s.clock.lock().unwrap().run(false);
+        if began.elapsed() > Duration::from_secs(20) { fails = 0; }
+        if let Err(e) = r {
+            log(&format!("replay: {e}"));
+            fails += 1;
+            // экран входа и запрос прав временно закрывают доступ к экрану, поэтому пробуем и дальше, но реже
+            if fails == 5 { STATE.store(3, Ordering::SeqCst); shell_cmd("replay:broken:"); }
+        }
+        std::thread::sleep(Duration::from_millis(if fails < 5 { 700 } else { 10_000 }));
+    }
+}
+
+/// на переднем плане игра: окно занимает весь экран и это не рабочий стол
+fn game_in_front() -> bool {
+    unsafe {
+        let h = wm::GetForegroundWindow();
+        if h.is_null() || matches!(crate::shell::wins::class_name(h as isize).as_str(), "Progman" | "WorkerW") { return false; }
+        let mut r = std::mem::zeroed();
+        wm::GetWindowRect(h, &mut r);
+        let m = primary_monitor();
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+unsafe fn screen() -> Result<(IDXGIAdapter1, IDXGIOutput1)> {
+    let want = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+    for i in 0.. {
+        let a = f.EnumAdapters1(i)?;
+        for j in 0.. {
+            let Ok(o) = a.EnumOutputs(j) else { break };
+            if o.GetDesc()?.Monitor == want { return Ok((a, o.cast()?)); }
+        }
+    }
+    unreachable!()
+}
+
+unsafe fn texture(d: &ID3D11Device, w: u32, h: u32, f: DXGI_FORMAT, bind: i32, misc: i32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind as u32, CPUAccessFlags: 0, MiscFlags: misc as u32 };
+    let mut t = None;
+    d.CreateTexture2D(&desc, None, Some(&mut t))?;
+    Ok(t.unwrap())
+}
+
+fn pair(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
+
+unsafe fn video_type(sub: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+    t.SetUINT64(&MF_MT_FRAME_SIZE, pair(w, h))?;
+    t.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
+    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+    Ok(t)
+}
+
+/// сжатие на видеокарте, которая показывает этот экран
+unsafe fn encoder(dev: &ID3D11Device, c: &Cfg, w: u32, h: u32) -> Result<(IMFTransform, IMFDXGIDeviceManager)> {
+    let sub = if c.hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+    let (mut tok, mut mgr) = (0u32, None);
+    MFCreateDXGIDeviceManager(&mut tok, &mut mgr)?;
+    let mgr = mgr.unwrap();
+    mgr.ResetDevice(dev, tok)?;
+    let (i, o) = (MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 }, MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub });
+    let (mut list, mut n) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0u32);
+    MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&i), Some(&o), &mut list, &mut n)?;
+    let acts: Vec<IMFActivate> = (0..n as usize).filter_map(|k| std::ptr::read(list.add(k))).collect();
+    CoTaskMemFree(Some(list as _));
+    let mut last = windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
+    for a in acts {
+        // кодировщик другой видеокарты откажется от нашего устройства — берём следующий
+        let r = (|| -> Result<IMFTransform> {
+            let t: IMFTransform = a.ActivateObject()?;
+            t.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
+            if let Ok(api) = t.cast::<ICodecAPI>() {
+                let bits = c.mbps * 1_000_000;
+                for (k, v) in [(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32), (CODECAPI_AVEncCommonMeanBitRate, bits), (CODECAPI_AVEncCommonMaxBitRate, bits / 2 * 3), (CODECAPI_AVEncMPVGOPSize, c.fps), (CODECAPI_AVEncMPVDefaultBPictureCount, 0)] {
+                    let _ = api.SetValue(&k, &VARIANT::from(v));
+                }
+            }
+            let ot = video_type(&sub, w, h, c.fps)?;
+            ot.SetUINT32(&MF_MT_AVG_BITRATE, c.mbps * 1_000_000)?;
+            if !c.hevc { ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?; }
+            t.SetOutputType(0, &ot, 0)?;
+            t.SetInputType(0, &video_type(&MFVideoFormat_NV12, w, h, c.fps)?, 0)?;
+            Ok(t)
+        })();
+        match r { Ok(t) => return Ok((t, mgr)), Err(e) => last = e }
+    }
+    Err(last)
+}
+
+/// перевод кадра экрана в размер и цвета видео
+struct Scaler { vd: ID3D11VideoDevice, vc: ID3D11VideoContext, en: ID3D11VideoProcessorEnumerator, vp: ID3D11VideoProcessor }
+
+impl Scaler {
+    unsafe fn new(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, (sw, sh): (u32, u32), (w, h): (u32, u32), fps: u32) -> Result<Self> {
+        let (vd, vc): (ID3D11VideoDevice, ID3D11VideoContext) = (dev.cast()?, ctx.cast()?);
+        let r = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
+        let en = vd.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC { InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, InputFrameRate: r, InputWidth: sw, InputHeight: sh, OutputFrameRate: r, OutputWidth: w, OutputHeight: h, Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY })?;
+        let vp = vd.CreateVideoProcessor(&en, 0)?;
+        // экран — полный диапазон RGB, видео — BT.709 с диапазоном 16–235
+        vc.VideoProcessorSetStreamColorSpace(&vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+        vc.VideoProcessorSetOutputColorSpace(&vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 });
+        vc.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+        vc.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        Ok(Scaler { vd, vc, en, vp })
+    }
+    unsafe fn input(&self, t: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } } };
+        let mut v = None;
+        self.vd.CreateVideoProcessorInputView(t, &self.en, &d, Some(&mut v))?;
+        Ok(v.unwrap())
+    }
+    unsafe fn output(&self, t: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorOutputView> {
+        let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } } };
+        let mut v = None;
+        self.vd.CreateVideoProcessorOutputView(t, &self.en, &d, Some(&mut v))?;
+        Ok(v.unwrap())
+    }
+    unsafe fn run(&self, from: &ID3D11VideoProcessorInputView, to: &ID3D11VideoProcessorOutputView) -> Result<()> {
+        let mut s = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), ..Default::default() };
+        s.pInputSurface = std::mem::ManuallyDrop::new(Some(from.clone()));
+        let r = self.vc.VideoProcessorBlt(&self.vp, to, 0, std::slice::from_ref(&s));
+        std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
+        r
+    }
+}
+
+/// видна ли стрелка на записываемом экране и где
+unsafe fn cursor(org: &WRECT) -> Option<(wm::HCURSOR, i32, i32)> {
+    let mut ci: wm::CURSORINFO = std::mem::zeroed();
+    ci.cbSize = std::mem::size_of::<wm::CURSORINFO>() as u32;
+    if wm::GetCursorInfo(&mut ci) == 0 || ci.flags != wm::CURSOR_SHOWING || ci.hCursor.is_null() { return None; }
+    let (x, y) = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+    if x < org.left || y < org.top || x >= org.right || y >= org.bottom { return None; }
+    let mut ii: wm::ICONINFO = std::mem::zeroed();
+    if wm::GetIconInfo(ci.hCursor, &mut ii) == 0 { return None; }
+    for b in [ii.hbmMask, ii.hbmColor] { if !b.is_null() { windows_sys::Win32::Graphics::Gdi::DeleteObject(b as _); } }
+    Some((ci.hCursor, x - org.left - ii.xHotspot as i32, y - org.top - ii.yHotspot as i32))
+}
+
+unsafe fn session(s: &Shared) -> Result<()> {
+    let c = &s.cfg;
+    let (adapter, out) = screen()?;
+    let org = out.GetDesc()?.DesktopCoordinates;
+    let (sw, sh) = ((org.right - org.left) as u32, (org.bottom - org.top) as u32);
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+    let _ = dev.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+    // игра занимает видеокарту целиком: без приоритета кадры записи ждали бы её
+    let _ = dev.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7);
+    let mut dup = Some(out.DuplicateOutput(&dev)?);
+
+    let h = (if c.height == 0 { sh } else { c.height.min(sh) }) & !1;
+    let w = (sw as u64 * h as u64 / sh as u64) as u32 & !1;
+    let bgra = |misc| texture(&dev, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0, misc);
+    let (desk, comp) = (bgra(0)?, bgra(D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0)?);
+    let sc = Scaler::new(&dev, &ctx, (sw, sh), (w, h), c.fps)?;
+    let (desk_in, comp_in) = (sc.input(&desk)?, sc.input(&comp)?);
+    let mut pool = Vec::new();
+    for _ in 0..16 { let t = texture(&dev, w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0, 0)?; let v = sc.output(&t)?; pool.push((t, v)); }
+
+    let (enc, _mgr) = encoder(&dev, c, w, h)?;
+    let ev: IMFMediaEventGenerator = enc.cast()?;
+    enc.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+    enc.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+    // кадры прежнего размера с новыми в один файл не сложить
+    s.store.lock().unwrap().segs.clear();
+    *s.kind.lock().unwrap() = None;
+
+    let step = SEC / c.fps as i64;
+    let (mut needs, mut slot, mut next, mut last_t) = (0i32, 0usize, 0i64, i64::MIN);
+    let (mut have, mut checked) = (false, Instant::now() - Duration::from_secs(5));
+    let mut on = false;
+    loop {
+        // игра то открывается, то сворачивается: проверяем дважды в секунду
+        if checked.elapsed() > Duration::from_millis(500) {
+            checked = Instant::now();
+            on = !c.games || game_in_front();
+            let mut ck = s.clock.lock().unwrap();
+            let was = ck.since.is_some();
+            ck.run(on);
+            if on && !was { next = ck.now(); }
+            STATE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+        }
+        // готовое от видеокарты
+        loop {
+            let e = match ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) { Ok(e) => e, Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break, Err(e) => return Err(e) };
+            let ty = MF_EVENT_TYPE(e.GetType()? as i32);
+            if ty == METransformNeedInput { needs += 1; }
+            else if ty == METransformHaveOutput { take(s, &enc)?; }
+            else if ty == MEError { e.GetStatus()?.ok()?; }
+        }
+        if !on { std::thread::sleep(Duration::from_millis(100)); continue; }
+        let now = s.clock.lock().unwrap().now();
+        if now < next { std::thread::sleep(Duration::from_micros((((next - now) / 10) as u64).clamp(200, 4000))); continue; }
+        // сильно отстали (компьютер спал) — не догоняем
+        if now - next > SEC / 2 { next = now; }
+        let t = next;
+        next += step;
+
+        // свежая картинка, если экран изменился
+        if dup.is_none() { dup = out.DuplicateOutput(&dev).ok(); }
+        if let Some(d) = &dup {
+            let (mut fi, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
+            match d.AcquireNextFrame(if have { 0 } else { 100 }, &mut fi, &mut res) {
+                Ok(()) => {
+                    let r = (|| -> Result<bool> {
+                        let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
+                        let mut td = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut td);
+                        if td.Width != sw || td.Height != sh { return Ok(false); }
+                        if fi.LastPresentTime != 0 || !have { ctx.CopyResource(&desk, &tex); have = true; }
+                        Ok(true)
+                    })();
+                    let _ = d.ReleaseFrame();
+                    // экран сменил размер: начать с новым
+                    if !r? { return Ok(()); }
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    dup = None;
+                    let (_, o) = screen()?;
+                    let r = o.GetDesc()?.DesktopCoordinates;
+                    if (r.right - r.left) as u32 != sw || (r.bottom - r.top) as u32 != sh { return Ok(()); }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // видеокарта не успевает — кадр пропускаем, время идёт дальше
+        if !have || needs <= 0 || t <= last_t { continue; }
+        let (tex, view) = &pool[slot];
+        slot = (slot + 1) % pool.len();
+        match cursor(&org) {
+            Some((cur, x, y)) => {
+                ctx.CopyResource(&comp, &desk);
+                let surf: IDXGISurface1 = comp.cast()?;
+                if let Ok(dc) = surf.GetDC(false) {
+                    wm::DrawIconEx(dc.0 as _, x, y, cur, 0, 0, 0, std::ptr::null_mut(), wm::DI_NORMAL);
+                    let _ = surf.ReleaseDC(None);
+                }
+                sc.run(&comp_in, view)?;
+            }
+            None => sc.run(&desk_in, view)?,
+        }
+        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
+        let len = buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+        buf.SetCurrentLength(len)?;
+        let sm = MFCreateSample()?;
+        sm.AddBuffer(&buf)?;
+        sm.SetSampleTime(t)?;
+        sm.SetSampleDuration(step)?;
+        enc.ProcessInput(0, &sm, 0)?;
+        needs -= 1;
+        last_t = t;
+    }
+}
+
+/// забрать у видеокарты сжатый кадр
+unsafe fn take(s: &Shared, enc: &IMFTransform) -> Result<()> {
+    let mut o = [MFT_OUTPUT_DATA_BUFFER::default()];
+    let mut st = 0u32;
+    let r = enc.ProcessOutput(0, &mut o, &mut st);
+    let sm = std::mem::ManuallyDrop::take(&mut o[0].pSample);
+    drop(std::mem::ManuallyDrop::take(&mut o[0].pEvents));
+    if let Err(e) = r {
+        if e.code() == MF_E_TRANSFORM_STREAM_CHANGE { return enc.SetOutputType(0, &enc.GetOutputAvailableType(0, 0)?, 0); }
+        return Err(e);
+    }
+    let Some(sm) = sm else { return Ok(()) };
+    let b = sm.ConvertToContiguousBuffer()?;
+    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+    b.Lock(&mut p, None, Some(&mut n))?;
+    let key = sm.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+    let r = s.store.lock().unwrap().push(std::slice::from_raw_parts(p, n as usize), sm.GetSampleTime()?, key);
+    b.Unlock()?;
+    if let Err(e) = r { return Err(windows::core::Error::from(e)); }
+    let mut k = s.kind.lock().unwrap();
+    if k.is_none() { *k = Some(Kind(enc.GetOutputCurrentType(0)?)); }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ сохранение
+
+/// имя папки и файла из названия программы
+fn clean(name: &str) -> String {
+    let s: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c)).collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() { "Рабочий стол".into() } else { s.chars().take(60).collect() }
+}
+
+fn game_name(h: isize) -> String {
+    let mut pid = 0u32;
+    unsafe { wm::GetWindowThreadProcessId(h as _, &mut pid); }
+    let exe = crate::sys::procs::exe_path(pid).unwrap_or_default();
+    let stem = Path::new(&exe).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if stem.eq_ignore_ascii_case("explorer") || stem.eq_ignore_ascii_case("mimi") { return clean(""); }
+    clean(&stem)
+}
+
+fn save_now(s: &Shared, game: isize) -> std::result::Result<PathBuf, String> {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    let pk = s.store.lock().unwrap().tail();
+    let kind = s.kind.lock().unwrap().clone();
+    let (Some(kind), true) = (kind, pk.len() > 1) else { return Err("Пока нечего сохранять: запись только началась.".into()) };
+    let name = game_name(game);
+    let dir = s.cfg.dir.join(&name);
+    std::fs::create_dir_all(&dir).map_err(|_| format!("Не получилось открыть папку {}", s.cfg.dir.display()))?;
+    let t = local_time();
+    let path = dir.join(format!("{name} {}-{:02}-{:02} {:02}-{:02}-{:02}.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
+    unsafe { write(s, &pk, &kind.0, &path) }.map_err(|e| { let _ = std::fs::remove_file(&path); log(&format!("replay write: {e}")); "Не получилось записать файл. Проверь, есть ли место на диске.".to_string() })?;
+    Ok(path)
+}
+
+unsafe fn sample(data: &[u8], t: i64, d: i64) -> Result<IMFSample> {
+    let b = MFCreateMemoryBuffer(data.len() as u32)?;
+    let mut p = std::ptr::null_mut();
+    b.Lock(&mut p, None, None)?;
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    b.Unlock()?;
+    b.SetCurrentLength(data.len() as u32)?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&b)?;
+    s.SetSampleTime(t)?;
+    s.SetSampleDuration(d)?;
+    Ok(s)
+}
+
+unsafe fn write(s: &Shared, pk: &[(Arc<Mutex<Seg>>, Pkt)], kind: &IMFMediaType, path: &Path) -> Result<()> {
+    let mut at = None;
+    MFCreateAttributes(&mut at, 1)?;
+    let at = at.unwrap();
+    at.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+    let sw = MFCreateSinkWriterFromURL(PCWSTR(wide(&path.to_string_lossy()).as_ptr()), None, &at)?;
+    // видео уже сжато: в файл идёт как есть
+    let vs = sw.AddStream(kind)?;
+    sw.SetInputMediaType(vs, kind, None)?;
+    let sound = s.sound.is_some() || s.mic.is_some();
+    let mut au = 0;
+    if sound {
+        let ty = |sub: &GUID| -> Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            Ok(t)
+        };
+        let o = ty(&MFAudioFormat_AAC)?;
+        o.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
+        au = sw.AddStream(&o)?;
+        let i = ty(&MFAudioFormat_PCM)?;
+        i.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+        i.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
+        sw.SetInputMediaType(au, &i, None)?;
+    }
+    sw.BeginWriting()?;
+    let (t0, step) = (pk[0].1.t, SEC / s.cfg.fps as i64);
+    let end = pk[pk.len() - 1].1.t + step - t0;
+    // звук кусками по 0,1 с, вперемежку с видео
+    let chunk = RATE as i64 / 10;
+    let first = t0 * RATE as i64 / SEC;
+    let mut pos = 0i64;
+    let mut buf = Vec::new();
+    for (i, (seg, p)) in pk.iter().enumerate() {
+        while sound && pos * SEC / RATE as i64 <= p.t - t0 {
+            let t = pos * SEC / RATE as i64;
+            if t >= end { break; }
+            let mut mix = vec![[0i32; 2]; chunk as usize];
+            for r in [&s.sound, &s.mic].into_iter().flatten() {
+                let r = r.lock().unwrap();
+                for (k, m) in mix.iter_mut().enumerate() { let v = r.get(first + pos + k as i64); m[0] += v[0] as i32; m[1] += v[1] as i32; }
+            }
+            let b: Vec<u8> = mix.iter().flatten().flat_map(|v| (*v).clamp(-32768, 32767).to_le_bytes()[..2].to_vec()).collect();
+            sw.WriteSample(au, &sample(&b, t, chunk * SEC / RATE as i64)?)?;
+            pos += chunk;
+        }
+        buf.resize(p.len as usize, 0);
+        { let g = seg.lock().unwrap(); let mut n = 0; while n < buf.len() { let k = g.file.seek_read(&mut buf[n..], p.off + n as u64).map_err(windows::core::Error::from)?; if k == 0 { return Err(MF_E_INVALID_STREAM_DATA.into()); } n += k; } }
+        let d = pk.get(i + 1).map_or(step, |n| n.1.t - p.t);
+        let sm = sample(&buf, p.t - t0, d)?;
+        if p.key { sm.SetUINT32(&MFSampleExtension_CleanPoint, 1)?; }
+        sw.WriteSample(vs, &sm)?;
+    }
+    sw.Finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_the_last_seconds() {
+        let dir = std::env::temp_dir().join(format!("mimi_replay_test_{}", std::process::id()));
+        let mut s = Store::new(dir.clone(), 10);
+        // 40 секунд по 10 кадров, опорный раз в секунду
+        for i in 0..400i64 { s.push(&[i as u8; 100], i * SEC / 10, i % 10 == 0).unwrap(); }
+        let t = s.tail();
+        assert!(t[0].1.key);
+        let len = t.last().unwrap().1.t - t[0].1.t;
+        assert!((10 * SEC..11 * SEC).contains(&len), "{len}");
+        // старое удалено с диска, а нужное читается верно
+        assert!(s.segs.len() <= 4);
+        let (seg, p) = &t[5];
+        let mut b = [0u8; 100];
+        seg.lock().unwrap().file.seek_read(&mut b, p.off).unwrap();
+        assert_eq!(b[0] as i64, (p.t * 10 / SEC) as u8 as i64);
+        drop(t);
+        drop(s);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn sound_stays_in_time() {
+        let mut p = Pcm::new(5);
+        p.push(480, &[[1; 2]; 480]);
+        // секунда тишины, потом снова звук
+        p.push(48960, &[[2; 2]; 480]);
+        assert_eq!((p.get(0), p.get(20000), p.get(48480), p.get(48959), p.get(90000)), ([1; 2], [0; 2], [2; 2], [2; 2], [0; 2]));
+        // помнит не больше положенного
+        for i in 0..2000 { p.push(48960 + (i + 1) * 480, &[[3; 2]; 480]); }
+        assert!(p.data.len() <= p.keep);
+        assert_eq!(p.get(48960 + 2000 * 480 - 1), [3; 2]);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(clean("Game: The <Best>?"), "Game The Best");
+        assert_eq!(clean("..."), "Рабочий стол");
+    }
+}

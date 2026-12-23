@@ -2,9 +2,12 @@
 
 pub mod features;
 pub mod persona;
+mod games;
 mod pages2;
 pub mod sysopts;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use crate::art;
 use crate::gfx::F;
 use crate::look;
@@ -19,7 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page { Look, Display, Sound, Network, Apps, Startup, Power, Input, Time, Privacy, Features, Mimi, System, Drivers, Advanced }
+enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, Time, Privacy, Features, Mimi, System, Drivers, Advanced }
 
 /// подстраница внутри раздела
 #[derive(Clone, PartialEq, Debug)]
@@ -33,6 +36,7 @@ const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
     (Page::Display, "Экран", Ic::Display, "display"),
     (Page::Sound, "Звук", Ic::Speaker(2), "sound"),
+    (Page::Games, "Игры", Ic::Gamepad, "games"),
     (Page::Network, "Сеть и Wi-Fi", Ic::Wifi(4), "network"),
     (Page::Apps, "Приложения", Ic::Apps, "apps"),
     (Page::Startup, "Автозагрузка", Ic::Rocket, "startup"),
@@ -117,6 +121,22 @@ pub struct Settings {
     kbd_test: TextEdit,
     dbl_test: bool,
     voice_vol: f32,
+    load_at: f64,
+    mbps: f32,
+    /// разделы, данные которых уже есть
+    ready: Vec<Page>,
+}
+
+fn blank(page: Page) -> Settings {
+    Settings {
+        hwnd: std::ptr::null_mut(), page, sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()), wall: String::new(), walls: Vec::new(), walls_all: false, dock_size: (crate::shell::dock::zoom() - 0.8) / 0.5, who: (user_name(), env("COMPUTERNAME")), mons: Vec::new(),
+        vol: 0.5, muted: false, devs: Vec::new(), adapters: Vec::new(), wifi: Vec::new(), has_wifi: false, pw: TextEdit { password: true, ..Default::default() },
+        pw_for: None, net_msg: String::new(), apps: Vec::new(), apps_q: TextEdit::default(), starts: Vec::new(), feat: Vec::new(), busy: false, info: None,
+        pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
+        sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
+        menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
+        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), ready: Vec::new(),
+    }
 }
 
 pub fn run(args: &[String]) {
@@ -136,15 +156,7 @@ pub fn run(args: &[String]) {
             return;
         }
     }
-    let s = Settings {
-        hwnd: std::ptr::null_mut(), page, sc: Scroll::default(), ld: Loader::new(std::ptr::null_mut()), wall: String::new(), walls: Vec::new(), walls_all: false, dock_size: (crate::shell::dock::zoom() - 0.8) / 0.5, who: (user_name(), env("COMPUTERNAME")), mons: Vec::new(),
-        vol: 0.5, muted: false, devs: Vec::new(), adapters: Vec::new(), wifi: Vec::new(), has_wifi: false, pw: TextEdit { password: true, ..Default::default() },
-        pw_for: None, net_msg: String::new(), apps: Vec::new(), apps_q: TextEdit::default(), starts: Vec::new(), feat: Vec::new(), busy: false, info: None,
-        pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
-        sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
-        menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
-        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), dbl_test: false, voice_vol: 1.0,
-    };
+    let s = blank(page);
     let h = host::create(Spec::app("MimiSettings", "Mimi Settings", 1100.0, 760.0), Box::new(s));
     host::with_view(h, |v| {
         let s = unsafe { &mut *(v as *mut dyn View as *mut Settings) };
@@ -290,6 +302,7 @@ fn tip(page: Page) -> &'static str {
         Page::Look => "Вечером тёмная тема бережёт глаза.",
         Page::Display => "Не понравится режим — через 15 секунд верну прежний.",
         Page::Sound => "Колёсико над значком звука в доке тоже меняет громкость.",
+        Page::Games => "Классный момент? Win+Alt+G, и он уже в видео.",
         Page::Network => "Пароль от Wi-Fi я запомню, второй раз вводить не нужно.",
         Page::Apps => "Удаление запускает установщик самой программы.",
         Page::Startup => "Чем меньше здесь программ, тем быстрее вход.",
@@ -307,6 +320,44 @@ fn tip(page: Page) -> &'static str {
 
 fn file_name(p: &str) -> String { std::path::Path::new(p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string()) }
 
+type Apply = Box<dyn FnOnce(&mut Settings) + Send>;
+static LOAD_GEN: AtomicU64 = AtomicU64::new(0);
+static LOADED: Mutex<Vec<(Page, Apply)>> = Mutex::new(Vec::new());
+
+/// прочитать всё, что нужно разделу; работает не в потоке окна
+fn fetch(page: Page, need_zones: bool) -> Apply {
+    match page {
+        Page::Look => { let (w, l, k) = (current_wallpaper(), wallpapers(), persona::lock_path()); Box::new(move |s| { s.wall = w; s.walls = l; s.lock_cur = k; }) }
+        Page::Display => { let m = display::monitors(); Box::new(move |s| s.mons = m) }
+        Page::Sound => { let (d, (v, m)) = (audio::devices(), audio::get().unwrap_or((0.0, true))); Box::new(move |s| { s.devs = d; s.vol = v; s.muted = m; }) }
+        Page::Network => {
+            let (a, has) = (net::adapters(), net::has_wifi());
+            let w = if has { net::wifi_scan(); net::wifi_list() } else { Vec::new() };
+            Box::new(move |s| { s.adapters = a; s.has_wifi = has; s.wifi = w; })
+        }
+        Page::Apps => { let a = installed(); Box::new(move |s| s.apps = a) }
+        Page::Startup => { let a = startup::list(); Box::new(move |s| s.starts = a) }
+        Page::Power => { let a = sysopts::schemes(); Box::new(move |s| s.schemes = a) }
+        Page::Input => {
+            let (a, b, c, d) = (sysopts::mouse_speed() as f32, sysopts::dbl_click_ms() as f32, sysopts::kbd_delay() as f32, sysopts::kbd_speed() as f32);
+            Box::new(move |s| { s.in_speed = (a - 1.0) / 19.0; s.in_dbl = ((900.0 - b) / 700.0).clamp(0.0, 1.0); s.in_delay = (3.0 - c) / 3.0; s.in_rate = d / 31.0; })
+        }
+        Page::Time => {
+            let (c, z) = (sysopts::current_zone(), need_zones.then(sysopts::zones));
+            Box::new(move |s| { s.zone_cur = c; if let Some(z) = z { s.zones = z; } })
+        }
+        Page::Mimi => { let v = crate::sounds::volume() as f32 / 100.0; Box::new(move |s| s.voice_vol = v) }
+        Page::Features => { let v: Vec<_> = features::ALL.iter().map(|f| { let s = features::state(f); (s, s.unwrap_or(false)) }).collect(); Box::new(move |s| s.feat = v) }
+        Page::System => { let (i, d) = (info::get(), crate::sys::devices::list()); Box::new(move |s| { s.pc_name.set(&i.pc); s.info = Some(i); s.devices = d; }) }
+        Page::Drivers => {
+            let u: Vec<PathBuf> = crate::files::fs::drives().into_iter().filter(|d| d.kind == 2).map(|d| d.root.join("Drivers")).filter(|p| p.is_dir()).collect();
+            let d = crate::sys::devices::list();
+            Box::new(move |s| { s.usb_drivers = u; s.devices = d; })
+        }
+        _ => Box::new(|_| {}),
+    }
+}
+
 impl Settings {
     fn load(&mut self, page: Page) {
         self.page = page;
@@ -316,34 +367,28 @@ impl Settings {
         self.menu.open = false;
         let t = wide(&format!("{} — Mimi Settings", PAGES.iter().find(|p| p.0 == page).map(|p| p.1).unwrap_or("")));
         unsafe { SetWindowTextW(self.hwnd, t.as_ptr()); }
-        match page {
-            Page::Look => { self.wall = current_wallpaper(); self.walls = wallpapers(); self.reload_persona(); }
-            Page::Display => self.mons = display::monitors(),
-            Page::Sound => { self.devs = audio::devices(); let (v, m) = audio::get().unwrap_or((0.0, true)); self.vol = v; self.muted = m; }
-            Page::Network => { self.adapters = net::adapters(); self.has_wifi = net::has_wifi(); if self.has_wifi { net::wifi_scan(); self.wifi = net::wifi_list(); } }
-            Page::Apps => self.apps = installed(),
-            Page::Startup => self.starts = startup::list(),
-            Page::Power => self.schemes = sysopts::schemes(),
-            Page::Input => {
-                self.in_speed = (sysopts::mouse_speed() as f32 - 1.0) / 19.0;
-                self.in_dbl = ((900.0 - sysopts::dbl_click_ms() as f32) / 700.0).clamp(0.0, 1.0);
-                self.in_delay = (3.0 - sysopts::kbd_delay() as f32) / 3.0;
-                self.in_rate = sysopts::kbd_speed() as f32 / 31.0;
-            }
-            Page::Time => { self.zone_cur = sysopts::current_zone(); if self.zones.is_empty() { self.zones = sysopts::zones(); } }
-            Page::Mimi => self.voice_vol = crate::sounds::volume() as f32 / 100.0,
-            Page::Features => self.feat = features::ALL.iter().map(|f| { let s = features::state(f); (s, s.unwrap_or(false)) }).collect(),
-            Page::System => {
-                let i = info::get();
-                self.pc_name.set(&i.pc);
-                self.info = Some(i);
-                self.devices = crate::sys::devices::list();
-            }
-            Page::Drivers => {
-                self.usb_drivers = crate::files::fs::drives().into_iter().filter(|d| d.kind == 2).map(|d| d.root.join("Drivers")).filter(|p| p.is_dir()).collect();
-                self.devices = crate::sys::devices::list();
-            }
-            _ => {}
+        // данные раздела читаются в стороне, чтобы окно сразу отвечало на щелчки. Если разделы листают быстро,
+        // ждём, на каком остановятся, и читаем только его
+        let quick = host::now() - self.load_at < 0.4;
+        self.load_at = host::now();
+        let gen = LOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let (h, zones) = (self.hwnd as isize, self.zones.is_empty());
+        std::thread::spawn(move || {
+            if quick { std::thread::sleep(std::time::Duration::from_millis(140)); }
+            if LOAD_GEN.load(Ordering::SeqCst) != gen { return; }
+            unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+            let f = fetch(page, zones);
+            if let Ok(mut l) = LOADED.lock() { l.push((page, f)); }
+            unsafe { PostMessageW(h as HWND, host::WM_APP_REDRAW, 0, 0); }
+        });
+    }
+
+    /// принять прочитанное
+    fn take_loaded(&mut self) {
+        let l = LOADED.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        for (page, f) in l {
+            f(self);
+            if !self.ready.contains(&page) { self.ready.push(page); }
         }
     }
 
@@ -487,7 +532,7 @@ impl Settings {
         for (i, (t, d, key)) in [
             ("Плеер в доке", "Что играет, пауза и следующая песня", "DockMedia"),
             ("Раскладки у края экрана", "Поднесите окно к краю, и Mimi предложит, куда его поставить", "SnapLayouts"),
-            ("Игровая панель", "Win+G: нагрузка, громкость и снимок экрана поверх игры", "GamePanel"),
+            ("Прятать док под развёрнутым окном", "Окно занимает весь экран, а док выезжает у нижнего края", "DockHide"),
         ].iter().enumerate() {
             let ry = y + ROW * (i + 1) as f32;
             hairline(ui, x, ry, w);
@@ -1123,6 +1168,7 @@ fn sel_y(i: usize, step: f32) -> f32 { i as f32 * step }
 
 impl View for Settings {
     fn frame(&mut self, ui: &mut Ui) {
+        self.take_loaded();
         let p = ui.p;
         ui.c.clear(p.bg);
         chrome(ui, SIDE);
@@ -1138,7 +1184,11 @@ impl View for Settings {
         let top = cy + 4.0 - off + (1.0 - t) * 12.0;
         groups_begin();
         let sub = self.sub.clone();
-        let end = if searching { self.page_search(ui, x, top, w) } else {
+        let end = if searching { self.page_search(ui, x, top, w) } else if !self.ready.contains(&self.page) {
+            // первый раз раздел читается; короткое ожидание не показываем
+            if host::now() - self.load_at > 0.35 { ui.c.text(F::Semi, 15.0, x, top + 60.0, p.muted, "Смотрю, что тут есть…"); } else { ui.animate(); }
+            top + 80.0
+        } else {
             match (&sub, self.page) {
                 (Sub::App(n), _) => self.page_app(ui, x, top, w, n),
                 (Sub::Wifi(n), _) => self.page_wifi(ui, x, top, w, n),
@@ -1147,6 +1197,7 @@ impl View for Settings {
                 (_, Page::Look) => self.page_look(ui, x, top, w),
                 (_, Page::Display) => self.page_display(ui, x, top, w),
                 (_, Page::Sound) => self.page_sound(ui, x, top, w),
+                (_, Page::Games) => self.page_games(ui, x, top, w),
                 (_, Page::Network) => self.page_network(ui, x, top, w),
                 (_, Page::Apps) => self.page_apps(ui, x, top, w),
                 (_, Page::Startup) => self.page_startup(ui, x, top, w),
@@ -1221,8 +1272,10 @@ impl View for Settings {
     }
 
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
+        if id == 5 { host::kill_timer(self.hwnd, 5); return self.page == Page::Games; }
         if id != 1 { return false; }
         match self.page {
+            Page::Games => true,
             Page::Network => { self.adapters = net::adapters(); if self.has_wifi { self.wifi = net::wifi_list(); } true }
             Page::Sound => { if let Some((v, m)) = audio::get() { if (v - self.vol).abs() > 0.01 || m != self.muted { self.vol = v; self.muted = m; return true; } } false }
             Page::Apps => { let n = installed(); if n.len() != self.apps.len() { self.apps = n; true } else { false } }
@@ -1251,4 +1304,31 @@ impl View for Settings {
     }
 
     fn min_size(&self) -> (f32, f32) { (820.0, 520.0) }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    /// картинки для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        let mut s = blank(Page::Games);
+        s.who = ("Mimi".into(), "MIMIOS".into());
+        s.ready.push(Page::Games);
+        s.load_at = host::now();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        host::snapshot(&mut s, 1100.0, 1700.0, 1.0, &format!("{dir}/games.png"), false, None);
+    }
+    #[test]
+    #[ignore = "меряет время на этом компьютере"]
+    fn how_long() {
+        let mut s = blank(Page::System);
+        s.ready = PAGES.iter().map(|p| p.0).collect();
+        let t = std::time::Instant::now();
+        host::snapshot(&mut s, 2048.0, 1080.0, 1.25, &std::env::temp_dir().join("mimi_frame.png").to_string_lossy(), false, None);
+        println!("два кадра во весь экран 2K и запись картинки: {} мс", t.elapsed().as_millis());
+        for (p, name, _, _) in PAGES { let t = std::time::Instant::now(); let _ = fetch(*p, true); println!("{name}: {} мс", t.elapsed().as_millis()); }
+    }
 }

@@ -10,6 +10,7 @@ const DEFAULT_REPO: &str = "VedSut/MimiOS";
 /// открытый ключ: пакет, подписанный не нашим ключом, не ставится (подпись делает build\13_update.ps1)
 const KEY: [u8; 32] = include!("update_key.in");
 const TASK: &str = r"MimiOS\Update";
+const SHELL_TASK: &str = r"MimiOS\Shell";
 const REG: &str = r"SOFTWARE\MimiOS";
 const PACK: &str = "MimiOS-update.zip";
 const SIGN: &str = "MimiOS-update.sig";
@@ -98,13 +99,51 @@ pub fn admin_setup() -> i32 {
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT2H</ExecutionTimeLimit></Settings>
   <Actions Context="A"><Exec><Command>{}</Command><Arguments>--update-run</Arguments></Exec></Actions>
 </Task>"#, exe.display());
+    let shell = shell_setup();
+    let r = create_task(TASK, &xml);
+    if r != 0 { r } else { shell }
+}
+
+/// задача, которая поднимает оболочку с высшими правами без запроса. Запустить её может любой вошедший,
+/// но команда в ней одна: наша оболочка из папки Windows
+pub fn shell_setup() -> i32 {
+    let exe = windir().join(r"MimiOS\Mimi.exe");
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>MimiOS: оболочка</Description><SecurityDescriptor>D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;IU)</SecurityDescriptor></RegistrationInfo>
+  <Triggers />
+  <Principals><Principal id="A"><GroupId>S-1-5-32-545</GroupId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
+  <Actions Context="A"><Exec><Command>{}</Command><Arguments>--shell</Arguments></Exec></Actions>
+</Task>"#, exe.display());
+    create_task(SHELL_TASK, &xml)
+}
+
+/// true — оболочку уже подняла задача с высшими правами, этому процессу делать нечего
+pub fn shell_raise() -> bool {
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    if is_admin() || !run_capture("schtasks.exe", &["/run", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) { return false; }
+    // задача могла не сработать: без оболочки человека не оставляем
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            let m = OpenMutexW(0x0010_0000, 0, wide(r"Local\MimiOS.Shell").as_ptr()); // SYNCHRONIZE
+            if !m.is_null() { windows_sys::Win32::Foundation::CloseHandle(m); return true; }
+            if windows_sys::Win32::Foundation::GetLastError() == 5 { return true; } // есть, но чужой по правам
+        }
+    }
+    log("shell task: no shell in 8 s");
+    false
+}
+
+fn create_task(name: &str, xml: &str) -> i32 {
     let Some(dir) = work_dir() else { return 1 };
     let f = dir.join("task.xml");
     let bytes: Vec<u8> = std::iter::once(0xFEFFu16).chain(xml.encode_utf16()).flat_map(|u| u.to_le_bytes()).collect();
     if std::fs::write(&f, bytes).is_err() { return 1; }
-    let r = run_capture("schtasks.exe", &["/create", "/tn", TASK, "/xml", &f.to_string_lossy(), "/f"]);
+    let r = run_capture("schtasks.exe", &["/create", "/tn", name, "/xml", &f.to_string_lossy(), "/f"]);
     let _ = std::fs::remove_file(&f);
-    if let Some((c, t)) = &r { if *c != 0 { log(&format!("update task: {t}")); } }
+    if let Some((c, t)) = &r { if *c != 0 { log(&format!("task {name}: {t}")); } }
     r.map(|r| r.0).unwrap_or(1)
 }
 
@@ -125,6 +164,8 @@ fn exe_last(p: &Path) -> bool { p.file_name().map(|n| n.eq_ignore_ascii_case("Mi
 pub fn run_task() -> i32 {
     if !is_admin() { return 5; }
     let Some(_lock) = lock() else { return 5 };
+    // системы, обновлённые с версий без этой задачи, получают её при первой же проверке
+    if !run_capture("schtasks.exe", &["/query", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) { shell_setup(); }
     reg_delete_value(HKLM, REG, "UpdateReboot");
     match install() {
         Ok(Some(v)) => { set_state(&format!("done:{v}")); 0 }

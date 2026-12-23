@@ -205,6 +205,8 @@ impl View for Toasts {
         else if let Some(at) = self.paused_at.take() { let d = now - at; for s in self.shown.iter_mut() { s.born += d; } }
     }
 
+    fn paced(&self) -> bool { let now = host::now(); self.shown.iter().any(|s| now - s.born < 0.35 || s.dying.is_some()) }
+
     fn timer(&mut self, hwnd: HWND, id: usize) -> bool {
         if id != 1 { return false; }
         let now = host::now();
@@ -221,8 +223,8 @@ impl View for Toasts {
         }
         if changed { host::later(relayout); }
         // анимация нужна только в начале и в конце жизни карточки
-        let busy = self.shown.iter().any(|s| now - s.born < 0.35 || s.dying.is_some());
-        host::set_timer(hwnd, 1, if busy { 33 } else { 250 });
+        let busy = self.paced();
+        host::set_timer(hwnd, 1, 250);
         busy || changed || self.hover
     }
 }

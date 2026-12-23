@@ -115,6 +115,8 @@ impl View for Ghost {
         }
     }
 
+    fn paced(&self) -> bool { CUR.with(|c| c.borrow().is_some()) }
+
     fn timer(&mut self, hwnd: HWND, _: usize) -> bool {
         let (down, esc) = unsafe {
             let b = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
@@ -214,9 +216,34 @@ impl IDropTarget_Impl for Target_Impl {
 /// док принимает файлы и ярлыки
 pub fn register(hwnd: HWND) {
     unsafe {
+        // оболочке с высшими правами Проводник через IDropTarget файлы не отдаёт, а простым сообщением — отдаёт
+        if is_admin() { windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1); return; }
         let _ = OleInitialize(None);
         let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
         let t: IDropTarget = Target { hwnd: hwnd as isize, item: RefCell::new(None), helper }.into();
         if let Err(e) = RegisterDragDrop(windows::Win32::Foundation::HWND(hwnd as _), &t) { log(&format!("dock drop: {e}")); }
     }
+}
+
+/// WM_DROPFILES: файл бросили на док
+pub fn dropped(hd: WPARAM) {
+    use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW};
+    let hd = hd as windows_sys::Win32::UI::Shell::HDROP;
+    let mut p: POINT = unsafe { std::mem::zeroed() };
+    let file = unsafe {
+        GetCursorPos(&mut p);
+        let n = DragQueryFileW(hd, u32::MAX, std::ptr::null_mut(), 0);
+        let mut b = vec![0u16; DragQueryFileW(hd, 0, std::ptr::null_mut(), 0) as usize + 1];
+        DragQueryFileW(hd, 0, b.as_mut_ptr(), b.len() as u32);
+        DragFinish(hd);
+        (n == 1).then(|| from_wide(&b))
+    };
+    let Some(item) = file.and_then(|f| from_file(Path::new(&f))).filter(|_| over_dock(&p)) else { return };
+    let key = item.key.clone();
+    CUR.with(|c| *c.borrow_mut() = Some(State { item, from_dock: false, over: true, x: p.x }));
+    // кадр дока сам посчитает место под курсором
+    host::render(with(|s| s.dock));
+    CUR.with(|c| *c.borrow_mut() = None);
+    pin(key);
+    redraw_dock();
 }

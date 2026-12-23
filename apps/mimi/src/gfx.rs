@@ -152,6 +152,17 @@ thread_local! {
     static GLYPHS: RefCell<HashMap<(F, u16, u32, u8), Option<Glyph>>> = RefCell::new(HashMap::new());
 }
 
+/// Во сколько раз поправить высоту букв, чтобы верх строчных пришёлся на границу точек: у мелкого текста
+/// иначе размыты верхние края. Ширина не меняется, вёрстка остаётся прежней.
+fn snap_y(f: F, px: f32) -> f32 {
+    static XH: OnceLock<[f32; 4]> = OnceLock::new();
+    let xh = XH.get_or_init(|| [F::Medium, F::Semi, F::Bold, F::Extra].map(|f| {
+        let fr = font(f);
+        fr.outline_glyph(fr.glyph_id('x').with_scale(PxScale::from(1000.0))).map(|g| -g.px_bounds().min.y / 1000.0).unwrap_or(0.4)
+    }))[f as usize] * px;
+    if px > 40.0 || xh < 3.0 { 1.0 } else { (xh.round() / xh).clamp(0.9, 1.1) }
+}
+
 fn with_glyph<R>(f: F, id: GlyphId, px: f32, subx: u8, cb: impl FnOnce(Option<&Glyph>) -> R) -> R {
     let key = (f, id.0, (px * 4.0) as u32, subx);
     GLYPHS.with(|g| {
@@ -159,7 +170,9 @@ fn with_glyph<R>(f: F, id: GlyphId, px: f32, subx: u8, cb: impl FnOnce(Option<&G
         if g.len() > 6000 { g.clear(); }
         let e = g.entry(key).or_insert_with(|| {
             let fr = font(f);
-            let gl = id.with_scale_and_position(PxScale::from(px), ab_glyph::point(subx as f32 / 4.0, 0.0));
+            let gl = id.with_scale_and_position(PxScale { x: px, y: px * snap_y(f, px) }, ab_glyph::point(subx as f32 / 4.0, 0.0));
+            // тонкие штрихи мелкого текста чуть плотнее, крупный не трогаем
+            let ink = 0.78 + 0.22 * ((px - 14.0) / 18.0).clamp(0.0, 1.0);
             fr.outline_glyph(gl).map(|og| {
                 let b = og.px_bounds();
                 let w = b.width() as i32;
@@ -167,7 +180,7 @@ fn with_glyph<R>(f: F, id: GlyphId, px: f32, subx: u8, cb: impl FnOnce(Option<&G
                 let mut cov = vec![0u8; (w.max(0) * h.max(0)) as usize];
                 og.draw(|x, y, c| {
                     let i = (y as i32 * w + x as i32) as usize;
-                    if i < cov.len() { cov[i] = (c.min(1.0) * 255.0) as u8; }
+                    if i < cov.len() { cov[i] = (c.clamp(0.0, 1.0).powf(ink) * 255.0).round() as u8; }
                 });
                 Glyph { w, h, ox: b.min.x as i32, oy: b.min.y as i32, cov }
             })
@@ -334,6 +347,23 @@ impl Canvas {
             let alpha = ((a as f32) * (1.0 - t).powf(1.7) / 2.6) as u8;
             if alpha == 0 { continue; }
             self.rrect(x - e, y - e + spread * 0.35, w + 2.0 * e, h + 2.0 * e, r + e, col.a(alpha));
+        }
+    }
+
+    /// тень только вокруг карточки: под непрозрачной её всё равно не видно
+    pub fn shadow_around(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32, col: Rgba, a: u8) {
+        let Some(hole) = rrect_path(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r) else { return };
+        let steps = 9;
+        for i in 0..steps {
+            let t = (i + 1) as f32 / steps as f32;
+            let e = spread * t;
+            let alpha = ((a as f32) * (1.0 - t).powf(1.7) / 2.6) as u8;
+            if alpha == 0 { continue; }
+            let Some(p) = rrect_path(x - e, y - e + spread * 0.35, w + 2.0 * e, h + 2.0 * e, r + e) else { continue };
+            let mut b = PathBuilder::new();
+            b.push_path(&p);
+            b.push_path(&hole);
+            if let Some(p) = b.finish() { let tf = self.tf(); self.pm.fill_path(&p, &paint(col.a(alpha)), FillRule::EvenOdd, tf, self.mask.as_ref()); }
         }
     }
 

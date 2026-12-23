@@ -49,6 +49,9 @@ if ((Test-Path "$B\drivers") -and (Get-ChildItem "$B\drivers" -Recurse -Filter *
   Dism "/Image:$BM" /Add-Driver "/Driver:$B\drivers" /Recurse /ForceUnsigned
 }
 
+# место в памяти под драйвер видеокарты (slim.rs: около 260 МБ); в исходном образе записано 32 МБ
+Dism "/Image:$BM" /Set-ScratchSpace:512
+
 Write-Host '== unmount + export'
 Dism /Unmount-Image "/MountDir:$BM" /Commit
 Remove-Item "$B\work\boot_final.wim" -Force -ErrorAction SilentlyContinue

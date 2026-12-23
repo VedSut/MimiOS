@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -215,6 +216,8 @@ pub struct Driver {
     pub class: String,
     pub checked: bool,
     pub load: LoadState,
+    /// файлы, которые перечислены в .inf, но которых нет рядом: такой драйвер DISM не примет
+    pub missing: Vec<String>,
 }
 
 pub fn inf_text(p: &Path) -> String {
@@ -241,18 +244,66 @@ fn inf_class(p: &Path) -> String {
     String::new()
 }
 
-fn scan_dir(dir: &Path, depth: u32, out: &mut Vec<Driver>) {
-    if depth > 8 || out.len() > 3000 { return; }
+/// имена всех файлов папки и вложенных в неё, строчными буквами
+fn file_names(dir: &Path, depth: u32, out: &mut HashSet<String>) {
+    if depth > 8 { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
+        if p.is_dir() { file_names(&p, depth + 1, out); } else { out.insert(e.file_name().to_string_lossy().to_lowercase()); }
+    }
+}
+
+/// чего из списка [SourceDisksFiles] нет среди файлов драйвера (сжатый вид «имя.sy_» тоже считается)
+fn missing_files(inf: &str, have: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let mut on = false;
+    for line in inf.lines() {
+        let l = line.split(';').next().unwrap_or("").trim();
+        if let Some(s) = l.strip_prefix('[') {
+            let s = s.split(']').next().unwrap_or("").trim().to_ascii_lowercase();
+            on = s == "sourcedisksfiles" || s == "sourcedisksfiles.amd64";
+            continue;
+        }
+        if !on { continue; }
+        let Some((name, _)) = l.split_once('=') else { continue };
+        let name = name.trim().trim_matches('"').trim();
+        if name.is_empty() || name.contains('%') { continue; }
+        let low = name.to_lowercase();
+        let mut packed = low.clone();
+        if low.rsplit_once('.').is_some_and(|(_, ext)| ext.chars().count() >= 3) { packed.pop(); }
+        packed.push('_');
+        if !have.contains(&low) && !have.contains(&packed) && !v.iter().any(|x| x.eq_ignore_ascii_case(name)) { v.push(name.to_string()); }
+    }
+    v
+}
+
+/// «нет файла X» или «нет файлов: X и ещё N»
+pub fn missing_text(m: &[String]) -> String {
+    match m {
+        [] => String::new(),
+        [a] => format!("нет файла {a}"),
+        [a, rest @ ..] => format!("нет файлов: {a} и ещё {}", rest.len()),
+    }
+}
+
+fn scan_dir(dir: &Path, depth: u32, out: &mut Vec<Driver>) {
+    if depth > 8 || out.len() > 3000 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut have: Option<HashSet<String>> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        // временные файлы «Найти экраны»
+        if e.file_name().to_string_lossy().starts_with("mimi_pe") { continue; }
         if p.is_dir() {
             scan_dir(&p, depth + 1, out);
         } else if p.extension().map(|x| x.eq_ignore_ascii_case("inf")).unwrap_or(false) {
             let parent = p.parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let file = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let class = inf_class(&p);
-            out.push(Driver { name: format!("{parent} / {file}"), inf: p, class, checked: true, load: LoadState::No });
+            let have = have.get_or_insert_with(|| { let mut h = HashSet::new(); file_names(dir, 0, &mut h); h });
+            let missing = missing_files(&inf_text(&p), have);
+            out.push(Driver { name: format!("{parent} / {file}"), inf: p, class, checked: true, load: LoadState::No, missing });
         }
     }
 }
@@ -287,6 +338,15 @@ pub fn should_load_in_pe(class: &str) -> bool {
 
 pub fn drvload(inf: &Path) -> bool {
     run_quiet("drvload.exe", &[inf.to_string_lossy().as_ref()]).map(|(c, _)| c == 0).unwrap_or(false)
+}
+
+/// drvload со своей временной папкой и с полным ответом
+pub fn drvload_in(inf: &Path, tmp: Option<&Path>) -> std::io::Result<(i32, String)> {
+    let mut c = Command::new("drvload.exe");
+    c.arg(inf).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null());
+    if let Some(t) = tmp { c.env("TEMP", t).env("TMP", t); }
+    let o = c.output()?;
+    Ok((o.status.code().unwrap_or(-1), format!("{}{}", decode(&o.stdout), decode(&o.stderr))))
 }
 
 // ---------------------------------------------------------------- процессы
@@ -349,6 +409,8 @@ pub struct Progress {
     pub done: bool,
     pub error: Option<String>,
     pub log: String,
+    /// драйверы, которые не попали в систему: об этом говорит последний экран
+    pub failed: Vec<String>,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -431,7 +493,28 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     for (i, inf) in drivers.iter().enumerate() {
         set(p, 2, 85.0 + 7.0 * i as f32 / n as f32, &format!("{} ({}/{})", STEPS[2], i + 1, drivers.len()));
         let r = run_quiet("dism.exe", &["/English", &format!("/Image:{w}:\\"), "/Add-Driver", &format!("/Driver:{}", inf.display()), "/ForceUnsigned"]);
-        if let Ok((c, o)) = r { log(p, &format!("driver {} -> {c}\n{}", inf.display(), last_lines(&o, 3))); }
+        let (code, text) = match r { Ok((c, o)) => (c, last_lines(&o, 3)), Err(e) => (-1, e.to_string()) };
+        log(p, &format!("driver {} -> {code}\n{text}", inf.display()));
+        // 3010: драйвер принят, нужна перезагрузка
+        if code != 0 && code != 3010 {
+            let mut have = HashSet::new();
+            if let Some(d) = inf.parent() { file_names(d, 0, &mut have); }
+            let why = missing_text(&missing_files(&inf_text(inf), &have));
+            // имя папки берём с исходного места: перенесённые в память лежат в папках с номерами
+            let dir = plan.drivers.get(i).unwrap_or(inf).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            // файлы на месте, но не встал: ещё одна попытка будет при первом входе, уже в самой системе
+            let again = why.is_empty() && inf.parent().is_some_and(|d| {
+                let to = PathBuf::from(format!("{w}:\\Windows\\Setup\\MimiOS\\drivers\\{i}"));
+                let fits = dir_size(d) + (8 << 30) < free_space(w);
+                let ok = fits && copy_dir(d, &to).is_ok();
+                if !ok { let _ = std::fs::remove_dir_all(&to); }
+                ok
+            });
+            if again { log(p, &format!("driver again at first logon: {dir}")); continue; }
+            let why = if why.is_empty() { format!("код {code}") } else { why };
+            log(p, &format!("driver failed: {dir}: {why}"));
+            p.lock().unwrap().failed.push(format!("{dir}: {why}"));
+        }
     }
 
     // 4. загрузчик
@@ -466,6 +549,15 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     std::fs::write(panther.join("unattend.xml"), unattend(&plan.user, &plan.pass, &plan.pc)).map_err(|e| e.to_string())?;
     let logdir = PathBuf::from(format!("{w}:\\Windows\\Setup\\MimiOS"));
     let _ = std::fs::create_dir_all(&logdir);
+    if let Ok(t) = std::fs::read_to_string(crate::slim::LOG) { log(p, &t); }
+    // журналы среды установки живут в памяти и пропали бы после перезагрузки
+    for (from, to) in [("X:\\Windows\\INF\\setupapi.dev.log", "pe_setupapi.log"), ("X:\\Windows\\Logs\\DISM\\dism.log", "pe_dism.log")] {
+        let _ = std::fs::copy(from, logdir.join(to));
+    }
+    // первый вход выполняет этот же установщик: в образе может лежать прежняя версия
+    if let Ok(me) = std::env::current_exe() {
+        if let Err(e) = std::fs::copy(&me, logdir.join("MimiSetup.exe")) { log(p, &format!("MimiSetup copy: {e}")); }
+    }
     let _ = std::fs::write(logdir.join("install.log"), p.lock().unwrap().log.clone());
     let _ = std::fs::write(logdir.join("choices.txt"), &plan.choices);
     Ok(())
@@ -632,7 +724,11 @@ pub fn post_steps(dir: &Path) -> Vec<PostStep> {
         .filter_map(|l| l.split_once('|').map(|(a, b)| PostStep { label: a.trim().into(), cmd: b.trim().into() }))
         .collect();
     // выбор из установщика: оформление и программы, перед уборкой (она последняя)
-    let extra = choice_steps(&std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default());
+    let mut extra = choice_steps(&std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default());
+    // драйверы, которые не принял DISM: в работающей системе они часто встают
+    if dir.join("drivers").is_dir() {
+        extra.insert(0, PostStep { label: "Ставлю драйверы".into(), cmd: "pnputil /add-driver drivers\\*.inf /subdirs /install & rmdir /s /q drivers".into() });
+    }
     let at = v.iter().position(|s| s.cmd.to_lowercase().contains("cleanup")).unwrap_or(v.len());
     v.splice(at..at, extra);
     v
@@ -753,6 +849,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
+        if e.file_name().to_string_lossy().starts_with("mimi_pe") { continue; }
         let t = e.file_type()?;
         if t.is_dir() { copy_dir(&e.path(), &to.join(e.file_name()))?; } else if t.is_file() { std::fs::copy(e.path(), to.join(e.file_name()))?; }
     }
@@ -864,3 +961,18 @@ fn repair_real(inst: &Installed, job: RepairJob, st: &RepairShared) -> Result<St
 
 /// размер с точностью, которой хватает и для служебных разделов
 pub fn size(b: u64) -> String { if b < 1 << 30 { format!("{} МБ", b >> 20) } else { gib(b) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_files() {
+        let have: HashSet<String> = ["nvlddmkm.sys", "nvapi64.dl_", "a.h_"].iter().map(|s| s.to_string()).collect();
+        let inf = "[SourceDisksFiles]\r\nNvLddmkm.sys = 1 ; ядро\r\nnvapi64.dll=1\r\na.h = 1\r\nNvTelemetry64.dll = 1\r\n\
+                   [SourceDisksFiles.x86]\r\nold32.sys = 1\r\n[SourceDisksFiles.amd64]\r\n\"nvtelemetry64.dll\" = 1\r\nb.dll = 1,,\r\n[Other]\r\nc.dll = 1\r\n";
+        assert_eq!(missing_files(inf, &have), ["NvTelemetry64.dll", "b.dll"]);
+        assert_eq!(missing_text(&["a.dll".into(), "b.dll".into()]), "нет файлов: a.dll и ещё 1");
+        assert_eq!(missing_text(&[]), "");
+    }
+}

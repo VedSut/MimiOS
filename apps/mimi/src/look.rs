@@ -157,6 +157,7 @@ pub fn dominant(rgba: &[u8]) -> Option<Rgba> {
 
 /// обои сменились: пересчитать цвет в стороне и разослать, если он другой
 pub fn wallpaper_changed() {
+    crate::shell::overview::prepare_primary();
     let path = crate::settings::current_wallpaper();
     let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
     let key = format!("{path}|{stamp}");
