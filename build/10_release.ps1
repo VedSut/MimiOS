@@ -1,11 +1,14 @@
 ﻿# Выпуск обновления Mimi на GitHub: тег vX.Y.Z из apps\mimi\Cargo.toml, вложения Mimi.exe (для версий до 1.2) и подписанный
 # пакет обновления, который ставит Mimi Store. Скрипт пакета: -UpdateScript путь.cmd, перезагрузка: -Reboot.
 # Образ и прочие файлы: -Files путь1,путь2 (каждый меньше 2 ГБ), текст выпуска: -NotesFile notes.md.
+# Пакет обновления уходит в открытый -UpdateRepo (оттуда его берёт Mimi Store, текст: -UpdateNotesFile), образ — только в закрытый -Repo.
 # Выпуск сначала черновик и публикуется, когда всё загружено.
 # Токен берётся из Git Credential Manager (тот же вход, что для git push).
-param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
+param([string]$Repo = 'VedSut/MimiOS-src', [string]$UpdateRepo = 'VedSut/MimiOS', [string]$UpdateNotesFile = '', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
 $ErrorActionPreference = 'Stop'
 if ($NotesFile) { $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8) }
+$UpdateNotes = ''
+if ($UpdateNotesFile) { $UpdateNotes = [IO.File]::ReadAllText((Resolve-Path $UpdateNotesFile), [Text.Encoding]::UTF8) }
 foreach ($f in $Files) { if ((Get-Item $f).Length -ge 2GB) { throw "$f больше 2 ГБ: GitHub не примет" } }
 $SRC = Split-Path $PSScriptRoot -Parent
 $exe = "$SRC\apps\mimi\target\release\Mimi.exe"
@@ -20,15 +23,8 @@ if (-not $token) { throw 'нет токена GitHub в Git Credential Manager' 
 $h = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'MimiOS-release' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$rel = $null
-try { $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$Repo/releases/tags/$tag" } catch { }
-if (-not $rel) {
-  if (-not $Notes) { $Notes = "MimiOS $ver" }
-  $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $Notes; target_commitish = 'main'; draft = $true } | ConvertTo-Json
-  $rel = Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) "https://api.github.com/repos/$Repo/releases"
-}
 # curl передаёт файл потоком; токен идёт через stdin, а не в командной строке
-function Send-Asset($path) {
+function Send-Asset($rel, $path) {
   $name = Split-Path $path -Leaf
   foreach ($a in $rel.assets) { if ($a.name -eq $name) { Invoke-RestMethod -Method Delete -Headers $h $a.url | Out-Null } }
   $up = ($rel.upload_url -replace '\{.*\}$', '') + "?name=$name"
@@ -38,8 +34,20 @@ function Send-Asset($path) {
   if ($got.size -ne (Get-Item $path).Length) { throw "$name загружен не полностью" }
   "$name -> $($got.size) байт, $($got.digest)"
 }
-foreach ($f in @($exe) + $pack + $Files) { Send-Asset $f }
-if ($rel.draft) {
-  $rel = Invoke-RestMethod -Method Patch -Headers $h -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' $rel.url
+function Publish-Release($repo, $text, $list) {
+  $rel = $null
+  try { $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$repo/releases/tags/$tag" } catch { }
+  if (-not $rel) {
+    if (-not $text) { $text = "MimiOS $ver" }
+    $body = @{ tag_name = $tag; name = "MimiOS $ver"; body = $text; target_commitish = 'main'; draft = $true } | ConvertTo-Json
+    $rel = Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) "https://api.github.com/repos/$repo/releases"
+  }
+  foreach ($f in $list) { Send-Asset $rel $f }
+  if ($rel.draft) {
+    $rel = Invoke-RestMethod -Method Patch -Headers $h -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' $rel.url
+  }
+  "$tag -> $($rel.html_url)"
 }
-"$tag -> $($rel.html_url)"
+# закрытый — первым: обновление появляется у людей, только когда всё остальное уже загружено
+Publish-Release $Repo $Notes (@($exe) + $pack + $Files)
+if ($UpdateRepo) { Publish-Release $UpdateRepo $UpdateNotes $pack }

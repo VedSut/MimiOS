@@ -6,6 +6,7 @@ param([string]$Exe = '', [string]$Out = 'D:\MimiOS-build\out\update', [string]$S
 $ErrorActionPreference = 'Stop'
 $SRC = Split-Path $PSScriptRoot -Parent
 $KEY = "$env:LOCALAPPDATA\MimiOS-build\update.key"
+if (-not (Test-Path $KEY)) { $KEY = 'D:\MimiOS-key\update.key' }  # копия, которая переживает переустановку Windows
 if (-not (Test-Path $KEY)) { throw "нет ключа подписи: $KEY" }
 $ver = (Select-String -Path "$SRC\apps\mimi\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $Exe) {
