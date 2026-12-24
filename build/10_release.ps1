@@ -31,8 +31,16 @@ function Send-Asset($rel, $path) {
   foreach ($a in $rel.assets) { if ($a.name -eq $name) { Invoke-RestMethod -Method Delete -Headers $h $a.url | Out-Null } }
   $up = ($rel.upload_url -replace '\{.*\}$', '') + "?name=$name"
   $out = "header = `"Authorization: Bearer $token`"" | & curl.exe -sS --fail-with-body --http1.1 --retry 3 -K - -H 'Content-Type: application/octet-stream' -H 'User-Agent: MimiOS-release' -X POST -T $path $up
-  if ($LASTEXITCODE -ne 0) { throw "$name -> curl $LASTEXITCODE $out" }
-  $got = ($out -join '' | ConvertFrom-Json)
+  $code = $LASTEXITCODE
+  $got = $null
+  try { $got = $out -join '' | ConvertFrom-Json } catch { }
+  if ($code -ne 0 -or -not $got.size) {
+    # GitHub на больших файлах бывает отвечает 504, хотя файл принят: смотрим, что лежит в выпуске на самом деле
+    Start-Sleep 20
+    $got = (Invoke-RestMethod -Headers $h $rel.url).assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' }
+    $sum = 'sha256:' + (Get-FileHash $path).Hash.ToLower()
+    if (-not $got -or $got.digest -ne $sum) { throw "$name -> curl $code $out" }
+  }
   if ($got.size -ne (Get-Item $path).Length) { throw "$name загружен не полностью" }
   "$name -> $($got.size) байт, $($got.digest)"
 }
