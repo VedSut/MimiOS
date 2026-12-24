@@ -5,6 +5,7 @@
 
 use crate::gfx::{Rgba, F};
 use crate::puppet::{self, Kind, Life, Puppet};
+use crate::scene::{self, Scene};
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::util::*;
 use crate::widgets::*;
@@ -46,6 +47,8 @@ enum State {
     /// лезет по боковой стороне окна наверх; left — по левой
     Climb { win: isize, left: bool, turn: f32 },
     Work,
+    /// сценка: геймпад, какао, книга, отдых лёжа, радость
+    Play { what: Scene, t0: f64, until: f64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,7 +166,35 @@ pub struct Pet {
     music_at: f64,
     level: f32,
     danced_at: f64,
+    /// заснула на доке: там клубком не помещается
+    perched_at_sleep: bool,
+    worn: Option<crate::wear::Wear>,
+    ev: Events,
 }
+
+/// что Mimi уже отметила: одно событие — одна реплика
+#[derive(Default)]
+struct Events {
+    full: bool,
+    /// обновилась: сказать, когда рабочий стол уже виден
+    updated: bool,
+    /// какой Новый год уже встретили
+    year: u16,
+    /// игра в окне: когда Mimi в последний раз играла рядом и когда игра точно шла
+    game_at: f64,
+    near_at: f64,
+}
+
+/// чем заняться самой: вечером — книга и какао, днём — что угодно
+fn pastime(hour: u16, r: u32) -> (Scene, f64) {
+    let secs = 24.0 + (r / 7 % 26) as f64;
+    let calm = [Scene::Book, Scene::Cocoa];
+    let any = [Scene::Lie, Scene::Pad, Scene::Book, Scene::Cocoa, Scene::Lie];
+    (if hour >= 21 || hour < 7 { calm[r as usize % 2] } else { any[r as usize % 5] }, secs)
+}
+
+/// какой год встречают сейчас: первые десять минут 1 января
+fn new_year(y: u16, mon: u16, day: u16, h: u16, min: u16) -> Option<u16> { (mon == 1 && day == 1 && h == 0 && min < 10).then_some(y) }
 
 fn size_setting() -> f32 {
     // крупнее на 2K становятся только подписи, сама Mimi остаётся прежнего роста
@@ -182,11 +213,8 @@ fn chat_every() -> Option<(f64, f64)> {
     }
 }
 
-pub fn create() -> HWND {
-    let mut sp = Spec::layered("MimiPet");
-    sp.title = "Mimi";
-    let now = host::now();
-    let pet = Pet {
+fn blank(now: f64) -> Pet {
+    Pet {
         last_pos: (i32::MIN, i32::MIN),
         hwnd: std::ptr::null_mut(), dolls: Vec::new(), life: Life::new(rand_u32()), drawn_at: now, drawn_xy: (0.0, 0.0), last_kind: Kind::Stand, kind_at: -1.0, talk_until: 0.0, winked: 0.0, gait: 0.0, head: None, was_crawl: false, scale: 1.0, size: size_setting(), x: 0.0, ground: 0.0, on: None, on_until: 0.0, ride_at: -1.0, cover_at: 0.0, covered: 0, jumped: false, y: 0.0, face_left: false,
         state: State::Idle, goal: Goal::None,
@@ -195,8 +223,14 @@ pub fn create() -> HWND {
         pat_x: 0.0, pat_dir: 0.0, pat_n: Vec::new(), near_since: None, last_cursor: (0, 0), chase_at: now + 60.0,
         sys_at: now + 5.0, last_ac: None, batt_warned: false, last_link: None, active_since: now, night_said: false, open_drive: None, was_away: false,
         perch_after_hop: false, perch_resume: false,
-        music_since: None, quiet_since: None, music_at: 0.0, level: 0.0, danced_at: -1e9,
-    };
+        music_since: None, quiet_since: None, music_at: 0.0, level: 0.0, danced_at: -1e9, perched_at_sleep: false, worn: None, ev: Events::default(),
+    }
+}
+
+pub fn create() -> HWND {
+    let mut sp = Spec::layered("MimiPet");
+    sp.title = "Mimi";
+    let pet = blank(host::now());
     let h = host::create(sp, Box::new(pet));
     host::with_view(h, |v| {
         let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
@@ -207,7 +241,16 @@ pub fn create() -> HWND {
         p.y = p.ground;
         let st = local_time();
         let hello = match st.wHour { 5..=11 => "Доброе утро!", 12..=16 => "Добрый день!", 17..=22 => "Добрый вечер!", _ => "Не спится?" };
-        p.say(hello, None);
+        let eve = st.wMonth == 12 && st.wDay >= 25;
+        p.say(if eve { "С наступающим Новым годом!" } else { hello }, None);
+        // первая загрузка после обновления; на новой системе говорить не о чем
+        let v = crate::sys::update::VERSION;
+        // до 1.5.0 своей отметки у Mimi не было, но прежнюю версию помнит обновление: его запись сменится позже
+        let was = setting("PetVersion").or_else(|| setting("LastVersion"));
+        if was.as_deref() != Some(v) {
+            p.ev.updated = was.is_some_and(|w| crate::sys::update::newer(v, &w));
+            set_setting("PetVersion", v);
+        }
     });
     place(h);
     host::show(h, false);
@@ -233,7 +276,7 @@ pub fn remark(text: &str, happy: bool) {
     let t = text.to_string();
     host::with_view(h, |v| {
         let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
-        if p.state == State::Sleep { p.state = State::Idle; }
+        p.rouse(false);
         p.say(&t, None);
         if happy && p.calm() { p.act(State::Wave { t0: host::now() }); }
     });
@@ -242,19 +285,60 @@ pub fn remark(text: &str, happy: bool) {
 
 fn dressed(k: Kind, png: &[u8]) -> Option<Puppet> {
     let mut pm = tiny_skia::Pixmap::decode_png(png).ok()?;
-    if let Some(w) = crate::wear::current() { crate::wear::dress(&mut pm, k, w); }
-    Some(Puppet::from_pixmap(k, pm))
+    let w = crate::wear::current();
+    if let Some(w) = w { crate::wear::dress(&mut pm, k, w); }
+    let mut p = Puppet::from_pixmap(k, pm);
+    p.top = w.and_then(crate::wear::top);
+    Some(p)
 }
 
 /// наряд сменили: рисунки собираются заново
 pub fn dress() {
-    thread_local! { static WAS: std::cell::Cell<Option<Option<crate::wear::Wear>>> = const { std::cell::Cell::new(None) }; }
     let now = crate::wear::current();
-    if WAS.with(|w| w.replace(Some(now))) == Some(now) { return; }
     let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
     if h.is_null() { return; }
-    host::with_view(h, |v| { let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) }; if !p.dolls.is_empty() { p.dolls.clear(); p.rescale(); } });
-    host::redraw(h);
+    let new = host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        let new = !p.dolls.is_empty() && p.worn != now;
+        if new { p.dolls.clear(); p.rescale(); }
+        new
+    });
+    if new == Some(true) { host::redraw(h); }
+}
+
+/// показать сценку и сказать: события из других частей оболочки. secs — сколько она длится
+pub fn play(what: Scene, secs: f64, text: &str) {
+    let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
+    if h.is_null() { return; }
+    let t = text.to_string();
+    host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        p.rouse(true);
+        if !t.is_empty() { p.say(&t, None); }
+        if p.calm() { p.play(what, host::now(), secs); }
+    });
+    host::set_timer(h, 1, 33);
+}
+
+/// игра в окне: Mimi рядом играет тоже. Зовётся раз в минуту, пока идёт игра
+pub fn alongside() {
+    if !flag("PetReact", true) || !flag("PetScenes", true) { return; }
+    let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
+    if h.is_null() { return; }
+    host::with_view(h, |v| {
+        let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+        let now = host::now();
+        p.ev.near_at = now;
+        if matches!(p.state, State::Dance { .. }) { p.rouse(true); }
+        // уже играет: просто продолжает, до следующего раза ещё минута
+        if let State::Play { what: Scene::Pad, until, .. } = &mut p.state { *until = now + 75.0; p.ev.game_at = now; return; }
+        if !p.calm() { return; }
+        let fresh = now - p.ev.game_at > 600.0 || p.ev.game_at == 0.0;
+        p.ev.game_at = now;
+        if fresh { p.say("Чур, я тоже играю!", None); }
+        p.play(Scene::Pad, now, 75.0);
+    });
+    host::set_timer(h, 1, 33);
 }
 
 /// сейчас же полезть на окно, с которым работает человек (для проверки)
@@ -357,6 +441,7 @@ impl Pet {
         self.size = size_setting();
         let s = self.scale * self.size;
         if self.dolls.is_empty() {
+            self.worn = crate::wear::current();
             let art: [(Kind, &[u8]); 5] = [
                 (Kind::Stand, include_bytes!("../assets/img/mimi_stand.png")), (Kind::Work, include_bytes!("../assets/img/mimi_work.png")),
                 (Kind::Sit, include_bytes!("../assets/img/mimi_sit.png")), (Kind::Happy, include_bytes!("../assets/img/mimi_happy.png")),
@@ -387,7 +472,7 @@ impl Pet {
             State::Drag { .. } | State::Fall { .. } | State::Stretch { .. } => Kind::Oops,
             State::Sit { .. } | State::Sleep | State::Perch { .. } => Kind::Sit,
             // идёт в позе, где ноги стоят врозь: ими и шагает
-            State::Work | State::Walk { .. } | State::Chase { .. } | State::Climb { .. } => Kind::Work,
+            State::Work | State::Walk { .. } | State::Chase { .. } | State::Climb { .. } | State::Play { .. } => Kind::Work,
             _ => Kind::Stand,
         }
     }
@@ -448,6 +533,8 @@ impl Pet {
         self.on = Some((win, r));
         self.on_until = now + 60.0 + (rand_u32() % 60) as f64;
         self.covered = 0;
+        // шла к доку, а попала сюда: туда уже не идёт
+        self.goal = Goal::None;
         self.y = self.floor();
     }
 
@@ -490,7 +577,27 @@ impl Pet {
     /// спокойные состояния, из которых Mimi может что-то затеять
     fn calm(&self) -> bool { matches!(self.state, State::Idle | State::Sit { .. } | State::Perch { .. }) }
 
+    /// разбудить (busy — и оторвать от занятия). Где была, там и остаётся: на доке — на доке
+    fn rouse(&mut self, busy: bool) {
+        let dock = match self.state { State::Sleep => self.perched_at_sleep, State::Play { .. } | State::Dance { .. } if busy => self.perch_resume, _ => return };
+        if matches!(self.state, State::Dance { .. }) { self.danced_at = host::now(); }
+        self.perch_resume = false;
+        self.settle(host::now(), dock);
+    }
+
+    /// занять себя сценкой
+    fn play(&mut self, what: Scene, now: f64, secs: f64) {
+        self.act(State::Play { what, t0: now, until: now + secs });
+        // пока занята, музыку не слушает: старый отсчёт позвал бы танцевать под первый же звук
+        self.music_since = None;
+    }
+
     fn perched(&self) -> bool { matches!(self.state, State::Perch { .. }) }
+
+    /// сидит на доке или на окне, хотя бы и занята делом: закончит и останется там же
+    fn seated(&self) -> bool {
+        self.perched() || self.perch_resume && matches!(self.state, State::Stretch { .. } | State::Wave { .. } | State::Eat { .. } | State::Pat { .. } | State::Dance { .. } | State::Play { .. })
+    }
 
     /// закончить действие: на доке — продолжить сидеть, иначе стоять
     fn settle(&mut self, now: f64, was_perched: bool) {
@@ -520,9 +627,12 @@ impl Pet {
                 } else if r < 78 {
                     self.state = State::Stretch { t0: now };
                     if rand_u32() % 2 == 0 { self.say("Уа-а-ах…", None); }
-                } else if r < 84 {
+                } else if r < 81 {
                     self.state = State::Eat { t0: now };
                     self.say("Ням!", None);
+                } else if r < 91 && flag("PetScenes", true) {
+                    let (what, secs) = pastime(local_time().wHour, rand_u32());
+                    self.play(what, now, secs);
                 } else if self.on.is_none() && self.go_window() && rand_u32() % 3 == 0 {
                     self.say("А что там наверху?", None);
                 }
@@ -544,6 +654,7 @@ impl Pet {
                     self.next_think = now + 4.0;
                 } else {
                     if r < 25 { self.act(State::Stretch { t0: now }); }
+                    else if r < 50 && flag("PetScenes", true) { self.play(if r % 2 == 0 { Scene::Book } else { Scene::Cocoa }, now, 30.0); }
                     self.next_think = now + 10.0 + (rand_u32() % 10) as f64;
                 }
             }
@@ -559,12 +670,33 @@ impl Pet {
         if unsafe { windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut ps) } != 0 && ps.BatteryFlag != 128 && ps.BatteryFlag != 255 {
             let ac = ps.ACLineStatus == 1;
             if self.last_ac == Some(false) && ac { self.say("Ммм, зарядка!", None); self.batt_warned = false; }
+            if self.last_ac == Some(true) && ac && ps.BatteryLifePercent == 100 && !self.ev.full && self.calm() {
+                self.ev.full = true;
+                self.say("Полный заряд!", None);
+                self.play(Scene::Battery(100), now, 6.0);
+            }
+            if ps.BatteryLifePercent < 95 { self.ev.full = false; } else if self.last_ac.is_none() { self.ev.full = true; }
             if !ac && ps.BatteryLifePercent <= 15 && !self.batt_warned {
                 self.batt_warned = true;
                 self.say(&format!("Батарея {}%. Подключи зарядку, пожалуйста.", ps.BatteryLifePercent), None);
-                if self.calm() { self.state = State::Wave { t0: now }; }
+                if self.calm() { self.play(Scene::Battery(ps.BatteryLifePercent), now, 9.0); }
             }
             self.last_ac = Some(ac);
+        }
+        let st = local_time();
+        if let Some(y) = new_year(st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute) {
+            if self.ev.year != y {
+                self.rouse(true);
+                if self.calm() { self.ev.year = y; self.say("С Новым годом! Пусть всё сбудется!", None); self.play(Scene::Sparkler, now, 45.0); }
+            }
+        }
+        if self.ev.updated && idle_s < 60 {
+            self.rouse(true);
+            if self.calm() {
+                self.ev.updated = false;
+                self.say(&format!("Я обновилась до {}! Смотри, что нового, в Mimi Store.", crate::sys::update::VERSION), None);
+                self.play(Scene::Cheer, now, 5.0);
+            }
         }
         // интернет
         if let Some(on) = crate::shell::try_with(|s| !matches!(s.net.link, crate::sys::net::Link::None)) {
@@ -608,9 +740,10 @@ impl Pet {
             GetLastInputInfo(&mut li);
             (windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime)) / 1000
         };
-        // музыка в системе: если играет дольше 4 секунд — потанцевать (свой голос короче)
+        // музыка в системе: если играет дольше 4 секунд — потанцевать (свой голос короче). Звук игры рядом — не повод
         let dancing = matches!(self.state, State::Dance { .. });
-        if now - self.music_at > 0.25 && (self.calm() || dancing) && flag("PetDance", true) {
+        let game = self.ev.near_at > 0.0 && now - self.ev.near_at < 90.0;
+        if now - self.music_at > 0.25 && (self.calm() && !game || dancing) && flag("PetDance", true) {
             self.music_at = now;
             let pk = crate::sys::audio::peak();
             self.level = self.level * 0.55 + pk * 0.45;
@@ -638,6 +771,8 @@ impl Pet {
         if now > self.sys_at {
             self.sys_at = now + 5.0;
             self.watch_system(now, idle_s);
+            // наряд по сезону меняется и без перезапуска
+            host::later(dress);
             // размер поменяли в Настройках
             if (size_setting() - self.size).abs() > 0.01 {
                 let h = self.hwnd;
@@ -651,13 +786,15 @@ impl Pet {
         match self.state {
             State::Sleep => {
                 if idle_s < 2 {
+                    self.perch_resume = self.perched_at_sleep;
                     self.state = State::Wave { t0: now };
                     self.say(if rand_u32() % 2 == 0 { "Ой, я задремала…" } else { "С возвращением!" }, Some("pet_wake"));
                     self.next_think = now + 6.0;
                     self.was_away = false;
                 }
             }
-            State::Idle | State::Sit { .. } | State::Walk { .. } | State::Perch { .. } if idle_s > 180 => { self.state = State::Sleep; }
+            // начатое дело сначала доводит до конца: иначе событие без человека у компьютера показать нельзя
+            State::Idle | State::Sit { .. } | State::Walk { .. } | State::Perch { .. } if idle_s > 180 => { self.perched_at_sleep = self.perched(); self.state = State::Sleep; }
             State::Idle | State::Sit { .. } if self.cpu_avg > 75.0 => { self.state = State::Work; self.say("Ух, сколько работы!", Some("pet_work")); }
             State::Work if self.cpu_avg < 45.0 => { self.state = State::Idle; self.next_think = now + 5.0; }
             _ => {}
@@ -681,8 +818,17 @@ impl Pet {
                 self.say("Поймаю!", None);
             }
         } else if !near { self.near_since = None; }
-        let was_perched = self.perched();
         self.ride(now);
+        // док меняет ширину (открылись/закрылись окна) — не повисать в воздухе
+        if self.on.is_none() && self.seated() {
+            match crate::shell::dock::pill_screen() {
+                Some((l, _, r)) => {
+                    let (lo, hi) = (l + 40.0 * s, r - 40.0 * s);
+                    if lo < hi { self.x = self.x.clamp(lo, hi); }
+                }
+                None => { self.perch_resume = false; self.state = State::Idle; }
+            }
+        }
         match self.state {
             State::Walk { to } => {
                 let sp = 56.0 * self.size * s * dt;
@@ -752,17 +898,6 @@ impl Pet {
                     None => { self.state = State::Fall { vx: 0.0, vy: 0.0 }; self.jumped = true; }
                 }
             }
-            State::Perch { .. } if self.on.is_some() => {}
-            State::Perch { .. } => {
-                // док меняет ширину (открылись/закрылись окна) — не повисать в воздухе
-                match crate::shell::dock::pill_screen() {
-                    Some((l, _, r)) => {
-                        let (lo, hi) = (l + 40.0 * s, r - 40.0 * s);
-                        if lo < hi { self.x = self.x.clamp(lo, hi); }
-                    }
-                    None => { self.state = State::Idle; }
-                }
-            }
             State::Drag { gx, gy } => {
                 // первые мгновения Mimi подтягивается к курсору, а не прыгает
                 let k = (-dt / 0.06).exp();
@@ -814,10 +949,10 @@ impl Pet {
                     if vy > 900.0 * s { vy = -vy * 0.3; self.state = State::Fall { vx, vy }; } else { self.state = State::Land { t0: now }; if rand_u32() % 3 == 0 { self.say("Уф.", Some("pet_land")); } }
                 } else { self.state = State::Fall { vx, vy }; }
             }
+            State::Play { until, .. } if now > until => { let p = self.perch_resume; self.perch_resume = false; self.settle(now, p); }
             State::Land { t0 } => { if now - t0 > 0.25 { let on = self.on.is_some(); self.settle(now, on); } }
             _ => {}
         }
-        let _ = was_perched;
         if now > self.next_think && self.calm() { self.think(now); }
         if now > self.next_chat && self.calm() && idle_s < 60 && !flag("DND", false) {
             if let Some((a, b)) = chat_every() {
@@ -832,7 +967,7 @@ impl Pet {
         // в покое 25 кадров/с, без человека за компьютером и во сне — реже
         let iv = match self.state {
             State::Sleep => 100,
-            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work if self.bubble.is_none() => if idle_s > 60 { 90 } else { 40 },
+            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work | State::Play { .. } if self.bubble.is_none() => if idle_s > 60 { 90 } else { 40 },
             _ => 33,
         };
         // в движении кадры идут по частоте монитора, таймер только страхует
@@ -866,6 +1001,7 @@ impl Pet {
         let mut i = puppet::Input { look, vel: self.vel, talk: now < self.talk_until, ..Default::default() };
         match self.state {
             State::Sleep => i.asleep = true,
+            State::Play { what, t0, .. } => what.input((now - t0) as f32, &mut i),
             State::Walk { .. } if self.crawling() => { i.joy = 0.5; i.look = Some((0.7, 0.2)); }
             State::Walk { .. } => { i.walk = Some(self.gait); i.joy = 0.45; i.look = Some((0.6, 0.0)); }
             State::Climb { .. } => { i.joy = 0.6; i.look = Some((0.4, -0.9)); }
@@ -902,7 +1038,7 @@ impl Pet {
 
     /// начать короткое действие; если Mimi сидела на доке — после него вернуться туда
     fn act(&mut self, st: State) {
-        self.perch_resume = self.perched() || (self.perch_resume && !matches!(self.state, State::Idle));
+        self.perch_resume = self.seated();
         self.state = st;
     }
 }
@@ -916,6 +1052,67 @@ fn fits(r: &RECT, m: &RECT, tall: f32, s: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stays_on_the_dock() {
+        for on in [true, false] {
+            let mut p = blank(0.0);
+            p.state = if on { State::Perch { until: 9.0 } } else { State::Idle };
+            p.play(Scene::Book, 0.0, 9.0);
+            p.rouse(true);
+            assert_eq!(p.perched(), on);
+            p.play(Scene::Pad, 0.0, 9.0);
+            p.rouse(false);
+            assert!(matches!(p.state, State::Play { what: Scene::Pad, .. }));
+            p.perched_at_sleep = on;
+            p.state = State::Sleep;
+            p.rouse(false);
+            assert_eq!(p.perched(), on);
+        }
+    }
+
+    /// дело закончилось прыжком или прогулкой: следующее уже не возвращает на док
+    #[test]
+    fn no_jump_back_to_dock() {
+        let mut p = blank(0.0);
+        p.state = State::Perch { until: 9.0 };
+        p.play(Scene::Book, 0.0, 9.0);
+        assert!(p.seated());
+        // пересела на пол, не закончив: отметка о доке осталась, но уже ничего не значит
+        p.state = State::Sit { until: 9.0 };
+        p.act(State::Eat { t0: 0.0 });
+        assert!(!p.seated() && !p.perch_resume);
+        // а два дела подряд на доке там же и заканчиваются
+        p.state = State::Perch { until: 9.0 };
+        p.act(State::Dance { t0: 0.0 });
+        p.rouse(true);
+        assert!(p.perched());
+    }
+
+    #[test]
+    fn new_year_once() {
+        assert_eq!(new_year(2027, 1, 1, 0, 3), Some(2027));
+        assert_eq!(new_year(2026, 12, 31, 23, 59), None);
+        assert_eq!(new_year(2027, 1, 1, 9, 0), None);
+    }
+
+    /// Mimi в окне целиком, с тенью и облачком: MIMI_SHOTS=папка, MIMI_WEAR=наряд
+    #[test]
+    fn shot() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        let now = host::now();
+        let play = |what, t: f64| State::Play { what, t0: now - t, until: now + 99.0 };
+        let all = [State::Idle, State::Sit { until: 1e9 }, State::Hop { t0: now - 0.2 }, State::Stretch { t0: now - 0.6 }, State::Sleep, play(Scene::Pad, 1.0), play(Scene::Cocoa, 3.4), play(Scene::Lie, 1.0), play(Scene::Cheer, 1.0), play(Scene::Sparkler, 1.0)];
+        for (i, st) in all.into_iter().enumerate() {
+            let mut p = blank(now);
+            p.rescale();
+            for d in p.dolls.iter_mut().chain(p.head.iter_mut()) { d.top = crate::wear::top(crate::wear::Wear::Santa); }
+            p.worn = Some(crate::wear::Wear::Santa);
+            p.state = st;
+            if i % 2 == 1 { p.say("Чур, я тоже играю!", None); p.bubble.as_mut().unwrap().1 -= 1.0; }
+            host::snapshot(&mut p, WIN_W, WIN_H, 1.5, &format!("{dir}/pet_{i}.png"), true, None);
+        }
+    }
 
     #[test]
     fn windows_to_sit_on() {
@@ -946,7 +1143,11 @@ impl View for Pet {
         let crawl = self.crawling();
         // тело поворачивается вместе с опорой: бок окна, угол, верх
         let lean = if let State::Climb { turn, .. } = self.state { -90.0 * (1.0 - turn) } else { 0.0 };
-        let unit = ih / 500.0 * if crawl { CRAWL } else { 1.0 };
+        // спит клубком, если лежит не на краю дока
+        let curled = (self.state == State::Sleep && !self.perched_at_sleep && flag("PetScenes", true)).then_some((Scene::Curl, 0.0));
+        let act = if let State::Play { what, t0, .. } = self.state { Some((what, (nowd - t0) as f32)) } else { curled };
+        let ih = if act.is_some() { PET_H * self.size } else { ih };
+        let unit = ih / 500.0 * if crawl { CRAWL } else { act.map_or(1.0, |a| a.0.zoom()) };
         let iw = self.dolls[di].size().0 * unit;
         let pet_h = PET_H * self.size;
         let feet_x = ui.w / 2.0;
@@ -964,7 +1165,9 @@ impl View for Pet {
         let mut hang = false;
         match self.state {
             State::Idle | State::Work => {}
+            State::Play { what, t0, .. } => if what == Scene::Cheer { dy = -((nowd - t0) as f32 * 7.0).sin().abs() * 9.0; },
             State::Sit { .. } | State::Perch { .. } => {}
+            State::Sleep if curled.is_some() => {}
             State::Sleep => { let b = (now * 1.1).sin(); sy = 1.0 + 0.012 * b; }
             State::Walk { .. } => if !crawl { rot = 2.5 * flip },
             State::Climb { .. } => {}
@@ -1026,7 +1229,7 @@ impl View for Pet {
         let motion = self.motion(nowd, flip, (feet_x, feet_y - ih * 0.8), s, unit, ui.hwnd);
         // тень на «полу» (на доке — на его кромке)
         if !matches!(self.state, State::Drag { .. } | State::Fall { .. } | State::Climb { .. }) {
-            let sw = iw * k * 0.62 * (1.0 + dy / 300.0);
+            let sw = act.map_or(iw * k * 0.62, |a| a.0.wide() * 1.8 * unit) * (1.0 + dy / 300.0);
             ui.c.rrect(feet_x - sw / 2.0, feet_y - 4.0, sw, 8.0, 4.0, Rgba(20, 10, 40, if self.perched() { 70 } else { 46 }));
         }
         let tf = if hang {
@@ -1040,16 +1243,23 @@ impl View for Pet {
                 let tf = Transform::from_translate(feet_x, feet_y).pre_scale(unit * sx * flip, unit * sy).pre_rotate(lean);
                 crate::crawl::draw(&mut ui.c.pm, tf.post_scale(s, s), h, &motion, self.gait, lean);
             }
+            Some(h) if act.is_some() => {
+                let (what, t) = act.unwrap_or((Scene::Book, 0.0));
+                let tf = Transform::from_translate(feet_x, feet_y + dy).pre_scale(unit * sx * flip, unit * sy);
+                scene::draw(&mut ui.c.pm, tf.post_scale(s, s), h, &motion, what, t);
+            }
             _ => self.dolls[di].draw(&mut ui.c.pm, tf.post_scale(s, s), &motion, 1.0, None),
         }
-        let top = if crawl { feet_y - 250.0 * unit } else if hang { ui.h - pet_h - 8.0 - low } else { feet_y + dy - ih * k * sy };
+        let top = if crawl { feet_y - 250.0 * unit } else if hang { ui.h - pet_h - 8.0 - low } else if let Some((a, _)) = act { feet_y + dy - a.tall() * unit } else { feet_y + dy - ih * k * sy };
+        // шапка выше макушки: облачко, сон и таймер поднимаются над ней
+        let top = top - if hang { 0.0 } else { crate::wear::above(self.worn) * PET_H * self.size };
         let bh_img = ih * k * sy;
         // сон: «з-з-з»
         if self.state == State::Sleep {
             for i in 0..3 {
                 let ph = (now * 0.5 + i as f32 / 3.0) % 1.0;
                 let a = (255.0 * (1.0 - ph)).clamp(0.0, 255.0) as u8;
-                ui.c.text(F::Extra, 14.0 + i as f32 * 4.0, feet_x + 30.0 + ph * 26.0 + i as f32 * 6.0, top + 10.0 - ph * 46.0, p.voice.a(a), "z");
+                ui.c.text(F::Extra, 14.0 + i as f32 * 4.0, feet_x + flip * (30.0 + ph * 26.0 + i as f32 * 6.0) - if flip < 0.0 { 9.0 } else { 0.0 }, top + 10.0 - ph * 46.0, p.voice.a(a), "z");
             }
         }
         // косточка в лапах
@@ -1124,7 +1334,10 @@ impl View for Pet {
             for (i, l) in lines.iter().enumerate() { ui.c.text(F::Semi, 13.5, bx + 14.0, by + 25.0 + i as f32 * 19.0, al(p.on_voice), l); }
         }
         // мышь: щелчок — прыжок и реплика, перетаскивание — взять, поглаживание — сердечки, правая кнопка — меню
-        let body = (feet_x - iw * k / 2.0, top, iw * k, ih * k);
+        let bw = act.map_or(iw * k, |a| a.0.wide().max(90.0) * 2.0 * unit);
+        // на боку окна половина Mimi ниже опоры
+        let foot = if matches!(self.state, State::Climb { .. }) { feet_y + low } else { feet_y };
+        let body = (feet_x - bw / 2.0, top, bw, (foot - top).max(20.0).min(ih * k * 1.3));
         let over = ui.inside(body.0, body.1, body.2, body.3);
         if over && !self.menu.open { ui.cursor(Cursor::Hand); }
         // окно прозрачное для мыши вне силуэта: позицию курсора берём у системы, иначе движения мимо пикселей теряются
@@ -1177,7 +1390,7 @@ impl View for Pet {
                     spawn_mimi(&["--files", &drive]);
                     self.say("Открываю!", None);
                 } else if !matches!(self.state, State::Hop { .. }) {
-                    if self.perched() { self.act(State::Wave { t0: nowd }); } else { self.state = State::Hop { t0: nowd }; }
+                    if self.seated() { self.act(State::Wave { t0: nowd }); } else { self.state = State::Hop { t0: nowd }; }
                     let (v, t) = CLICK[rand_u32() as usize % CLICK.len()];
                     self.say(t, Some(v));
                 }
@@ -1186,12 +1399,13 @@ impl View for Pet {
         if ui.rclicked(body.0, body.1, body.2, body.3) {
             let (mx, my) = (ui.inp.mx, ui.inp.my);
             let sitting = matches!(self.state, State::Sit { .. });
-            self.menu.show((mx - 100.0).clamp(vis_l, (vis_r - 230.0).max(vis_l)), (my - 190.0).max(4.0), vec![
+            self.menu.show((mx - 100.0).clamp(vis_l, (vis_r - 230.0).max(vis_l)), (my - 226.0).max(4.0), vec![
                 MenuItem::new("Скажи что-нибудь", Some(Ic::Heart)),
                 MenuItem::new("Угостить косточкой", Some(Ic::Paw)),
+                MenuItem::new("Займись чем-нибудь", Some(Ic::Star)),
                 MenuItem::new("Таймер и напоминания", Some(Ic::Clock)),
                 MenuItem::new(if sitting { "Встань" } else { "Посиди" }, Some(Ic::Paw)),
-                MenuItem::new(if self.on.is_some() { "Спрыгни с окна" } else if self.perched() { "Слезь с дока" } else { "Залезь на док" }, Some(Ic::Tray)),
+                MenuItem::new(if self.on.is_some() { "Спрыгни с окна" } else if self.seated() { "Слезь с дока" } else { "Залезь на док" }, Some(Ic::Tray)),
                 MenuItem::new("Настройки Mimi", Some(Ic::Gear)).sep(),
                 MenuItem::new("Спрятать Mimi", Some(Ic::Hide)),
             ], 1);
@@ -1201,15 +1415,16 @@ impl View for Pet {
             match i {
                 0 => { let (v, t) = chat_line(); self.say(t, v); }
                 1 => { self.act(State::Eat { t0: nowd }); self.say("Ура, косточка!", None); }
-                2 => {
+                2 => { let (what, secs) = pastime(local_time().wHour, rand_u32()); self.play(what, nowd, secs); }
+                3 => {
                     let mut rc: RECT = unsafe { std::mem::zeroed() };
                     unsafe { GetWindowRect(ui.hwnd, &mut rc); }
                     let (ax, ay) = (((rc.left + rc.right) / 2), rc.top + ((body.1 - 10.0) * s) as i32);
                     host::later(move || crate::shell::popup::open(crate::shell::popup::Kind::Timer, ax, ay.max(300)));
                 }
-                3 => { self.state = if matches!(self.state, State::Sit { .. }) { State::Idle } else { State::Sit { until: nowd + 60.0 } }; }
-                4 => {
-                    if self.perched() || self.on.is_some() { self.leave_dock(); }
+                4 => { self.state = if matches!(self.state, State::Sit { .. }) { State::Idle } else { State::Sit { until: nowd + 60.0 } }; }
+                5 => {
+                    if self.seated() || self.on.is_some() { self.leave_dock(); }
                     else if let Some((l, _, r)) = crate::shell::dock::pill_screen() {
                         let to = (r - 46.0 * self.scale).max(l + 46.0 * self.scale);
                         self.face_left = to < self.x;
@@ -1217,7 +1432,7 @@ impl View for Pet {
                         self.state = State::Walk { to };
                     }
                 }
-                5 => { spawn_mimi(&["--settings", "mimi"]); }
+                6 => { spawn_mimi(&["--settings", "mimi"]); }
                 _ => {
                     set_flag("Pet", false);
                     let h = ui.hwnd;

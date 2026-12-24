@@ -129,14 +129,22 @@ pub enum F { Medium, Semi, Bold, Extra }
 
 static FONTS: OnceLock<Fonts> = OnceLock::new();
 
+/// Medium, SemiBold, Bold, ExtraBold
+pub static MANROPE: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/Manrope-Medium.ttf"),
+    include_bytes!("../assets/fonts/Manrope-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Manrope-Bold.ttf"),
+    include_bytes!("../assets/fonts/Manrope-ExtraBold.ttf"),
+];
+
 pub fn fonts() -> &'static Fonts {
     FONTS.get_or_init(|| {
         let f = |b: &'static [u8]| FontRef::try_from_slice(b).expect("font");
         Fonts {
-            medium: f(include_bytes!("../assets/fonts/Manrope-Medium.ttf")),
-            semibold: f(include_bytes!("../assets/fonts/Manrope-SemiBold.ttf")),
-            bold: f(include_bytes!("../assets/fonts/Manrope-Bold.ttf")),
-            extrabold: f(include_bytes!("../assets/fonts/Manrope-ExtraBold.ttf")),
+            medium: f(MANROPE[0]),
+            semibold: f(MANROPE[1]),
+            bold: f(MANROPE[2]),
+            extrabold: f(MANROPE[3]),
         }
     })
 }

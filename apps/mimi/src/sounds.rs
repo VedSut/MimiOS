@@ -82,18 +82,30 @@ pub fn play_once_per_session(name: &str) {
 
 const SCHEMES: &str = r"AppEvents\Schemes";
 
-/// звуки системы голосом Mimi (схема «MimiOS», ставится при сборке) или без звуков
-pub fn set_scheme(on: bool) {
+/// события, для которых есть голос Mimi: ключ «что играть сейчас» и её звук
+pub fn events() -> Vec<(String, String)> {
     let apps = format!(r"{SCHEMES}\Apps");
+    let mut v = Vec::new();
     for app in reg_subkeys(HKCU, &apps) {
         let ap = format!(r"{apps}\{app}");
         for ev in reg_subkeys(HKCU, &ap) {
             let ep = format!(r"{ap}\{ev}");
-            let Some(v) = reg_str(HKCU, &format!(r"{ep}\MimiOS"), "") else { continue };
-            reg_set_str(HKCU, &format!(r"{ep}\.Current"), "", if on { &v } else { "" });
+            if let Some(s) = reg_str(HKCU, &format!(r"{ep}\MimiOS"), "") { v.push((format!(r"{ep}\.Current"), s)); }
         }
     }
-    reg_set_str(HKCU, SCHEMES, "", if on { "MimiOS" } else { ".None" });
+    v
+}
+
+/// что записать в реестр: ключ и его значение по умолчанию
+pub fn values(on: bool, events: &[(String, String)]) -> Vec<(String, String)> {
+    let mut v: Vec<_> = events.iter().map(|(k, s)| (k.clone(), if on { s.clone() } else { String::new() })).collect();
+    v.push((SCHEMES.into(), if on { "MimiOS" } else { ".None" }.into()));
+    v
+}
+
+/// звуки системы голосом Mimi (схема «MimiOS», ставится при сборке) или без звуков
+pub fn set_scheme(on: bool) {
+    for (k, v) in values(on, &events()) { reg_set_str(HKCU, &k, "", &v); }
 }
 
 pub fn scheme_on() -> bool { reg_str(HKCU, SCHEMES, "").as_deref() == Some("MimiOS") }

@@ -117,21 +117,38 @@ pub fn fmt_min(m: u32) -> String {
 
 // ------------------------------------------------------------------ наблюдение (поток оболочки)
 
-/// на весь экран бывают не только игры
-const NOT_GAMES: [&str; 22] = ["firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "browser.exe", "vivaldi.exe", "librewolf.exe", "vlc.exe", "mpc-hc64.exe", "mpc-be64.exe", "mpv.exe", "potplayermini64.exe",
-    "explorer.exe", "mimi.exe", "powerpnt.exe", "obs64.exe", "discord.exe", "spotify.exe", "steamwebhelper.exe", "code.exe", "telegram.exe"];
+/// На весь экран бывают не только игры. Браузеры, чаты, терминалы и лаунчеры перечислены в `focus::rules`
+const NOT_GAMES: [&str; 77] = [
+    // видео и музыка
+    "vlc.exe", "mpc-hc.exe", "mpc-hc64.exe", "mpc-be.exe", "mpc-be64.exe", "mpv.exe", "mpvnet.exe", "potplayer.exe", "potplayer64.exe", "potplayermini.exe", "potplayermini64.exe", "kmplayer.exe", "kmplayer64.exe", "smplayer.exe", "gom.exe",
+    "wmplayer.exe", "kodi.exe", "plex.exe", "stremio.exe", "aimp.exe", "itunes.exe", "foobar2000.exe",
+    // звонки, запись, чужие экраны
+    "zoom.exe", "webex.exe", "obs32.exe", "obs64.exe", "streamlabs desktop.exe", "anydesk.exe", "teamviewer.exe", "rustdesk.exe", "virtualbox.exe", "virtualboxvm.exe", "vmware.exe", "vmplayer.exe",
+    // документы и картинки
+    "powerpnt.exe", "winword.exe", "excel.exe", "onenote.exe", "soffice.bin", "wps.exe", "wpp.exe", "acrobat.exe", "acrord32.exe", "foxitpdfreader.exe", "sumatrapdf.exe", "obsidian.exe", "notion.exe", "photos.exe", "imageglass.exe", "i_view64.exe",
+    // рисование, монтаж, разработка
+    "photoshop.exe", "illustrator.exe", "afterfx.exe", "adobe premiere pro.exe", "lightroom.exe", "resolve.exe", "blender.exe", "krita.exe", "figma.exe", "clipstudiopaint.exe",
+    "code.exe", "cursor.exe", "devenv.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe", "clion64.exe", "rider64.exe", "studio64.exe", "sublime_text.exe", "notepad++.exe", "unity.exe", "unrealeditor.exe", "ue4editor.exe", "unrealeditorfortnite-win64-shipping.exe",
+    "explorer.exe", "mimi.exe",
+];
+
+/// В папках игр Steam и Epic лежат и обычные программы (начало имени папки)
+const NOT_GAME_DIRS: [&str; 27] = ["wallpaper_engine", "blender", "aseprite", "krita", "obs studio", "sharex", "soundpad", "steamvr", "steamworks", "lossless scaling", "borderless gaming", "godot", "gamemaker", "rpg maker", "sourcefilmmaker", "source filmmaker",
+    "substance", "vtube studio", "3dmark", "fences", "displayfusion", "ue_", "directxredist", "epic online services", "twinmotion", "realitycapture", "launcher"];
 
 /// имя игры по пути программы; None — это не игра
 pub fn game_name(exe: &str, full: bool) -> Option<String> {
+    use crate::shell::focus::rules::{browser, launcher, terminal, trays};
     let low = exe.to_lowercase();
     let name = low.rsplit('\\').next()?;
-    if name.is_empty() || NOT_GAMES.contains(&name) { return None; }
+    // в папке Windows игр нет, зато там рамка приложений Microsoft Store: она живёт и после их закрытия
+    if name.is_empty() || NOT_GAMES.contains(&name) || low.starts_with(&format!("{}\\", windir().to_string_lossy().to_lowercase())) { return None; }
     // игры Steam и Epic называются по своей папке, даже если окно не на весь экран
     for root in [r"\steamapps\common\", r"\epic games\"] {
-        if let Some(i) = low.find(root) { let r = exe.get(i + root.len()..)?; let n = r.split('\\').next()?; if r.contains('\\') && n != "Launcher" { return Some(n.to_string()); } }
+        if let Some(i) = low.find(root) { let r = exe.get(i + root.len()..)?; let n = r.split('\\').next()?; if r.contains('\\') { let l = n.to_lowercase(); return (!NOT_GAME_DIRS.iter().any(|d| l.starts_with(d))).then(|| n.to_string()); } }
     }
     if name == "robloxplayerbeta.exe" { return Some("Roblox".into()); }
-    if !full { return None; }
+    if !full || browser(exe) || trays(exe) || terminal(exe) || launcher(exe) { return None; }
     let d = crate::monitor::file_description(exe).filter(|d| d.chars().count() < 40);
     Some(d.unwrap_or_else(|| exe.rsplit('\\').next().unwrap_or("").trim_end_matches(".exe").to_string()))
 }
@@ -150,7 +167,7 @@ pub fn tick(full: bool) {
     let game = game_name(&exe, full);
     // геймпад Windows вводом не считает, поэтому в игре терпим дольше
     if idle > if game.is_some() { 1200 } else { 180 } { return; }
-    if let Some(g) = game { grown(add("game", &g, 1)); }
+    if let Some(g) = game { if !full { crate::pet::alongside(); } grown(add("game", &g, 1)); }
     grown(add("act", "", 1));
     let st = local_time();
     let m = monday(today());
@@ -164,16 +181,30 @@ pub fn tick(full: bool) {
 /// отметить событие из оболочки: помидор, откат
 pub fn mark(kind: &str) { grown(add(kind, "", 1)); }
 
+/// что открылось на этом уровне; сезонных нарядов бывает сразу несколько
+fn gift(l: u32) -> String {
+    let v: Vec<&str> = crate::wear::ALL.iter().filter(|w| w.level == l).map(|w| w.name).collect();
+    match v.len() {
+        0 => "Спасибо, что ты рядом!".into(),
+        1 => format!("Открылся наряд: {}. Нажми, чтобы примерить.", v[0]),
+        _ => format!("Открылись наряды: {}. Нажми, чтобы примерить.", v.join(", ")),
+    }
+}
+
 fn grown(l: Option<u32>) {
     let Some(l) = l else { return };
-    let gift = crate::wear::ALL.iter().find(|w| w.level == l);
-    crate::shell::notify::push(&format!("Mimi теперь {l} уровня"), &gift.map(|g| format!("Открылся наряд: {}. Нажми, чтобы примерить.", g.name)).unwrap_or_else(|| "Спасибо, что ты рядом!".into()), "care:mimi", None);
-    crate::pet::remark("Смотри, я подросла!", true);
+    crate::shell::notify::push(&format!("Mimi теперь {l} уровня"), &gift(l), "care:mimi", None);
+    crate::pet::play(crate::scene::Scene::Cheer, 5.0, "Смотри, я подросла!");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_new_wear_is_named() {
+        for w in crate::wear::ALL { assert!(gift(w.level).contains(w.name), "{}", w.name); }
+        assert!(gift(1).starts_with("Спасибо"));
+    }
     #[test]
     fn calendar() {
         assert_eq!(day_of(1970, 1, 1), 0);
@@ -212,5 +243,16 @@ mod tests {
         assert_eq!(game_name(r"C:\Program Files\Mozilla Firefox\firefox.exe", true), None);
         assert_eq!(game_name(r"C:\x\game.exe", false), None);
         assert_eq!(game_name(r"C:\x\game.exe", true).as_deref(), Some("game"));
+    }
+    #[test]
+    fn full_screen_is_not_always_a_game() {
+        let w = windir().to_string_lossy().to_string();
+        for e in [format!(r"{w}\System32\ApplicationFrameHost.exe"), format!(r"{w}\System32\mstsc.exe"), r"C:\Program Files\Zen Browser\zen.exe".into(), r"C:\Apps\Zoom\bin\Zoom.exe".into(), r"C:\Program Files\Adobe\Photoshop.exe".into(),
+            r"C:\Program Files\Oracle\VirtualBox\VirtualBoxVM.exe".into(), r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe".into(), r"D:\Epic Games\UE_5.4\Engine\Binaries\Win64\UnrealEditor.exe".into(),
+            r"D:\Steam\steamapps\common\Blender\blender.exe".into(), r"D:\Steam\steamapps\common\wallpaper_engine\bin\ui32.exe".into()] { assert_eq!((game_name(&e, true), game_name(&e, false)), (None, None), "{e}"); }
+        // лаунчер в папке самой игры — это уже игра
+        assert_eq!(game_name(r"D:\Steam\steamapps\common\Portal 2\launcher.exe", false).as_deref(), Some("Portal 2"));
+        assert_eq!(game_name(r"D:\Epic Games\Hades\x64\Hades.exe", false).as_deref(), Some("Hades"));
+        assert_eq!(game_name(r"C:\WindowsGames\game.exe", true).as_deref(), Some("game"));
     }
 }

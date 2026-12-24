@@ -329,6 +329,14 @@ pub fn dpi_scale(hwnd: HWND) -> f32 {
     (if d == 0 { 1.0 } else { d as f32 / 96.0 }) * z * hi_res(d)
 }
 
+/// масштаб, который окно получит на экране с этой точкой: размер нужен раньше, чем окно туда попадёт
+pub fn scale_at(hwnd: HWND, x: i32, y: i32) -> f32 {
+    let (mut d, mut dy) = (96u32, 96u32);
+    unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut d, &mut dy); }
+    let z = ZOOM.with(|z| z.borrow().get(&(hwnd as isize)).copied().unwrap_or(1.0));
+    d as f32 / 96.0 * z * hi_res(d)
+}
+
 /// На экране 2K и выше при масштабе Windows 100 % подписи выходят высотой в 8–9 точек и плохо читаются:
 /// оболочка рисует себя на четверть крупнее. Масштаб Windows и другие программы не меняются.
 pub fn hi_res(dpi: u32) -> f32 {
@@ -911,9 +919,9 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
         WM_ERASEBKGND => 1,
         WM_TIMER => {
             if wp == 0xB11C {
-                // мигание курсора в поле ввода: кадр сам заведёт таймер снова, если поле в фокусе
+                // мигание курсора в поле ввода: кадр сам заведёт таймер снова, если поле в фокусе. Спрятанному окну мигать незачем
                 KillTimer(hwnd, wp);
-                frame_and_present(hwnd, &mut g);
+                if visible(hwnd) { frame_and_present(hwnd, &mut g); }
             } else if g.view.timer(hwnd, wp) {
                 frame_and_present(hwnd, &mut g);
             }
@@ -1220,6 +1228,7 @@ pub fn snapshot(view: &mut dyn View, w_dp: f32, h_dp: f32, scale: f32, path: &st
     let prev: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut anims = Anims::default();
     for _ in 0..2 {
+        anims.begin();
         if layered { c.clear(crate::gfx::Rgba(0, 0, 0, 0)); } else { c.clear(p.bg); }
         let (cw, ch) = (c.w(), c.h());
         let mut ui = Ui { c: &mut c, p, hwnd: std::ptr::null_mut(), inp: &mut inp, out: &mut out, prev_overlays: &prev, layer: 0, w: cw, h: ch, now: now(), maximized: false, active: true, anims: &mut anims, dt: 1.0 };

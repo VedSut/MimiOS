@@ -21,14 +21,20 @@ fn title_of(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
-fn cloaked(h: HWND) -> bool {
+/// 0 — окно не спрятано
+fn cloaked(h: HWND) -> u32 {
     let mut c: u32 = 0;
-    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut c as *mut u32 as _, 4) == 0 && c != 0 }
+    if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut c as *mut u32 as _, 4) } == 0 { c } else { 0 }
 }
 
-pub fn is_task_window(h: HWND, own_pid: u32) -> bool {
+pub fn is_task_window(h: HWND, own_pid: u32) -> bool { cloaked(h) == 0 && task_like(h, own_pid) }
+
+/// такое же окно, но на другом рабочем столе: там их прячет сама Windows (DWM_CLOAKED_SHELL)
+pub fn on_other_desk(h: HWND, own_pid: u32) -> bool { cloaked(h) & 2 != 0 && task_like(h, own_pid) }
+
+fn task_like(h: HWND, own_pid: u32) -> bool {
     unsafe {
-        if IsWindowVisible(h) == 0 || cloaked(h) { return false; }
+        if IsWindowVisible(h) == 0 { return false; }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let owner = GetWindow(h, GW_OWNER);
         if ex & WS_EX_APPWINDOW == 0 && (!owner.is_null() || ex & WS_EX_TOOLWINDOW != 0) { return false; }

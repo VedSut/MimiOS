@@ -167,7 +167,7 @@ fn put(c: &Clip) {
 }
 
 /// где открыть: у каретки ввода, если её видно, иначе у курсора
-fn anchor() -> (i32, i32) {
+pub(super) fn anchor() -> (i32, i32) {
     unsafe {
         let fg = GetForegroundWindow();
         let tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());

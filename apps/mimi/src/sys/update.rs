@@ -177,11 +177,20 @@ fn exe_last(p: &Path) -> bool { p.file_name().map(|n| n.eq_ignore_ascii_case("Mi
 
 // ------------------------------------------------------------------ установка (системная задача)
 
+fn has_shell_task() -> bool { run_capture("schtasks.exe", &["/query", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) }
+
 pub fn run_task() -> i32 {
     if !is_admin() { return 5; }
     let Some(_lock) = lock() else { return 5 };
-    // системы, обновлённые с версий без этой задачи, получают её при первой же проверке
-    if !run_capture("schtasks.exe", &["/query", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) { shell_setup(); }
+    // Системы, обновлённые с версий без этой задачи, получают её при первой же проверке. Службы уведомлений Windows там
+    // выключены, а без них не работает NVIDIA App: сценарий 1.4.2 их включал, но через него могли и перескочить
+    if !has_shell_task() {
+        for n in ["WpnService", "WpnUserService"] {
+            let k = format!(r"SYSTEM\CurrentControlSet\Services\{n}");
+            if reg_dword(HKLM, &k, "Start") == Some(4) { reg_set_dword(HKLM, &k, "Start", 2); }
+        }
+        shell_setup();
+    }
     reg_delete_value(HKLM, REG, "UpdateReboot");
     match install() {
         Ok(Some(v)) => { set_state(&format!("done:{v}")); 0 }
@@ -339,23 +348,43 @@ pub fn previous() -> Option<String> { back_list(&windir().join(r"MimiOS\update\o
 /// от этой версии отказались: сама она больше не ставится
 pub fn skipped(v: &str) -> bool { reg_str(HKLM, REG, "UpdateSkip").as_deref() == Some(v) }
 
-/// вернуть прошлую версию; спросит права администратора
+/// в этой версии ещё нет цветов Firefox и шрифта Mimi: выключить их там было бы нечем
+fn before_looks(v: &str) -> bool { newer("1.5.0", v) }
+
+/// вернуть прошлую версию; спросит права администратора. Звать не из потока окна
 pub fn go_back() -> Result<(), String> {
-    match run_elevated_wait(&mimi_exe().to_string_lossy(), "--admin update-back") {
+    let plain = previous().is_some_and(|v| before_looks(&v));
+    let skin = |on: bool| {
+        set_flag("SkinFirefox", on);
+        // сбой не повод оставаться на версии, от которой отказались
+        let code = crate::settings::packs::ask(&["skin"]);
+        if code != 0 && code != crate::sys::apptheme::NO_PROFILE { log(&format!("update back, firefox: {code}")); }
+    };
+    // до замены файлов: потом Mimi.exe уже прежний и убирать цвета не умеет
+    let firefox = plain && crate::sys::apptheme::on();
+    if firefox { skin(false); }
+    let r = match run_elevated_wait(&mimi_exe().to_string_lossy(), "--admin update-back") {
         Some(0) => { reg_delete_value(HKCU, MIMI_KEY, "RestartedFor"); Ok(()) }
         None => Err("Без разрешения вернуть не могу".into()),
         Some(5) => Err("Сейчас ставится обновление, попробуйте чуть позже".into()),
         Some(_) => Err("Не получилось, всё осталось как было".into()),
-    }
+    };
+    if firefox && r.is_err() { skin(true); }
+    // шрифт для всех уже снят или остался, если возврат не вышел: окна — вслед за ним
+    if plain { crate::sys::sysfont::sync(); }
+    r
 }
 
 /// с правами администратора
 pub fn admin_back() -> i32 {
     let Some(_lock) = lock() else { return 5 };
     let Some(b) = back_list(&windir().join(r"MimiOS\update\old"), VERSION) else { return 2 };
+    let font = before_looks(&b.to) && crate::sys::sysfont::on();
+    let font_back = || if font { crate::sys::sysfont::admin(true); };
+    if font && crate::sys::sysfont::admin(false) != 0 { font_back(); return 1; }
     // отметка раньше файлов: оборвись работа на середине, отвергнутая версия сама не вернётся
     reg_set_str(HKLM, REG, "UpdateSkip", VERSION);
-    if let Err(e) = restore(&b, &windir()) { log(&format!("update back: {e}")); reg_delete_value(HKLM, REG, "UpdateSkip"); return 1; }
+    if let Err(e) = restore(&b, &windir()) { log(&format!("update back: {e}")); reg_delete_value(HKLM, REG, "UpdateSkip"); font_back(); return 1; }
     set_state("idle");
     if b.reboot { reg_set_dword(HKLM, REG, "UpdateReboot", 1); } else { reg_delete_value(HKLM, REG, "UpdateReboot"); }
     0
@@ -412,14 +441,23 @@ pub fn hello() {
     let was = setting("LastVersion");
     if was.as_deref() == Some(VERSION) { return; }
     set_setting("LastVersion", VERSION);
+    std::thread::spawn(|| {
+        // цвета Firefox: у новой версии они могли измениться, а после сброса настроек их пора убрать
+        for _ in 0..5 {
+            // 1 — помощник не запустился: Проводник сразу после входа ещё не поднялся
+            if crate::settings::packs::ask(&["skin"]) != 1 { break; }
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+        if !has_shell_task() { start(false); }
+    });
     if was.map(|w| newer(VERSION, &w)).unwrap_or(false) {
         notify(&format!("MimiOS обновилась до {VERSION}"), if needs_reboot() { "Чтобы всё заработало, перезагрузите компьютер." } else { "Что нового, видно в Mimi Store." }, "store:updates", None);
     }
 }
 
-/// раз в минуту: поставилась новая версия — перейти на неё, когда нет игры на весь экран
-pub fn tick(fullscreen: bool) {
-    if fullscreen { return; }
+/// раз в минуту: поставилась новая версия — перейти на неё, когда нет игры
+pub fn tick(game: bool) {
+    if game { return; }
     let State::Done(v) = state() else { return };
     // один раз на версию: если новая не поднялась, не перезапускаться по кругу
     if newer(&v, VERSION) && setting("RestartedFor").as_deref() != Some(v.as_str()) { set_setting("RestartedFor", &v); spawn_mimi(&["--restart-shell"]); }
@@ -492,6 +530,7 @@ mod tests {
         assert!(back_list(&old, "1.0.0").is_none());
         let b = back_list(&old, "9.0.0").unwrap();
         assert!(b.to == "1.0.0" && b.reboot);
+        assert!(before_looks(&b.to) && before_looks("1.4.2") && !before_looks("1.5.0") && !before_looks("1.6"));
         // файл держат: не вышло, но всё на месте
         use std::os::windows::fs::OpenOptionsExt;
         let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(win.join(r"sub\b.txt")).unwrap();

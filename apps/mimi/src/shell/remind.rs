@@ -96,7 +96,8 @@ pub fn tick() {
                 if !late { crate::sys::diary::mark("pom"); }
                 let long = n % 4 == 0;
                 super::notify::push("Перерыв!", if long { "Четыре помидора позади. Отдохни 15 минут." } else { "25 минут прошло. Отдохни 5 минут: встань, попей воды." }, "", None);
-                crate::pet::remark("Перерыв! Потянемся?", true);
+                if long { crate::pet::play(crate::scene::Scene::Cheer, 5.0, "Четыре помидора! Вот это работа!"); }
+                else { crate::pet::play(crate::scene::Scene::Cocoa, 40.0, "Перерыв! Я за какао."); }
                 crate::sounds::play_any("timer");
                 if !late { add(if long { LONG_BREAK } else { BREAK }, "", Kind::Break(n)); }
             }

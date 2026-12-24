@@ -46,6 +46,7 @@ fn refresh() {
         new
     }).unwrap_or(false);
     if !new { host::redraw(h); return; }
+    if flag("PetReact", true) { crate::pet::play(crate::scene::Scene::Shield, 15.0, "Стой! А ты кто такой?"); }
     let s = host::dpi_scale(h);
     let m = primary_monitor();
     let (w, hh) = (((W + PAD * 2.0) * s) as i32, ((height(&first) + PAD * 2.0) * s) as i32);

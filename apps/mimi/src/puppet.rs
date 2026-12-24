@@ -124,6 +124,26 @@ static OOPS: Rig = Rig {
 #[allow(dead_code)]
 pub fn ears(k: Kind) -> [(f32, f32); 2] { let r = rig(k); [r.ears[0].pivot, r.ears[1].pivot] }
 
+/// где сидит шапка: середина её края и половина ширины, левая сторона, правая
+fn brim(k: Kind) -> [(f32, f32); 2] {
+    match k {
+        Kind::Stand => [(38.0, 25.0), (108.0, 14.0)], Kind::Work => [(54.0, 33.0), (128.0, 27.0)], Kind::Sit => [(160.0, 74.0), (330.0, 54.0)],
+        Kind::Happy => [(92.0, 38.0), (224.0, 38.0)], Kind::Oops => [(166.0, 46.0), (300.0, 46.0)],
+    }
+}
+/// где шея: по этим двум точкам ложится шарф
+fn throat(k: Kind) -> [(f32, f32); 2] {
+    match k {
+        Kind::Stand => [(62.0, 123.0), (112.0, 119.0)], Kind::Work => [(78.0, 142.0), (130.0, 142.0)], Kind::Sit => [(214.0, 268.0), (330.0, 264.0)],
+        Kind::Happy => [(108.0, 246.0), (196.0, 246.0)], Kind::Oops => [(186.0, 272.0), (278.0, 272.0)],
+    }
+}
+
+/// вещь поверх рисунка (шапка, шарф): своя функция рисования и номер вещи для неё.
+/// Рисует в квадрате от -1 до 1: ноль — середина края шапки или шеи, единица — половина её ширины
+#[derive(Clone, Copy)]
+pub struct Top { pub neck: bool, pub id: u8, pub draw: fn(&mut Pixmap, Transform, u8) }
+
 fn rig(k: Kind) -> &'static Rig { match k { Kind::Stand => &STAND, Kind::Work => &WORK, Kind::Sit => &SIT, Kind::Happy => &HAPPY, Kind::Oops => &OOPS } }
 
 /// положение всех частей на один кадр (углы в градусах, сдвиги в единицах рисунка)
@@ -290,6 +310,7 @@ impl Life {
 pub struct Puppet { pub kind: Kind, rig: &'static Rig, w: f32, src: Pixmap, tex: Pixmap, k: f32, occ: Vec<bool>, ow: usize,
     /// рука: исходный рисунок и уменьшенный
     hand: Option<(Pixmap, Pixmap)>,
+    pub top: Option<Top>,
 }
 
 fn smooth(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) }
@@ -356,7 +377,7 @@ impl Puppet {
             let (x, y) = ((((i as u32 % src.width()) as f32 * k) / OCC) as usize + 1, (((i as u32 / src.width()) as f32 * k) / OCC) as usize + 1);
             for yy in y - 1..=(y + 1).min(oh - 1) { for xx in x - 1..=(x + 1).min(ow - 1) { occ[yy * ow + xx] = true; } }
         }
-        Puppet { kind, rig: rig(kind), w, tex: src.clone(), src, k: 0.0, occ, ow, hand: None }
+        Puppet { kind, rig: rig(kind), w, tex: src.clone(), src, k: 0.0, occ, ow, hand: None, top: None }
     }
 
     /// рука отдельным рисунком того же размера: машет, не задевая волос за ней
@@ -627,11 +648,30 @@ impl Puppet {
 
     /// Нарисовать. tf переводит единицы рисунка (ширина size().0, высота 500) в пиксели холста.
     /// clip — прямоугольник в пикселях холста.
-    pub fn draw(&self, pm: &mut Pixmap, tf: Transform, m: &Motion, opacity: f32, clip: Option<(i32, i32, i32, i32)>) {
+    /// без шапки и шарфа
+    pub fn draw_bare(&self, pm: &mut Pixmap, tf: Transform, m: &Motion, opacity: f32, clip: Option<(i32, i32, i32, i32)>) {
         self.draw_body(pm, tf, m, opacity, clip);
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         let c = clip.unwrap_or((0, 0, w, h));
         self.draw_hand(pm, tf, m, opacity, (c.0.max(0), c.1.max(0), c.2.min(w), c.3.min(h)));
+    }
+
+    pub fn draw(&self, pm: &mut Pixmap, tf: Transform, m: &Motion, opacity: f32, clip: Option<(i32, i32, i32, i32)>) {
+        self.draw_bare(pm, tf, m, opacity, clip);
+        if let Some(t) = &self.top {
+            let [a, b] = if t.neck { throat(self.kind) } else { brim(self.kind) }.map(|p| self.front(p, m));
+            let (dx, dy) = ((b.0 - a.0) / 2.0, (b.1 - a.1) / 2.0);
+            (t.draw)(pm, tf.pre_concat(Transform::from_row(dx, dy, -dy, dx, a.0 + dx, a.1 + dy)), t.id);
+        }
+    }
+
+    /// куда на холсте уехала точка рисунка: обратное к back, подбором (сдвиги плавные, сходится за несколько шагов)
+    fn front(&self, p: (f32, f32), m: &Motion) -> (f32, f32) {
+        // уши и пряди шевелятся сами, вещь за ними не прыгает
+        let m = Motion { ears: [0.0; 2], hair: (0.0, 0.0), look: (0.0, 0.0), ..*m };
+        let mut q = p;
+        for _ in 0..8 { let b = self.back(q, &m); q = (q.0 + p.0 - b.0, q.1 + p.1 - b.1); }
+        q
     }
 
     fn draw_body(&self, pm: &mut Pixmap, tf: Transform, m: &Motion, opacity: f32, clip: Option<(i32, i32, i32, i32)>) {

@@ -136,6 +136,7 @@ pub fn run_action(a: &str) {
         "open" => { shell_open(v, None, None, None); }
         "settings" => { spawn_mimi(&["--settings", v]); }
         "care" => { spawn_mimi(&["--care", v]); }
+        "focus" => super::focus::bring_back(),
         "store" => { spawn_mimi(&["--store", v]); }
         "url" => { shell_open(v, None, None, None); }
         "paint" => { shell_open("mspaint.exe", Some(&format!("\"{v}\"")), None, None); }

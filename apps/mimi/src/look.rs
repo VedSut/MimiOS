@@ -12,11 +12,11 @@ pub const SWATCHES: &[(&str, Rgba)] = &[
     ("Мята", Rgba::rgb(30, 146, 138)), ("Небо", Rgba::rgb(48, 128, 200)), ("Лаванда", Rgba::rgb(128, 104, 206)),
 ];
 
-fn hex(s: &str) -> Option<Rgba> {
+pub(crate) fn hex(s: &str) -> Option<Rgba> {
     let v = u32::from_str_radix(s.trim_start_matches('#'), 16).ok()?;
     Some(Rgba::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
-fn to_hex(c: Rgba) -> String { format!("{:02x}{:02x}{:02x}", c.0, c.1, c.2) }
+pub(crate) fn to_hex(c: Rgba) -> String { format!("{:02x}{:02x}{:02x}", c.0, c.1, c.2) }
 
 pub fn from_wallpaper() -> bool { setting("AccentMode").as_deref() != Some("custom") }
 
@@ -58,6 +58,7 @@ pub fn windows_accent() {
     for l in [0.90, 0.80, 0.70, 0.58, 0.48, 0.38, 0.28, 0.58] { let c = tone(ac, l, 0.05, 0.15); pal.extend_from_slice(&[c.0, c.1, c.2, 255]); }
     reg_set_bin(CU, ex, "AccentPalette", &pal);
     console(&p);
+    crate::sys::apptheme::refresh();
 }
 
 /// обычные окна консоли (их открывают другие программы): цвета, шрифт и курсор как в Mimi Terminal
@@ -175,7 +176,7 @@ pub fn wallpaper_changed() {
 
 // ------------------------------------------------------------------ тема по времени суток
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Auto, Light, Dark }
 
 pub fn mode() -> Mode {

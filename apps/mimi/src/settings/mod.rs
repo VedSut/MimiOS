@@ -2,9 +2,11 @@
 
 pub mod features;
 pub mod persona;
+mod focus;
 mod games;
 mod guard;
 mod pages2;
+pub mod packs;
 pub mod sysopts;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,11 +29,11 @@ enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, T
 
 /// подстраница внутри раздела
 #[derive(Clone, PartialEq, Debug)]
-enum Sub { None, App(String), Wifi(String), Adapter(String), Zone }
+enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs }
 
 /// какой выпадающий список сейчас открыт
 #[derive(Clone, Copy)]
-enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning }
+enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize) }
 
 const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
@@ -56,7 +58,7 @@ const PAGES: &[(Page, &str, Ic, &str)] = &[
 #[derive(Clone)]
 pub(crate) struct Installed { pub name: String, pub publisher: String, pub version: String, pub size_kb: u64, pub date: String, pub icon: String, pub uninstall: String }
 
-enum Modal { None, KeepMode { device: String, old: display::Mode, at: f64 }, Text(String, String), Uninstall(Installed) }
+enum Modal { None, KeepMode { device: String, old: display::Mode, at: f64 }, Text(String, String), Uninstall(Installed), PackName, PackDelete(String, String) }
 
 pub struct Settings {
     hwnd: HWND,
@@ -71,6 +73,10 @@ pub struct Settings {
     who: (String, String),
     lock_cur: String,
     avatar_img: Option<std::rc::Rc<crate::gfx::Img>>,
+    packs: Vec<packs::Card>,
+    pack_name: TextEdit,
+    /// есть ли прежний вид, к которому можно вернуться
+    pack_undo: bool,
     // экран
     mons: Vec<display::Monitor>,
     // звук
@@ -127,6 +133,7 @@ pub struct Settings {
     load_at: f64,
     mbps: f32,
     guard: guard::Data,
+    focus: focus::Data,
     /// разделы, данные которых уже есть
     ready: Vec<Page>,
 }
@@ -139,7 +146,7 @@ fn blank(page: Page) -> Settings {
         pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
         sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
-        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), ready: Vec::new(),
+        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), focus: Default::default(), ready: Vec::new(), packs: Vec::new(), pack_name: TextEdit::default(), pack_undo: false,
     }
 }
 
@@ -198,6 +205,7 @@ pub fn apply_theme(dark: bool) {
     set_setting("Theme", if dark { "dark" } else { "light" });
     crate::look::windows_accent();
     crate::look::tell_windows();
+    crate::sys::sysfont::sync();
     broadcast_theme();
 }
 
@@ -207,9 +215,17 @@ pub fn current_wallpaper() -> String {
     from_wide(&b)
 }
 
+const WALL_KEY: &str = r"Control Panel\Desktop";
+/// расположение обоев: во весь экран, без повторов
+const WALL_FILL: [(&str, &str); 2] = [("WallpaperStyle", "10"), ("TileWallpaper", "0")];
+
 pub fn set_wallpaper(p: &str) {
-    reg_set_str(HKCU, r"Control Panel\Desktop", "WallpaperStyle", "10");
-    reg_set_str(HKCU, r"Control Panel\Desktop", "TileWallpaper", "0");
+    for (n, v) in WALL_FILL { reg_set_str(HKCU, WALL_KEY, n, v); }
+    show_wallpaper(p);
+}
+
+/// показать картинку так, как записано в реестре; пустая строка — просто цвет без картинки
+fn show_wallpaper(p: &str) {
     let w = wide(p);
     unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE); }
 }
@@ -332,7 +348,7 @@ static LOADED: Mutex<Vec<(Page, Apply)>> = Mutex::new(Vec::new());
 /// прочитать всё, что нужно разделу; работает не в потоке окна
 fn fetch(page: Page, need_zones: bool) -> Apply {
     match page {
-        Page::Look => { let (w, l, k) = (current_wallpaper(), wallpapers(), persona::lock_path()); Box::new(move |s| { s.wall = w; s.walls = l; s.lock_cur = k; }) }
+        Page::Look => { let (w, l, k, a, u) = (current_wallpaper(), wallpapers(), persona::lock_path(), packs::all(), packs::before().is_some()); Box::new(move |s| { s.wall = w; s.walls = l; s.lock_cur = k; s.packs = a; s.pack_undo = u; }) }
         Page::Display => { let m = display::monitors(); Box::new(move |s| s.mons = m) }
         Page::Sound => { let (d, (v, m)) = (audio::devices(), audio::get().unwrap_or((0.0, true))); Box::new(move |s| { s.devs = d; s.vol = v; s.muted = m; }) }
         Page::Network => {
@@ -352,6 +368,7 @@ fn fetch(page: Page, need_zones: bool) -> Apply {
             Box::new(move |s| { s.zone_cur = c; if let Some(z) = z { s.zones = z; } })
         }
         Page::Mimi => { let v = crate::sounds::volume() as f32 / 100.0; Box::new(move |s| s.voice_vol = v) }
+        Page::Games => { let d = focus::Data::read(); Box::new(move |s| s.focus = d) }
         Page::Guard => { let d = guard::Data::read(); Box::new(move |s| s.guard = d) }
         Page::Features => { let v: Vec<_> = features::ALL.iter().map(|f| { let s = features::state(f); (s, s.unwrap_or(false)) }).collect(); Box::new(move |s| s.feat = v) }
         Page::System => { let (i, d) = (info::get(), crate::sys::devices::list()); Box::new(move |s| { s.pc_name.set(&i.pc); s.info = Some(i); s.devices = d; }) }
@@ -413,6 +430,7 @@ impl Settings {
     fn page_look(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         y += self.title(ui, x, y, w, "Оформление", "Обои, цвет и всё, что видно каждый день.");
+        y = self.packs_row(ui, x, y, w);
         let by = y - 4.0;
         y = group_title(ui, x, y, "Обои");
         if button(ui, x + w - 140.0, by, 140.0, 36.0, "Свой файл…", Btn::Soft) {
@@ -524,6 +542,7 @@ impl Settings {
             ry += ROW;
         }
         y = ry + 28.0;
+        y = self.skin_group(ui, x, y, w);
 
         // док и окна
         y = group_title(ui, x, y, "Док и окна");
@@ -551,8 +570,26 @@ impl Settings {
             }
         }
         y += ROW * 4.0 + 28.0;
+        y = self.font_group(ui, x, y, w);
         y = self.rotate_group(ui, x, y, w);
         self.persona_group(ui, x, y, w)
+    }
+
+    /// шрифт Mimi в заголовках, меню и сообщениях Windows
+    fn font_group(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
+        y = group_title(ui, x, y, "Шрифт");
+        group(ui, x, y, w, ROW);
+        row_text(ui, x, y, w, ROW, "Шрифт Mimi в окнах Windows", "Заголовки, меню, сообщения, подписи значков. Сайты и «Параметры» не изменятся", 90.0);
+        let on = crate::sys::sysfont::on();
+        if toggle(ui, x + w - 64.0, y + 22.0, on) {
+            let h = self.hwnd;
+            host::later(move || {
+                let r = crate::sys::sysfont::switch(!on);
+                host::with_view(h, |v| { let s = unsafe { &mut *(v as *mut dyn View as *mut Settings) }; s.toast(match r { Err(e) => e, Ok(()) if on => "Шрифт Windows вернулся. Выйдите и войдите снова.", Ok(()) => "Готово. Выйдите из Windows и войдите снова." }); });
+                host::redraw(h);
+            });
+        }
+        y + ROW + 28.0
     }
 
     /// смена обоев по расписанию
@@ -1021,6 +1058,8 @@ impl Settings {
         let p = ui.p;
         match &self.modal {
             Modal::None => {}
+            Modal::PackName => self.pack_name_modal(ui),
+            Modal::PackDelete(id, name) => { let (id, name) = (id.clone(), name.clone()); self.pack_delete_modal(ui, id, name) }
             Modal::KeepMode { device, old, at } => {
                 let left = 15.0 - (host::now() - at);
                 let (device, old) = (device.clone(), *old);
@@ -1185,7 +1224,7 @@ impl View for Settings {
         let w = (cw - 64.0).min(760.0);
         let x = cx + 24.0 + ((cw - 48.0 - w) / 2.0).min(40.0).max(0.0);
         let searching = !self.search.text.trim().is_empty();
-        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Zone => 77 } };
+        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Zone => 77, Sub::Packs => 78 } };
         let t = host::ease_out(ui.appear(0x9A6E ^ view_key, 0.2));
         let top = cy + 4.0 - off + (1.0 - t) * 12.0;
         groups_begin();
@@ -1200,6 +1239,7 @@ impl View for Settings {
                 (Sub::Wifi(n), _) => self.page_wifi(ui, x, top, w, n),
                 (Sub::Adapter(n), _) => self.page_adapter(ui, x, top, w, n),
                 (Sub::Zone, _) => self.page_zone(ui, x, top, w),
+                (Sub::Packs, _) => self.page_packs(ui, x, top, w),
                 (_, Page::Look) => self.page_look(ui, x, top, w),
                 (_, Page::Display) => self.page_display(ui, x, top, w),
                 (_, Page::Sound) => self.page_sound(ui, x, top, w),
@@ -1246,6 +1286,7 @@ impl View for Settings {
                 MenuFor::Wheel => { if let Some(v) = self.menu_vals.get(i) { sysopts::set_wheel_lines(*v); } }
                 MenuFor::Evening => { set_setting("ThemeEvening", &format!("{}", i + 15)); look::set_mode(look::Mode::Auto); }
                 MenuFor::Morning => { set_setting("ThemeMorning", &format!("{}", i + 4)); look::set_mode(look::Mode::Auto); }
+                MenuFor::Pack(k) => self.pack_menu(k, i),
                 MenuFor::Modes => {}
             }
             if !matches!(self.menu_for, MenuFor::Modes) { self.menu_for = MenuFor::Modes; } else
@@ -1283,6 +1324,8 @@ impl View for Settings {
         if id != 1 { return false; }
         match self.page {
             Page::Games => true,
+            // обои меняют и с рабочего стола, и по расписанию: отметка «сейчас» идёт за ними
+            Page::Look => { let w = current_wallpaper(); let ch = w != self.wall; self.wall = w; ch }
             Page::Guard => { let d = guard::Data::read(); let ch = d != self.guard; self.guard = d; ch }
             Page::Network => { self.adapters = net::adapters(); if self.has_wifi { self.wifi = net::wifi_list(); } true }
             Page::Sound => { if let Some((v, m)) = audio::get() { if (v - self.vol).abs() > 0.01 || m != self.muted { self.vol = v; self.muted = m; return true; } } false }
@@ -1328,6 +1371,14 @@ mod load_tests {
         s.load_at = host::now();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         host::snapshot(&mut s, 1100.0, 1700.0, 1.0, &format!("{dir}/games.png"), false, None);
+        for (dark, th) in [(false, "light"), (true, "dark")] {
+            host::set_dark(dark);
+            for (pg, name) in [(Page::Look, "look"), (Page::Mimi, "mimi")] {
+                s.page = pg;
+                s.ready.push(pg);
+                host::snapshot(&mut s, 1100.0, 2000.0, 1.0, &format!("{dir}/{name}_{th}.png"), false, None);
+            }
+        }
         s.page = Page::Guard;
         s.ready.push(Page::Guard);
         s.guard = guard::Data::sample();

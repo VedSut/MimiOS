@@ -119,7 +119,7 @@ pub fn open(x: i32, y: i32) {
 
     let (tools, items, header) = if files.is_empty() { background(&desk) } else { for_files(&files) };
     let h = win();
-    let s = host::dpi_scale(h);
+    let s = host::scale_at(h, x, y);
     host::with_view(h, |v| {
         let m = unsafe { &mut *(v as *mut dyn View as *mut DeskMenu) };
         m.tools = tools;

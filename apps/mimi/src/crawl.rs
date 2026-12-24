@@ -10,26 +10,26 @@ use tiny_skia::*;
 pub const STRIDE: f32 = 100.0;
 /// доля цикла, когда лапа на опоре
 const STANCE: f32 = 0.6;
-const LINE: f32 = 3.2;
+pub const LINE: f32 = 3.2;
 
-const INK: [u8; 3] = [14, 9, 11];
-const CLOTH: [u8; 3] = [58, 36, 36];
-const CLOTH_FAR: [u8; 3] = [44, 27, 28];
-const SKIN: [u8; 3] = [237, 192, 157];
-const SKIN_FAR: [u8; 3] = [212, 163, 131];
-const FUR: [u8; 3] = [112, 77, 64];
-const WHITE: [u8; 3] = [244, 238, 232];
+pub const INK: [u8; 3] = [14, 9, 11];
+pub const CLOTH: [u8; 3] = [58, 36, 36];
+pub const CLOTH_FAR: [u8; 3] = [44, 27, 28];
+pub const SKIN: [u8; 3] = [237, 192, 157];
+pub const SKIN_FAR: [u8; 3] = [212, 163, 131];
+pub const FUR: [u8; 3] = [112, 77, 64];
+pub const WHITE: [u8; 3] = [244, 238, 232];
 
-type P = (f32, f32);
+pub type P = (f32, f32);
 
-fn paint(c: [u8; 3]) -> Paint<'static> {
+pub fn paint(c: [u8; 3]) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(c[0], c[1], c[2], 255);
     p.anti_alias = true;
     p
 }
 
-fn line(pm: &mut Pixmap, tf: Transform, pts: &[P], w: f32, c: [u8; 3], cap: LineCap) {
+pub fn line(pm: &mut Pixmap, tf: Transform, pts: &[P], w: f32, c: [u8; 3], cap: LineCap) {
     let mut b = PathBuilder::new();
     b.move_to(pts[0].0, pts[0].1);
     match pts {
@@ -40,7 +40,7 @@ fn line(pm: &mut Pixmap, tf: Transform, pts: &[P], w: f32, c: [u8; 3], cap: Line
     pm.stroke_path(&path, &paint(c), &Stroke { width: w, line_cap: cap, line_join: LineJoin::Round, ..Default::default() }, tf, None);
 }
 
-fn shape(pm: &mut Pixmap, tf: Transform, path: &Path, c: [u8; 3]) {
+pub fn shape(pm: &mut Pixmap, tf: Transform, path: &Path, c: [u8; 3]) {
     pm.fill_path(path, &paint(c), FillRule::Winding, tf, None);
     pm.stroke_path(path, &paint(INK), &Stroke { width: LINE, line_join: LineJoin::Round, ..Default::default() }, tf, None);
 }
@@ -53,7 +53,7 @@ fn paw(phase: f32) -> (f32, f32) {
     (-1.0 + 2.0 * t * t * (3.0 - 2.0 * t), (t * std::f32::consts::PI).sin())
 }
 
-fn mix(a: P, b: P, t: f32) -> P { (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) }
+pub fn mix(a: P, b: P, t: f32) -> P { (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) }
 
 /// нога: бедро, колено на опоре, голень с лапкой позади
 fn leg(pm: &mut Pixmap, tf: Transform, hip: P, phase: f32, far: bool) {

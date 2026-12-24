@@ -5,6 +5,8 @@ pub mod apps;
 pub mod clip;
 pub mod dock;
 pub mod drag;
+pub mod focus;
+pub mod emoji;
 pub mod foreign;
 pub mod stats;
 pub mod hook;
@@ -444,6 +446,7 @@ pub fn run() {
     stats::create();
     guard::create();
     clip::create(dock);
+    emoji::create();
     with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
     refresh_windows();
     refresh_status();
@@ -451,6 +454,7 @@ pub fn run() {
     media::start(dock);
     // цвета заголовков и консоли: один раз для этой версии оформления
     if setting("WindowsLook").as_deref() != Some("3") { set_setting("WindowsLook", "3"); std::thread::spawn(|| { crate::look::windows_accent(); crate::look::tell_windows(); }); }
+    std::thread::spawn(crate::sys::sysfont::sync);
     crate::look::wallpaper_changed();
     crate::look::tick();
     #[link(name = "wtsapi32")] extern "system" { fn WTSRegisterSessionNotification(h: HWND, flags: u32) -> i32; }

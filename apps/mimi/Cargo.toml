@@ -1,6 +1,6 @@
 [package]
 name = "mimi"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2021"
 
 [[bin]]
@@ -85,6 +85,11 @@ features = [
   "Storage_Streams",
   "Win32_Foundation",
   "Win32_Devices_Display",
+  "Foundation_Numerics",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Imaging",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dwm",

@@ -15,7 +15,7 @@ pub const ALL: &[Feature] = &[
     Feature { id: "rdp", title: "Удалённый рабочий стол", desc: "Подключение к этому компьютеру по RDP.", svcs: &[("TermService", 3), ("SessionEnv", 3), ("UmRdpService", 3)] },
     Feature { id: "share", title: "Общий доступ к файлам", desc: "Общие папки и видимость компьютера в локальной сети.", svcs: &[("LanmanServer", 2), ("FDResPub", 3), ("fdPHost", 3), ("SSDPSRV", 3), ("upnphost", 3), ("lmhosts", 3)] },
     Feature { id: "hotspot", title: "Мобильный хот-спот", desc: "Раздача интернета с этого компьютера.", svcs: &[("icssvc", 3), ("SharedAccess", 3)] },
-    Feature { id: "touch", title: "Сенсорная клавиатура и эмодзи", desc: "Экранная клавиатура, рукописный ввод и панель эмодзи (Win+.).", svcs: &[("TabletInputService", 3)] },
+    Feature { id: "touch", title: "Сенсорная клавиатура", desc: "Экранная клавиатура и рукописный ввод.", svcs: &[("TabletInputService", 3)] },
     Feature { id: "xbox", title: "Xbox и Game Pass", desc: "Вход в Xbox, облачные сохранения и сетевая игра в играх Microsoft.", svcs: &[("XblAuthManager", 3), ("XblGameSave", 3), ("XboxNetApiSvc", 3)] },
     Feature { id: "sysmain", title: "Предзагрузка программ", desc: "SysMain: держит частые программы в памяти. Полезна на HDD.", svcs: &[("SysMain", 2)] },
     Feature { id: "autoplay", title: "Автозапуск носителей", desc: "Вопрос «Что сделать с этим диском?» при подключении флешки.", svcs: &[("ShellHWDetection", 2)] },

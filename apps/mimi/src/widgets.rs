@@ -593,7 +593,7 @@ pub fn scroll_begin(ui: &mut Ui, sid: u64, sc: &mut Scroll, x: f32, y: f32, w: f
         }
         if ui.inp.active == sid && ui.inp.down {
             if let Some((my0, b0)) = ui.inp.drag_start {
-                let nb = (b0 + ui.inp.my - my0).clamp(0.0, h - bh);
+                let nb = (b0 + ui.inp.my - my0).clamp(0.0, (h - bh).max(0.0));
                 sc.target = nb / (h - bh).max(1.0) * sc.max();
                 sc.y = sc.target;
             }

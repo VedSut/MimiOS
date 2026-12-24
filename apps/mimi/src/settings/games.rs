@@ -39,12 +39,14 @@ fn near(list: &[u32], v: u32) -> usize { list.iter().enumerate().min_by_key(|(_,
 impl Settings {
     pub(super) fn page_games(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
-        y += self.title(ui, x, y, w, "Игры", "Панель поверх игры, показатели и видео лучших моментов.");
+        y += self.title(ui, x, y, w, "Игры", "Панель поверх игры, лишние программы, показатели и видео лучших моментов.");
 
         y = group_title(ui, x, y, "Игровая панель");
         group(ui, x, y, w, ROW);
         switch(ui, x, y, w, "Игровая панель", "Win+G: нагрузка, громкость, показатели и откаты", "GamePanel", true);
         y += ROW + 28.0;
+
+        y = self.focus_group(ui, x, y, w);
 
         // ---------------- показатели
         y = group_title(ui, x, y, "Показатели поверх игры");

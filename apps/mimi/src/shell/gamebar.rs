@@ -1,6 +1,6 @@
 //! Игровая панель, Win+G: FPS и нагрузка, громкость, музыка, снимок экрана, показатели и откаты поверх игры.
 
-use super::{stats, with};
+use super::{focus, stats, with};
 use crate::replay;
 use crate::gfx::{Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
@@ -14,13 +14,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const W: f32 = 860.0;
-const H: f32 = 366.0;
+const H: f32 = 448.0;
 const SH: f32 = 18.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State { Off, Full }
 
-struct Bar { state: State, m: stats::Meter, net: (f64, f64), prev: Option<(u64, u64, f64)>, hist: [VecDeque<f32>; 5], vol: f32, muted: bool, back: isize, rec: replay::State }
+struct Bar { state: State, m: stats::Meter, net: (f64, f64), prev: Option<(u64, u64, f64)>, hist: [VecDeque<f32>; 5], vol: f32, muted: bool, back: isize, rec: replay::State, focus: focus::View }
 
 thread_local! { static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) }; }
 
@@ -38,7 +38,7 @@ pub fn toggle() {
     if win().is_null() {
         let mut sp = Spec::layered("MimiGame");
         sp.noactivate = false;
-        let b = Bar { state: State::Off, m: stats::Meter::new(), net: (0.0, 0.0), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::Off };
+        let b = Bar { state: State::Off, m: stats::Meter::new(), net: (0.0, 0.0), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::Off, focus: Default::default() };
         let h = host::create(sp, Box::new(b));
         WIN.with(|w| w.set(h));
     }
@@ -60,7 +60,7 @@ fn open() {
     let m = monitor_of_fg();
     let fg = unsafe { GetForegroundWindow() } as isize;
     stats::game();
-    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); b.rec = replay::state(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
+    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); b.rec = replay::state(); b.focus = focus::view(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
     stats::panel_open(true);
     let s = host::dpi_scale(h);
     let (w, hh) = ((W * s) as i32, (H * s) as i32);
@@ -114,6 +114,26 @@ fn shot() {
 pub fn shot_now() { super::snip::full_now(); }
 
 impl Bar {
+    /// «Только игра»: включить на этот раз
+    fn focus_tile(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, bg: Rgba) {
+        let p = ui.p;
+        let f = &self.focus;
+        ui.c.rrect(x, y, w, h, 18.0, bg);
+        ui.c.text(F::Bold, 14.5, x + 18.0, y + 31.0, p.ink, "Только игра");
+        let list = f.names.join(", ");
+        let sub = match (f.names.is_empty(), f.on, f.playing) {
+            (true, ..) => "Выбери, что закрывать на время игры".to_string(),
+            (_, true, true) => format!("Закрыто: {}, приглушено: {}. После игры всё вернётся", f.closed, f.muted),
+            (_, true, false) => format!("Сработает, когда начнётся игра: {list}"),
+            // выключили посреди игры
+            _ if f.closed > 0 => "Закрытые программы вернутся после игры".into(),
+            _ => format!("Уберёт на эту игру: {list}"),
+        };
+        ui.c.text_fit(F::Semi, 12.5, x + 18.0, y + 51.0, w - 150.0, p.muted, &sub);
+        if f.names.is_empty() { if button(ui, x + w - 118.0, y + 18.0, 100.0, 36.0, "Выбрать", Btn::Primary) { host::later(settings); } return; }
+        if crate::widgets::toggle(ui, x + w - 62.0, y + 24.0, f.on) { self.focus.on = !self.focus.on; focus::set_once(self.focus.on); }
+    }
+
     fn sample(&mut self) {
         self.m.sample();
         let (rx, tx) = net::counters();
@@ -226,6 +246,7 @@ impl View for Bar {
             self.rec = if on { replay::State::Off } else { replay::State::Starting };
             host::later(|| { replay::sync(); stats::sync(); });
         }
+        self.focus_tile(ui, x, cy + ch + gap, w - 36.0, ch, tray);
         if ui.hover(SH, SH, w, 40.0) { ui.cursor(Cursor::Arrow); }
         if ui.key(VK_ESCAPE) { host::later(close); }
     }
@@ -234,6 +255,7 @@ impl View for Bar {
         if id != 1 { return false; }
         self.sample();
         self.rec = replay::state();
+        self.focus = focus::view();
         if let Some((v, m)) = audio::get() { self.vol = v; self.muted = m; }
         true
     }
@@ -249,9 +271,12 @@ mod tests {
     #[test]
     fn shot() {
         let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
-        let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On };
+        let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On, focus: focus::View { on: true, playing: true, names: vec!["Firefox".into(), "Discord".into()], closed: 1, muted: 1 } };
         b.m.now = stats::Now { fps: Some(crate::sys::fps::Stat { fps: 144.0, low: 98.0, ms: 6.9 }), gpu: crate::sys::gpu::Gpu { limits: None, load: Some(97.0), temp: Some(71), mhz: Some(1600), watts: Some(84.0), used: Some(5 << 30), total: Some(8 << 30) }, cpu: 38.0, mem: (11 << 30, 16 << 30) };
         for (i, h) in b.hist.iter_mut().enumerate() { for k in 0..40 { h.push_back([140.0, 95.0, 38.0, 70.0, 1e6][i] * (0.85 + 0.15 * (k as f32 * 0.7).sin())); } }
         host::snapshot(&mut b, W, H, 1.25, &format!("{dir}/gamebar.png"), true, None);
+        host::set_dark(false);
+        b.focus = focus::View::default();
+        host::snapshot(&mut b, W, H, 1.25, &format!("{dir}/gamebar_light.png"), true, None);
     }
 }

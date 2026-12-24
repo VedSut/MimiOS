@@ -72,20 +72,17 @@ pub fn create() -> HWND {
     h
 }
 
-thread_local! { static GAME_AT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
-
-/// игра на весь экран: тишина и без карточек; вернулись после долгой игры — Mimi спросит, как оно
-fn game_mode(was: bool, full: bool) {
-    if full && !was { GAME_AT.with(|g| g.set(host::now())); }
-    if !full && was {
-        let played = host::now() - GAME_AT.with(|g| g.get());
-        if played > 600.0 && flag("PetReact", true) {
-            let n = super::notify::unread();
-            let lines = ["Как игра? Победили?", "С возвращением из игры!", "Ну что, выиграли?"];
-            let mut t = lines[rand_u32() as usize % lines.len()].to_string();
-            if n > 0 { t.push_str(&format!(" Пока вас не было: {}.", plural(n, "уведомление", "уведомления", "уведомлений"))); }
-            crate::pet::remark(&t, true);
-        }
+/// игра закончилась: Mimi спросит, как оно, а после долгой предложит перерыв. Свёрнутая игра — ещё не конец
+fn after_game() {
+    let Some((false, min)) = super::focus::game_event() else { return };
+    if min < 10 || !flag("PetReact", true) || super::try_with(|s| s.fullscreen).unwrap_or(false) { return; }
+    let n = super::notify::unread();
+    let news = if n > 0 { format!(" Пока вас не было: {}.", plural(n, "уведомление", "уведомления", "уведомлений")) } else { String::new() };
+    if min >= 120 {
+        crate::pet::play(crate::scene::Scene::Cocoa, 25.0, &format!("Мы играли {}. Сделаем перерыв?{news}", crate::sys::diary::fmt_min(min as u32)));
+    } else {
+        let lines = ["Как игра? Победили?", "С возвращением из игры!", "Ну что, выиграли?"];
+        crate::pet::play(crate::scene::Scene::Cheer, 5.0, &format!("{}{news}", lines[rand_u32() as usize % lines.len()]));
     }
 }
 
@@ -134,7 +131,6 @@ fn set_full(full: bool) {
     let was = with(|s| s.fullscreen);
     if was == full { return; }
     with(|s| s.fullscreen = full);
-    game_mode(was, full);
     let (d, pet) = with(|s| (s.dock, s.pet));
     if full { host::hide(d); if !pet.is_null() { host::hide(pet); } } else { host::show(d, false); if !pet.is_null() { host::show(pet, false); } }
 }
@@ -627,6 +623,7 @@ impl View for Dock {
         match id {
             1 => {
                 super::hide_taskbar();
+                host::later(|| { super::focus::tick(); after_game(); });
                 let a = super::refresh_status();
                 let b = super::refresh_windows();
                 let t = super::tray::any();
@@ -647,8 +644,9 @@ impl View for Dock {
                     super::wall_tick();
                     crate::look::tick();
                     if st.wMinute == 0 { crate::sys::update::background_check(); }
-                    crate::sys::update::tick(with(|s| s.fullscreen));
                     let full = with(|s| s.fullscreen);
+                    // и свёрнутую игру не прерываем: закрытое ради неё после перезапуска само не вернулось бы
+                    crate::sys::update::tick(full || super::focus::playing());
                     host::later(move || crate::sys::diary::tick(full));
                     true
                 } else { secs }
@@ -679,6 +677,7 @@ impl View for Dock {
             hook::MSG_REPLAY => { host::later(super::gamebar::save_replay); Some(0) }
             hook::MSG_STATS => { host::later(super::stats::toggle); Some(0) }
             hook::MSG_CLIP => { host::later(super::clip::toggle); Some(0) }
+            hook::MSG_EMOJI => { host::later(super::emoji::toggle); Some(0) }
             hook::MSG_SNIP => { host::later(super::snip::start); Some(0) }
             hook::MSG_DESKMENU => { let (x, y) = (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32); host::later(move || super::deskmenu::open(x, y)); Some(0) }
             0x031D => { host::later(super::clip::on_update); Some(0) } // WM_CLIPBOARDUPDATE

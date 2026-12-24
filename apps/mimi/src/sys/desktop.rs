@@ -248,14 +248,17 @@ pub fn free_name(base: &str, ext: &str) -> String {
 }
 
 /// открыть файл, программу или адрес от имени Проводника, то есть с обычными правами
-pub fn explorer_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool {
+pub fn explorer_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool { explorer_open_as(target, args, verb, dir, 1) }
+
+/// то же; show — каким открыть окно (SW_…)
+pub fn explorer_open_as(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>, show: i32) -> bool {
     let Some(d) = Desk::open() else { return false };
     let v = |s: Option<&str>| s.map(|s| VARIANT::from(s)).unwrap_or_default();
     unsafe {
         (|| -> windows::core::Result<()> {
             let bg: windows::Win32::System::Com::IDispatch = d.view.GetItemObject(SVGIO_BACKGROUND)?;
             let app: IShellDispatch2 = bg.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
-            app.ShellExecute(&windows::core::BSTR::from(target), &v(args), &v(dir), &v(verb), &VARIANT::from(1i32))
+            app.ShellExecute(&windows::core::BSTR::from(target), &v(args), &v(dir), &v(verb), &VARIANT::from(show))
         })().map_err(|e| log(&format!("explorer open: {e}"))).is_ok()
     }
 }

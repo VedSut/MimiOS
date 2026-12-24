@@ -17,6 +17,7 @@ mod settings;
 mod pet;
 mod puppet;
 mod crawl;
+mod scene;
 mod replay;
 mod greet;
 mod shell;
@@ -31,6 +32,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let low: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let mode = low.first().cloned().unwrap_or_else(|| "--shell".into());
+    // раньше остальных: в словах помощника бывает имя набора, а назвать его можно и «taskmgr.exe»
+    if mode == "--looks" { std::process::exit(settings::packs::helper(&args[1..])); }
     // вызов через «Debugger» для taskmgr.exe: Mimi.exe --monitor C:\Windows\System32\Taskmgr.exe
     if low.iter().any(|a| a.ends_with("taskmgr.exe")) || mode == "--monitor" {
         monitor::run();

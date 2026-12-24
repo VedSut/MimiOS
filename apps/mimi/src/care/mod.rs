@@ -42,6 +42,8 @@ pub struct Care {
     xp: u32,
     doll: Option<(Option<wear::Wear>, Rc<Img>)>,
     try_on: Option<wear::Wear>,
+    /// головы в нарядах для плиток: рисуются один раз
+    heads: Vec<Option<Rc<Img>>>,
     week: diary::Week,
     clip: Option<PathBuf>,
     phone: Phone,
@@ -56,7 +58,7 @@ static SNAPS: Mutex<Vec<slow::Snap>> = Mutex::new(Vec::new());
 static WATCH: AtomicBool = AtomicBool::new(false);
 
 fn blank(tab: Tab) -> Care {
-    Care { hwnd: std::ptr::null_mut(), tab, sc: Scroll::default(), theme_msg: theme_msg(), toast: None, xp: 0, doll: None, try_on: wear::current(), week: Default::default(), clip: None, phone: Phone::Off,
+    Care { hwnd: std::ptr::null_mut(), tab, sc: Scroll::default(), theme_msg: theme_msg(), toast: None, xp: 0, doll: None, try_on: wear::current(), heads: Vec::new(), week: Default::default(), clip: None, phone: Phone::Off,
         disk: Disk { drives: Vec::new(), root: None, drive: String::new(), path: Vec::new(), sel: Vec::new(), bin: 0, run: None, ask: false }, slow: Slow { v: Vec::new(), e: Default::default(), out: Vec::new() } }
 }
 
@@ -86,9 +88,13 @@ pub fn run(args: &[String]) {
 
 /// рисунок Mimi в наряде
 fn doll(w: Option<wear::Wear>) -> Option<Img> {
-    let mut pm = tiny_skia::Pixmap::decode_png(include_bytes!("../../assets/img/mimi_happy.png")).ok()?;
-    if let Some(w) = w { wear::dress(&mut pm, Kind::Happy, w); }
-    Some(Img::new(pm))
+    Some(Img::new(wear::picture(Kind::Happy, include_bytes!("../../assets/img/mimi_happy.png"), w)?))
+}
+
+/// голова в наряде для плитки: нижнюю пустую часть рисунка не берём
+fn head(w: Option<wear::Wear>) -> Option<Img> {
+    let pm = wear::picture(Kind::Work, include_bytes!("../../assets/img/mimi_crawl_head.png"), w)?;
+    pm.clone_rect(tiny_skia::IntRect::from_xywh(0, 30, pm.width(), 262.min(pm.height() - 30))?).map(Img::new)
 }
 
 fn newest_clip(from: u32) -> Option<PathBuf> {
@@ -189,7 +195,7 @@ impl Care {
         if self.doll.as_ref().map(|d| d.0) != Some(self.try_on) { if let Some(i) = doll(self.try_on) { self.doll = Some((self.try_on, Rc::new(i))); } }
         let h = 300.0;
         ui.c.rrect(x, y, w, h, 26.0, p.voice);
-        if let Some((_, i)) = &self.doll { let iw = 270.0 * i.w() as f32 / i.h() as f32; ui.c.image(&i.clone(), x + w - iw - 30.0, y + h - 270.0, iw, 270.0, 1.0); }
+        if let Some((_, i)) = &self.doll { let ih = h - 6.0; let iw = ih * i.w() as f32 / i.h() as f32; ui.c.image(&i.clone(), x + w - iw - 30.0, y + h - ih, iw, ih, 1.0); }
         ui.c.text(F::Extra, 34.0, x + 30.0, y + 66.0, p.on_voice, &format!("{lvl} уровень"));
         let bw = (w - 300.0).min(420.0);
         progress(ui.c, x + 30.0, y + 92.0, bw, 12.0, have as f32 / need as f32, p.on_voice.a(50), p.accent);
@@ -199,19 +205,34 @@ impl Care {
 
         y = group_title(ui, x, y, "Наряды");
         let worn = wear::current();
-        group(ui, x, y, w, ROW * (wear::ALL.len() + 1) as f32);
+        let auto = setting("PetWear").as_deref() == Some(wear::SEASON);
+        group(ui, x, y, w, ROW);
+        row_text(ui, x, y, w, ROW, "Одеваться по сезону", "Наряд меняется сам: колпак к Новому году, венок весной, шляпа летом", 90.0);
+        if toggle(ui, x + w - 64.0, y + 22.0, auto) { set_setting("PetWear", if auto { "" } else { wear::SEASON }); self.try_on = wear::current(); broadcast_settings(); }
+        y += ROW + 16.0;
+        if self.heads.is_empty() { self.heads = std::iter::once(None).chain(wear::ALL.iter().map(|i| Some(i.wear))).map(|w| head(w).map(Rc::new)).collect(); }
+        let cols = ((w + 14.0) / 200.0).floor().max(2.0);
+        let (tw, th) = ((w + 14.0) / cols - 14.0, 176.0);
         for i in 0..=wear::ALL.len() {
             let it = if i == 0 { None } else { Some(&wear::ALL[i - 1]) };
-            let (wr, name, need) = it.map(|i| (Some(i.wear), i.name, i.level)).unwrap_or((None, "Без наряда", 1));
-            let ry = y + i as f32 * ROW;
-            if i > 0 { hairline(ui, x, ry, w); }
-            let ok = lvl >= need;
-            row_text(ui, x, ry, w, ROW, name, &if ok { String::new() } else { format!("Откроется на {need} уровне") }, 250.0);
-            if self.try_on != wr && button(ui, x + w - 236.0, ry + 13.0, 104.0, 38.0, "Примерить", Btn::Soft) { self.try_on = wr; }
-            if worn == wr { ui.c.text_right(F::Bold, 14.0, x + w - 34.0, ry + 37.0, p.accent, "Надето"); }
-            else if ok && button(ui, x + w - 124.0, ry + 13.0, 104.0, 38.0, "Надеть", Btn::Primary) { set_setting("PetWear", it.map(|i| i.id).unwrap_or("")); self.try_on = wr; broadcast_settings(); }
+            let (wr, name) = it.map(|i| (Some(i.wear), i.name)).unwrap_or((None, "Без наряда"));
+            let (tx, ty) = (x + (i as f32 % cols) * (tw + 14.0), y + (i as f32 / cols).floor() * (th + 14.0));
+            let open = it.is_none_or(|i| i.open(lvl));
+            let (on, look, hov) = (worn == wr, self.try_on == wr, ui.hover(tx, ty, tw, th));
+            ui.c.rrect(tx, ty, tw, th, 20.0, if hov { p.press } else { p.card });
+            if on || look { ui.c.rrect_stroke(tx + 1.0, ty + 1.0, tw - 2.0, th - 2.0, 19.0, 2.0, if on { p.accent } else { p.line }); }
+            if hov { ui.cursor(Cursor::Hand); }
+            if let Some(Some(h)) = self.heads.get(i) { let ih = 112.0; let iw = ih * h.w() as f32 / h.h() as f32; ui.c.image(&h.clone(), tx + (tw - iw) / 2.0, ty + 6.0, iw, ih, if open { 1.0 } else { 0.45 }); }
+            ui.c.text_center(F::Bold, 14.0, tx + tw / 2.0, ty + 137.0, if open { p.ink } else { p.muted }, name);
+            let note = if on { "Надето".into() } else if !open { format!("Откроется на {} уровне", it.map_or(1, |i| i.level)) } else if it.is_some_and(|i| i.level > lvl) { "Сейчас сезон".into() } else { String::new() };
+            ui.c.text_center(F::Medium, 12.5, tx + tw / 2.0, ty + 157.0, if on { p.accent } else { p.muted }, &note);
+            if ui.clicked(tx, ty, tw, th) {
+                self.try_on = wr;
+                if open { set_setting("PetWear", it.map(|i| i.id).unwrap_or("")); broadcast_settings(); }
+                else { self.say(&format!("Пока только примерка: наряд откроется на {} уровне", it.map_or(1, |i| i.level))); }
+            }
         }
-        y + ROW * (wear::ALL.len() + 1) as f32 + 28.0
+        y + ((wear::ALL.len() + 1) as f32 / cols).ceil() * (th + 14.0) + 14.0
     }
 
     // -------------------------------------------------------------- неделя
@@ -585,7 +606,7 @@ mod tests {
     #[test]
     fn shots() {
         let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
-        let shot = |c: &mut Care, n: &str| host::snapshot(c, 960.0, 1100.0, 1.0, &format!("{dir}/care_{n}.png"), false, None);
+        let shot = |c: &mut Care, n: &str| host::snapshot(c, 960.0, if n == "mimi" { 1330.0 } else { 1100.0 }, 1.0, &format!("{dir}/care_{n}.png"), false, None);
         let mut c = blank(Tab::Mimi);
         c.xp = 1400;
         c.try_on = Some(wear::Wear::Bow);
@@ -612,13 +633,11 @@ mod tests {
         shot(&mut c, "disk");
         // все рисунки Mimi во всех нарядах
         let arts: [(Kind, &[u8]); 6] = [(Kind::Stand, include_bytes!("../../assets/img/mimi_stand.png")), (Kind::Work, include_bytes!("../../assets/img/mimi_work.png")), (Kind::Sit, include_bytes!("../../assets/img/mimi_sit.png")), (Kind::Happy, include_bytes!("../../assets/img/mimi_happy.png")), (Kind::Oops, include_bytes!("../../assets/img/mimi_oops.png")), (Kind::Work, include_bytes!("../../assets/img/mimi_crawl_head.png"))];
-        let mut all = crate::gfx::Canvas::new(1500, 1300, 1.0);
+        let mut all = crate::gfx::Canvas::new(1500, 14 * 260, 1.0);
         all.clear(Rgba::rgb(250, 236, 230));
         for (r, i) in wear::ALL.iter().enumerate() { for (n, (kind, b)) in arts.iter().enumerate() {
-            let mut pm = tiny_skia::Pixmap::decode_png(b).unwrap();
-            wear::dress(&mut pm, *kind, i.wear);
-            let img = Img::new(pm);
-            all.image(&img, 20.0 + n as f32 * 245.0, 10.0 + r as f32 * 258.0, 250.0 * img.w() as f32 / img.h() as f32, 250.0, 1.0);
+            let img = Img::new(wear::picture(*kind, b, Some(i.wear)).unwrap());
+            all.image(&img, 20.0 + n as f32 * 245.0, 6.0 + r as f32 * 260.0, 250.0 * img.w() as f32 / img.h() as f32, 250.0, 1.0);
         } }
         all.pm.save_png(format!("{dir}/wear.png")).unwrap();
         // живое окно телефона
