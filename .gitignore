@@ -13,3 +13,7 @@ art/found/
 art/astolfo/cand/
 art/backup_poses/
 apps/mimi/sounds_loud_backup/
+
+# личные заметки и память сессий, в открытый репозиторий не попадают
+CLAUDE.md
+HANDOFF.md
