@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 enum Act {
     None, Refresh, Paste, PasteLink, Snip, Quick, Timer, Pet, NextWall, Look, Display, Windows,
     Icons(i32), AutoArrange, Grid, ShowIcons, Sort(u32), NewFolder, NewText,
-    Open, OpenWith, Cut, Copy, Rename, Delete, Link, Props, Wallpaper, EmptyBin,
+    Open, OpenWith, Cut, Copy, Rename, Delete, Link, Props, VirusTotal, Wallpaper, EmptyBin,
 }
 
 struct Item { label: String, icon: Option<Ic>, act: Act, sub: Vec<Item>, check: Option<bool>, on: bool, sep: bool, hint: &'static str, bold: bool }
@@ -226,6 +226,7 @@ fn for_files(files: &[String]) -> (Vec<Tool>, Vec<Item>, String) {
         let dir = one && std::path::Path::new(&files[0]).is_dir();
         if one && !dir { items.push(Item::new("Открыть с помощью…", Some(Ic::Apps), Act::OpenWith)); }
         if one && is_image(&files[0]) { items.push(Item::new("Сделать обоями", Some(Ic::Image), Act::Wallpaper)); }
+        if crate::sys::virustotal::fits(files) { items.push(Item::new("Проверить на VirusTotal", Some(Ic::VirusTotal), Act::VirusTotal)); }
         items.push(Item::new("Создать ярлык", Some(Ic::Pin), Act::Link));
     }
     items.push(Item::new("Свойства", Some(Ic::Info), Act::Props).sep());
@@ -294,6 +295,7 @@ fn run(act: Act, index: i32, files: Vec<String>, at: (i32, i32)) {
             Act::Copy => { if let Some(d) = desk() { d.invoke(Some("copy")); } }
             Act::Delete => { if let Some(d) = desk() { d.invoke(Some("delete")); } }
             Act::Link => { if let Some(d) = desk() { d.invoke(Some("link")); } }
+            Act::VirusTotal => crate::sys::virustotal::check(&files),
             Act::Props => { if let Some(d) = desk() { d.invoke(Some("properties")); } }
             Act::EmptyBin => { if let Some(d) = desk() { d.invoke(Some("empty")); } }
             Act::Wallpaper => { if let Some(f) = files.first() { crate::settings::set_wallpaper(f); } }

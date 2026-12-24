@@ -128,7 +128,7 @@ pub fn hidden() -> bool { let a = away(); a.on && !a.peek }
 fn reserve(s: f32) -> i32 { if away().on { 0 } else { ((PILL_H + MARGIN + 6.0) * s) as i32 } }
 
 /// обычное окно, развёрнутое кнопкой: на экране без полосы внизу Windows принимает его за игру
-fn plain_max(h: HWND) -> bool { unsafe { IsZoomed(h) != 0 && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION } }
+pub(crate) fn plain_max(h: HWND) -> bool { unsafe { IsZoomed(h) != 0 && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION } }
 
 fn set_full(full: bool) {
     let was = with(|s| s.fullscreen);
@@ -158,6 +158,20 @@ fn on_pill(hwnd: HWND) -> Vec<isize> {
         let mut q: RECT = std::mem::zeroed();
         IsWindowVisible(h as HWND) != 0 && GetWindowRect(h as HWND, &mut q) != 0 && q.left < r && q.right > l && q.top < b && q.bottom > t
     }).collect()
+}
+
+/// Win+D поднял рабочий стол над окнами, а вместе с ними и над доком
+fn desk_raised(dock: HWND, wins: &[(isize, bool)]) -> bool {
+    let open: Vec<isize> = wins.iter().filter(|w| !w.1).map(|w| w.0).collect();
+    unsafe {
+        let mut h = GetTopWindow(std::ptr::null_mut());
+        while !h.is_null() {
+            if if open.is_empty() { h == dock } else { open.contains(&(h as isize)) } { return false; }
+            if IsWindowVisible(h) != 0 && (super::hook::class_is(h, "WorkerW") || super::hook::class_is(h, "Progman")) { return true; }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+    }
+    false
 }
 
 /// Док — обычное окно: другие ложатся поверх. Поднимается, когда к нему тянутся, потом уходит обратно под них.
@@ -202,8 +216,9 @@ fn watch(hwnd: HWND) {
     let below = |px: f32| p.x >= m.left && p.x < m.right && p.y < m.bottom && p.y as f32 >= m.bottom as f32 - px;
     let busy = with(|s| [s.start, s.popup].iter().any(|h| !h.is_null() && host::visible(*h))) || super::tour::window().is_some();
     let now = host::now();
-    if !on && !a.covered { a.peek = false; }
-    else if busy || below(if was.peek { (PILL_H + MARGIN + 18.0) * s } else { 2.0 }) { a.peek = true; a.left_at = now; }
+    let desk = desk_raised(hwnd, &wins);
+    if !on && !a.covered && !desk { a.peek = false; }
+    else if busy || desk || below(if was.peek { (PILL_H + MARGIN + 18.0) * s } else { 2.0 }) { a.peek = true; a.left_at = now; }
     else if was.peek && now - was.left_at > 0.45 { a.peek = false; }
     // под развёрнутым окном док прячется сам и выезжает поверх него
     a.top = a.on || a.peek;
@@ -623,7 +638,8 @@ impl View for Dock {
                 let _ = hwnd;
                 host::later(super::remind::tick);
                 host::later(super::tour::tick);
-                if with(|s| s.clock.0) { return true; }
+                // с секундами часы рисуются каждый раз, но дела «раз в минуту» всё равно нужны
+                let secs = with(|s| s.clock.0);
                 if st.wMinute != self.last_min {
                     self.last_min = st.wMinute;
                     // ночной свет по расписанию: проверять раз в минуту
@@ -632,8 +648,10 @@ impl View for Dock {
                     crate::look::tick();
                     if st.wMinute == 0 { crate::sys::update::background_check(); }
                     crate::sys::update::tick(with(|s| s.fullscreen));
+                    let full = with(|s| s.fullscreen);
+                    host::later(move || crate::sys::diary::tick(full));
                     true
-                } else { false }
+                } else { secs }
             }
             8 => { host::kill_timer(hwnd, 8); host::later(super::gamebar::shot_now); false }
             9 => { host::later(move || watch(hwnd)); false }

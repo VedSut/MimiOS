@@ -106,7 +106,7 @@ pub fn run() {
 }
 
 /// «Описание файла» из ресурсов версии exe
-fn file_description(path: &str) -> Option<String> {
+pub(crate) fn file_description(path: &str) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::*;
     unsafe {
         let w = wide(path);
@@ -129,7 +129,7 @@ fn file_description(path: &str) -> Option<String> {
 fn row_icon(r: &Row) -> IconSrc {
     use crate::shell::apps::MimiApp;
     if r.key.contains("mimi.exe#") {
-        return match r.name.as_str() { "Mimi Files" => IconSrc::Mimi(MimiApp::Files), "Mimi Settings" => IconSrc::Mimi(MimiApp::Settings), "Mimi Monitor" => IconSrc::Mimi(MimiApp::Monitor), "Mimi Store" => IconSrc::Mimi(MimiApp::Store), _ => IconSrc::Glyph(Ic::Paw) };
+        return match r.name.as_str() { "Mimi Files" => IconSrc::Mimi(MimiApp::Files), "Mimi Settings" => IconSrc::Mimi(MimiApp::Settings), "Mimi Monitor" => IconSrc::Mimi(MimiApp::Monitor), "Mimi Store" => IconSrc::Mimi(MimiApp::Store), "Mimi Care" => IconSrc::Mimi(MimiApp::Care), _ => IconSrc::Glyph(Ic::Paw) };
     }
     if r.path.is_empty() || r.path.to_lowercase().contains(r"\windows\system32\") && !r.app { IconSrc::Glyph(Ic::Cpu) } else { IconSrc::Shell(r.path.clone()) }
 }
@@ -146,7 +146,7 @@ fn shell_pid() -> u32 {
 /// чем занят этот процесс Mimi.exe: оболочка или одно из приложений
 fn mimi_name(pid: u32) -> String {
     if pid == shell_pid() { return "Оболочка MimiOS".into(); }
-    for (cls, name) in [("MimiFiles", "Mimi Files"), ("MimiSettings", "Mimi Settings"), ("MimiMonitor", "Mimi Monitor"), ("MimiStore", "Mimi Store")] {
+    for (cls, name) in [("MimiFiles", "Mimi Files"), ("MimiSettings", "Mimi Settings"), ("MimiMonitor", "Mimi Monitor"), ("MimiStore", "Mimi Store"), ("MimiCare", "Mimi Care")] {
         let c = wide(cls);
         let mut h: HWND = std::ptr::null_mut();
         loop {
@@ -380,6 +380,7 @@ impl Monitor {
         it.push(MenuItem::new("Снять задачу", Some(Ic::Close)).danger());
         it.push(MenuItem::new("Открыть расположение файла", Some(Ic::Folder)).off(r.path.is_empty()).sep());
         it.push(MenuItem::new("Найти в интернете", Some(Ic::Globe)));
+        it.push(MenuItem::new("Проверить на VirusTotal", Some(Ic::VirusTotal)).off(!crate::sys::virustotal::fits(&[&r.path])));
         it.push(MenuItem::new("Свойства", Some(Ic::Info)).off(r.path.is_empty()));
         self.menu.show(ui.inp.mx, ui.inp.my, it, 1);
     }
@@ -554,6 +555,7 @@ impl View for Monitor {
                     "Снять задачу" => self.end_task(&r),
                     "Открыть расположение файла" => { spawn_mimi(&["--files", &r.path, "--select", &r.path]); }
                     "Найти в интернете" => { let n = std::path::Path::new(&r.path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(r.name.clone()); shell_open(&crate::shell::search::web_url(&n), None, None, None); }
+                    "Проверить на VirusTotal" => crate::sys::virustotal::check(&[&r.path]),
                     "Свойства" => crate::files::fs::properties(&[std::path::PathBuf::from(&r.path)]),
                     _ => {}
                 }

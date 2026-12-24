@@ -6,7 +6,9 @@ use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Performance::*;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Gpu { pub load: Option<f32>, pub temp: Option<u32>, pub mhz: Option<u32>, pub watts: Option<f32>, pub used: Option<u64>, pub total: Option<u64> }
+pub struct Gpu { pub load: Option<f32>, pub temp: Option<u32>, pub mhz: Option<u32>, pub watts: Option<f32>, pub used: Option<u64>, pub total: Option<u64>,
+    /// почему карта держит частоту ниже (биты NVML): 0x08, 0x20, 0x40 — защита от перегрева
+    pub limits: Option<u64> }
 
 type Dev = *mut core::ffi::c_void;
 #[repr(C)] struct Util { gpu: u32, mem: u32 }
@@ -19,6 +21,7 @@ struct Nvml {
     clock: unsafe extern "C" fn(Dev, u32, *mut u32) -> i32,
     power: unsafe extern "C" fn(Dev, *mut u32) -> i32,
     mem: unsafe extern "C" fn(Dev, *mut Mem) -> i32,
+    limits: Option<unsafe extern "C" fn(Dev, *mut u64) -> i32>,
 }
 
 struct Pdh { q: isize, load: isize, mem: isize }
@@ -37,7 +40,8 @@ fn nvml() -> Option<Nvml> {
         if init() != 0 { return None; }
         let mut dev: Dev = std::ptr::null_mut();
         if get(0, &mut dev) != 0 || dev.is_null() { return None; }
-        Some(Nvml { dev, util: f!("nvmlDeviceGetUtilizationRates"), temp: f!("nvmlDeviceGetTemperature"), clock: f!("nvmlDeviceGetClockInfo"), power: f!("nvmlDeviceGetPowerUsage"), mem: f!("nvmlDeviceGetMemoryInfo") })
+        Some(Nvml { dev, util: f!("nvmlDeviceGetUtilizationRates"), temp: f!("nvmlDeviceGetTemperature"), clock: f!("nvmlDeviceGetClockInfo"), power: f!("nvmlDeviceGetPowerUsage"), mem: f!("nvmlDeviceGetMemoryInfo"),
+            limits: GetProcAddress(m, b"nvmlDeviceGetCurrentClocksThrottleReasons\0".as_ptr()).map(|p| std::mem::transmute(p)) })
     }
 }
 
@@ -80,6 +84,7 @@ pub fn sample() -> Gpu {
                 if (n.power)(n.dev, &mut v) == 0 { g.watts = Some(v as f32 / 1000.0); }
                 let mut m = Mem { total: 0, free: 0, used: 0 };
                 if (n.mem)(n.dev, &mut m) == 0 { g.used = Some(m.used); g.total = Some(m.total); }
+                if let Some(f) = n.limits { let mut v = 0u64; if f(n.dev, &mut v) == 0 { g.limits = Some(v); } }
                 g
             },
             Src::Pdh(p) => {

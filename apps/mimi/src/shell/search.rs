@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour }
+pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Care(&'static str) }
 
 #[derive(Clone, Debug)]
 pub enum Act { App(usize), Open(PathBuf), Cmd(Cmd), Copy(String), Web(String) }
@@ -83,6 +83,11 @@ fn cmd_list() -> Vec<(String, String, Ic, Cmd)> {
         ("О системе и драйверы".into(), "система о компьютере драйверы имя пк процессор память about drivers".into(), Ic::Info, s("system")),
         ("Устройства и драйверы".into(), "драйверы драйвер устройства видеокарта звуковая сетевая не работает drivers devices".into(), Ic::Cpu, s("drivers")),
         ("Mimi Store: программы".into(), "магазин store установить программы скачать браузер игры steam discord".into(), Ic::Apps, Cmd::Store),
+        ("Почему тормозит?".into(), "тормозит лагает медленно греется перегрев fps проверка slow".into(), Ic::Cpu, Cmd::Care("slow")),
+        ("Куда делось место?".into(), "место диск память занято очистить размер папок disk space".into(), Ic::Disk, Cmd::Care("disk")),
+        ("Телефон рядом".into(), "телефон фото передать файлы qr wifi phone android iphone".into(), Ic::Wifi(4), Cmd::Care("phone")),
+        ("Итоги недели".into(), "итоги неделя статистика сколько играл время week".into(), Ic::Calendar, Cmd::Care("week")),
+        ("Наряды Mimi".into(), "наряд уровень бантик корона одеть mimi".into(), Ic::Paw, Cmd::Care("mimi")),
         ("Экскурсия по MimiOS".into(), "экскурсия тур помощь обучение как пользоваться tour help".into(), Ic::Paw, Cmd::Tour),
         ("Таймер и помидор".into(), "таймер напомни напоминание помидор будильник timer pomodoro".into(), Ic::Clock, Cmd::Timer(0, String::new())),
         ("Время и язык".into(), "время дата язык раскладка клавиатура region".into(), Ic::Clock, s("time")),
@@ -171,7 +176,7 @@ impl Engine {
         for (t, kw, ic, c) in &self.cmds {
             let sc = score(&t.to_lowercase(), &ql).max(score(kw, &ql) - 10);
             if sc > 0 {
-                hits.push(Hit { title: t.clone(), sub: match c { Cmd::Settings(_) => "Mimi Settings".into(), Cmd::Store => "Приложение Mimi".into(), Cmd::Timer(..) => "Напиши «таймер 10» или «напомни через час …»".into(), Cmd::Run(..) | Cmd::Url(_) => "Инструмент Windows".into(), _ => "Команда".into() }, icon: IconSrc::Glyph(*ic), act: Act::Cmd(c.clone()), section: Section::Settings, score: sc });
+                hits.push(Hit { title: t.clone(), sub: match c { Cmd::Settings(_) => "Mimi Settings".into(), Cmd::Store | Cmd::Care(_) => "Приложение Mimi".into(), Cmd::Timer(..) => "Напиши «таймер 10» или «напомни через час …»".into(), Cmd::Run(..) | Cmd::Url(_) => "Инструмент Windows".into(), _ => "Команда".into() }, icon: IconSrc::Glyph(*ic), act: Act::Cmd(c.clone()), section: Section::Settings, score: sc });
             }
         }
         if ql.chars().count() >= 2 {

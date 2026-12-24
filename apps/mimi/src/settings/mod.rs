@@ -3,6 +3,7 @@
 pub mod features;
 pub mod persona;
 mod games;
+mod guard;
 mod pages2;
 pub mod sysopts;
 
@@ -22,7 +23,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, Time, Privacy, Features, Mimi, System, Drivers, Advanced }
+enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, Time, Privacy, Guard, Features, Mimi, System, Drivers, Advanced }
 
 /// подстраница внутри раздела
 #[derive(Clone, PartialEq, Debug)]
@@ -44,6 +45,7 @@ const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Input, "Мышь и клавиатура", Ic::Keyboard, "input"),
     (Page::Time, "Дата и время", Ic::Clock, "time"),
     (Page::Privacy, "Конфиденциальность", Ic::Shield, "privacy"),
+    (Page::Guard, "Защита", Ic::Lock, "guard"),
     (Page::Features, "Функции Windows", Ic::Puzzle, "features"),
     (Page::Mimi, "Mimi", Ic::Paw, "mimi"),
     (Page::System, "Система", Ic::Info, "system"),
@@ -119,10 +121,12 @@ pub struct Settings {
     in_delay: f32,
     in_rate: f32,
     kbd_test: TextEdit,
+    vt_key: TextEdit,
     dbl_test: bool,
     voice_vol: f32,
     load_at: f64,
     mbps: f32,
+    guard: guard::Data,
     /// разделы, данные которых уже есть
     ready: Vec<Page>,
 }
@@ -135,7 +139,7 @@ fn blank(page: Page) -> Settings {
         pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
         sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
-        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), ready: Vec::new(),
+        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), ready: Vec::new(),
     }
 }
 
@@ -310,6 +314,7 @@ fn tip(page: Page) -> &'static str {
         Page::Input => "Не успеваете дважды щёлкнуть? Сдвиньте ползунок влево.",
         Page::Time => "Часы отстают? Нажмите «Синхронизировать».",
         Page::Privacy => "Выключенное здесь — меньше рекламы и слежки.",
+        Page::Guard => "Спрошу, прежде чем пустить чужую программу к паролям.",
         Page::Features => "Что-то пропало? Скорее всего, оно выключено здесь.",
         Page::Mimi => "Это про меня! Можно сделать потише или спрятать.",
         Page::System => "Имя компьютера видно другим в сети.",
@@ -347,6 +352,7 @@ fn fetch(page: Page, need_zones: bool) -> Apply {
             Box::new(move |s| { s.zone_cur = c; if let Some(z) = z { s.zones = z; } })
         }
         Page::Mimi => { let v = crate::sounds::volume() as f32 / 100.0; Box::new(move |s| s.voice_vol = v) }
+        Page::Guard => { let d = guard::Data::read(); Box::new(move |s| s.guard = d) }
         Page::Features => { let v: Vec<_> = features::ALL.iter().map(|f| { let s = features::state(f); (s, s.unwrap_or(false)) }).collect(); Box::new(move |s| s.feat = v) }
         Page::System => { let (i, d) = (info::get(), crate::sys::devices::list()); Box::new(move |s| { s.pc_name.set(&i.pc); s.info = Some(i); s.devices = d; }) }
         Page::Drivers => {
@@ -1205,6 +1211,7 @@ impl View for Settings {
                 (_, Page::Input) => self.page_input(ui, x, top, w),
                 (_, Page::Time) => self.page_time(ui, x, top, w),
                 (_, Page::Privacy) => self.page_privacy(ui, x, top, w),
+                (_, Page::Guard) => self.page_guard(ui, x, top, w),
                 (_, Page::Features) => self.page_features(ui, x, top, w),
                 (_, Page::Mimi) => self.page_mimi(ui, x, top, w),
                 (_, Page::System) => self.page_system(ui, x, top, w),
@@ -1276,6 +1283,7 @@ impl View for Settings {
         if id != 1 { return false; }
         match self.page {
             Page::Games => true,
+            Page::Guard => { let d = guard::Data::read(); let ch = d != self.guard; self.guard = d; ch }
             Page::Network => { self.adapters = net::adapters(); if self.has_wifi { self.wifi = net::wifi_list(); } true }
             Page::Sound => { if let Some((v, m)) = audio::get() { if (v - self.vol).abs() > 0.01 || m != self.muted { self.vol = v; self.muted = m; return true; } } false }
             Page::Apps => { let n = installed(); if n.len() != self.apps.len() { self.apps = n; true } else { false } }
@@ -1320,6 +1328,10 @@ mod load_tests {
         s.load_at = host::now();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         host::snapshot(&mut s, 1100.0, 1700.0, 1.0, &format!("{dir}/games.png"), false, None);
+        s.page = Page::Guard;
+        s.ready.push(Page::Guard);
+        s.guard = guard::Data::sample();
+        host::snapshot(&mut s, 1100.0, 1000.0, 1.0, &format!("{dir}/guard.png"), false, None);
     }
     #[test]
     #[ignore = "меряет время на этом компьютере"]

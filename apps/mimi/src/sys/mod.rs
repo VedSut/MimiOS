@@ -14,3 +14,6 @@ pub mod http;
 pub mod update;
 pub mod fps;
 pub mod gpu;
+pub mod guard;
+pub mod diary;
+pub mod virustotal;

@@ -1,0 +1,19 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mimi: телефон рядом</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbf1ec;--card:#fff;--ink:#4a2f28;--mut:#8d6f66;--acc:#cb4673;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#201614;--card:#2c201d;--ink:#f8ece7;--mut:#b99c93;--acc:#f283a5;--on:#2a1418}}
+*{box-sizing:border-box}body{margin:0;padding:24px 18px 48px;background:var(--bg);color:var(--ink);font:17px/1.4 system-ui,sans-serif;max-width:560px;margin:auto}
+h1{font-size:26px;margin:8px 0 20px}h2{font-size:18px;margin:28px 0 10px}
+label{display:block;text-align:center;padding:20px;border-radius:18px;background:var(--acc);color:var(--on);font-weight:700}
+input{position:absolute;opacity:0;width:1px;height:1px}input:focus-visible+label{outline:3px solid var(--ink)}
+.r{display:flex;gap:12px;justify-content:space-between;background:var(--card);color:inherit;text-decoration:none;border-radius:14px;padding:14px 16px;margin:8px 0}
+.r span:first-child{overflow-wrap:anywhere}.r span:last-child{color:var(--mut);white-space:nowrap}p{color:var(--mut)}
+</style></head><body><h1>Телефон рядом</h1>
+<input id="f" type="file" multiple><label for="f">Отправить на компьютер</label><div id="u" aria-live="polite"></div>
+<h2>Забрать с компьютера</h2><div id="l"><p>Пока пусто. Добавь файлы в Mimi Care на компьютере.</p></div>
+<script>
+const $=i=>document.getElementById(i),row=(t,n,s)=>{const e=document.createElement(t),a=document.createElement('span'),b=document.createElement('span');e.className='r';a.textContent=n;b.textContent=s;e.append(a,b);e.s=b;return e};
+let q=Promise.resolve();
+$('f').onchange=e=>{for(const f of [...e.target.files]){const r=row('div',f.name,'ждёт');$('u').prepend(r);q=q.then(()=>new Promise(d=>{const x=new XMLHttpRequest();x.open('POST','up?n='+encodeURIComponent(f.name));x.upload.onprogress=p=>r.s.textContent=Math.floor(p.loaded/p.total*100)+' %';x.onload=()=>{r.s.textContent=x.status==200?'готово':(x.responseText||'не получилось');d()};x.onerror=()=>{r.s.textContent='не получилось';d()};x.send(f)}))}e.target.value=''};
+let last='';const load=()=>fetch('list').then(r=>r.text()).then(t=>{if(t==last)return;last=t;const v=JSON.parse(t);if(!v.length)return;$('l').replaceChildren(...v.map((f,i)=>{const a=row('a',f.n,f.s);a.href='f/'+i;return a}))}).catch(()=>{});load();setInterval(load,3000);
+</script></body></html>

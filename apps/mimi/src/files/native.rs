@@ -268,10 +268,10 @@ impl IDropTarget_Impl for Target_Impl {
         let (files, hwnd) = { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; (std::mem::take(&mut st.files), st.hwnd) };
         if let (Some(dest), true) = (dest, e != DROPEFFECT_NONE) {
             let st = self.st.clone();
-            // временные файлы архиватор удалит, как только мы ответим: их копируем, не откладывая
+            // временные файлы архиватор удалит, как только мы ответим: их забираем, не откладывая
             let tmp = std::env::temp_dir();
             if files.iter().any(|f| f.starts_with(&tmp)) {
-                super::fs::copy_to(hwnd as _, &files, &dest);
+                if e == DROPEFFECT_MOVE { super::fs::move_to(hwnd as _, &files, &dest); } else { super::fs::copy_to(hwnd as _, &files, &dest); }
                 st.borrow_mut().changed = true;
             } else { crate::host::later(move || {
                 let ok = if e == DROPEFFECT_MOVE { super::fs::move_to(hwnd as _, &files, &dest) } else { super::fs::copy_to(hwnd as _, &files, &dest) };

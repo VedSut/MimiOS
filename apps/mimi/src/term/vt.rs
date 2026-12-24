@@ -42,6 +42,10 @@ pub struct Term {
     pub app_keys: bool,
     pub paste_marks: bool,
     pub alt_on: bool,
+    /// что из мыши просит программа: 0 — ничего, 1000 — щелчки и колесо, 1002 — и перетаскивание, 1003 — любое движение
+    pub mouse: u32,
+    /// вид сообщений о мыши: SGR (1006) или старый
+    pub sgr_mouse: bool,
     /// ответы программе (положение курсора и подобное)
     pub reply: Vec<u8>,
     pub bell: bool,
@@ -55,6 +59,7 @@ pub struct Term {
     params: String,
     osc: String,
     utf: Vec<u8>,
+    #[cfg(test)] pub raw: Vec<u8>,
 }
 
 /// ширина знака в ячейках
@@ -67,12 +72,27 @@ pub fn width(c: char) -> usize {
     }
 }
 
+/// цвета и подчёркивания с двоеточиями («38:2::255:0:0», «4:3») → обычная запись
+fn colons(s: &str) -> String {
+    s.split(';').filter_map(|p| {
+        let v: Vec<&str> = p.split(':').collect();
+        match v[..] {
+            [_] => Some(p.to_string()),
+            ["4", "0"] => Some("24".into()),
+            ["4", ..] => Some("4".into()),
+            [k @ ("38" | "48"), "2", .., r, g, b] => Some(format!("{k};2;{r};{g};{b}")),
+            [k @ ("38" | "48"), "5", n, ..] => Some(format!("{k};5;{n}")),
+            _ => None,
+        }
+    }).collect::<Vec<_>>().join(";")
+}
+
 impl Term {
     pub fn new(cols: usize, rows: usize) -> Self {
         Term {
             cols, rows, scr: vec![vec![BLANK; cols]; rows], back: VecDeque::new(), dropped: 0, x: 0, y: 0, cursor_on: true, shape: 5, title: String::new(),
-            app_keys: false, paste_marks: false, alt_on: false, reply: Vec::new(), bell: false, alt_keep: None, pen: BLANK, wrap: false, top: 0, bot: rows - 1,
-            saved: (0, 0, BLANK), st: St::Ground, params: String::new(), osc: String::new(), utf: Vec::new(),
+            app_keys: false, paste_marks: false, alt_on: false, mouse: 0, sgr_mouse: false, reply: Vec::new(), bell: false, alt_keep: None, pen: BLANK, wrap: false, top: 0, bot: rows - 1,
+            saved: (0, 0, BLANK), st: St::Ground, params: String::new(), osc: String::new(), utf: Vec::new(), #[cfg(test)] raw: Vec::new(),
         }
     }
 
@@ -137,6 +157,7 @@ impl Term {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        #[cfg(test)] self.raw.extend_from_slice(data);
         let mut buf = std::mem::take(&mut self.utf);
         buf.extend_from_slice(data);
         let mut i = 0;
@@ -220,12 +241,14 @@ impl Term {
         let private = raw.starts_with(['?', '>', '=', '<']);
         let body = raw.trim_start_matches(['?', '>', '=', '<']);
         let (body, inter) = match body.find(|c: char| ('\x20'..='\x2f').contains(&c)) { Some(i) => (&body[..i], &body[i..]), None => (body, "") };
+        let flat;
+        let body = if f == 'm' && body.contains(':') { flat = colons(body); &flat } else { body };
         let ps: Vec<usize> = body.split([';', ':']).map(|s| s.parse().unwrap_or(0)).collect();
         let n = |i: usize, d: usize| ps.get(i).copied().filter(|v| *v > 0).unwrap_or(d);
         let (cols, rows) = (self.cols, self.rows);
         if private && !matches!(f, 'h' | 'l') { return; }
         if inter == " " && f == 'q' { self.shape = ps.first().copied().unwrap_or(0) as u32; return; }
-        if !inter.is_empty() { if inter == "!" && f == 'p' { self.pen = BLANK; self.cursor_on = true; self.top = 0; self.bot = rows - 1; } return; }
+        if !inter.is_empty() { if inter == "!" && f == 'p' { self.pen = BLANK; self.cursor_on = true; self.mouse = 0; self.top = 0; self.bot = rows - 1; } return; }
         if !matches!(f, 'm' | 'h' | 'l' | 'n') { self.wrap = false; }
         let b = self.blank();
         match f {
@@ -278,6 +301,8 @@ impl Term {
         match m {
             1 => self.app_keys = on,
             25 => self.cursor_on = on,
+            1000 | 1002 | 1003 => self.mouse = if on { m as u32 } else { 0 },
+            1006 => self.sgr_mouse = on,
             2004 => self.paste_marks = on,
             47 | 1047 | 1049 if on != self.alt_on => {
                 if on {
@@ -330,10 +355,21 @@ impl Term {
                     };
                     if v == 38 { p.fg = c } else { p.bg = c }
                 }
+                // цвет подчёркивания не рисуем, но его числа — не отдельные команды
+                58 => i += match ps.get(i + 1) { Some(5) => 2, Some(2) => 4, _ => 0 },
                 _ => {}
             }
             i += 1;
         }
+    }
+
+    /// сообщение программе о мыши; b — кнопка: 0…2, 32 + кнопка — движение, 64 и 65 — колесо. Столбец и строка с нуля
+    pub fn mouse_event(&self, b: u32, x: usize, y: usize, down: bool) -> Option<Vec<u8>> {
+        if self.mouse == 0 { return None; }
+        if self.sgr_mouse { return Some(format!("\x1b[<{b};{};{}{}", x + 1, y + 1, if down { 'M' } else { 'm' }).into_bytes()); }
+        // в старом виде координаты — один байт
+        if x > 222 || y > 222 { return None; }
+        Some(vec![0x1b, b'[', b'M', 32 + if down { b as u8 } else { 3 }, 33 + x as u8, 33 + y as u8])
     }
 
     /// текст между двумя точками (номер строки, столбец), включая обе
@@ -350,5 +386,31 @@ impl Term {
             if l != b.0 && !full { out.push_str("\r\n"); }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_goes_to_the_program() {
+        let mut t = Term::new(80, 24);
+        assert_eq!(t.mouse_event(64, 4, 9, true), None);
+        t.feed(b"\x1b[?1049h\x1b[?1000;1002;1006h");
+        assert!(t.alt_on);
+        assert_eq!(t.mouse_event(64, 4, 9, true).unwrap(), b"\x1b[<64;5;10M");
+        assert_eq!(t.mouse_event(0, 0, 0, false).unwrap(), b"\x1b[<0;1;1m");
+        t.feed(b"\x1b[?1006l");
+        assert_eq!(t.mouse_event(65, 0, 0, true).unwrap(), [0x1b, b'[', b'M', 97, 33, 33]);
+        t.feed(b"\x1b[?1002l\x1b[?1049l");
+        assert!(!t.alt_on && t.mouse_event(64, 0, 0, true).is_none());
+    }
+
+    #[test]
+    fn colours_with_colons() {
+        let mut t = Term::new(10, 2);
+        t.feed(b"\x1b[38:2::1:2:3;4:3ma\x1b[0;58;2;2;2;2mb");
+        assert_eq!((t.scr[0][0].fg, t.scr[0][0].at, t.scr[0][1].at), (2 << 24 | 0x010203, UNDER, 0));
     }
 }

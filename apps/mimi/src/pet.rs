@@ -64,6 +64,20 @@ const CLICK: &[(&str, &str)] = &[
     ("pet_click_4", "Гав! То есть… привет."),
     ("pet_click_5", "Чем займёмся?"),
 ];
+/// реплики, которые открываются с уровнем
+const GROWN: [(u32, &str); 8] = [
+    (2, "Мы уже неплохо знаем друг друга."), (3, "С тобой время летит быстро."), (4, "Помню, как я тут только появилась."), (5, "Хочешь, покажу свои наряды? Они в Mimi Care."),
+    (6, "Мне кажется, мы отличная команда."), (7, "Сколько всего мы уже сделали вместе!"), (8, "Я по тебе скучаю, когда компьютер выключен."), (10, "Я теперь совсем взрослая. Но косточку всё равно хочу."),
+];
+
+/// что сказать: обычная реплика (с голосом) или одна из открытых
+fn chat_line() -> (Option<&'static str>, &'static str) {
+    let l = crate::sys::diary::level(crate::sys::diary::xp()).0;
+    let n = GROWN.iter().filter(|g| g.0 <= l).count();
+    let i = rand_u32() as usize % (CHAT.len() + n);
+    if i < CHAT.len() { (Some(CHAT[i].0), CHAT[i].1) } else { (None, GROWN[i - CHAT.len()].1) }
+}
+
 const CHAT: &[(&str, &str)] = &[
     ("pet_chat_1", "Не забудь попить воды."),
     ("pet_chat_2", "Может, сделаем перерыв?"),
@@ -226,6 +240,23 @@ pub fn remark(text: &str, happy: bool) {
     host::set_timer(h, 1, 33);
 }
 
+fn dressed(k: Kind, png: &[u8]) -> Option<Puppet> {
+    let mut pm = tiny_skia::Pixmap::decode_png(png).ok()?;
+    if let Some(w) = crate::wear::current() { crate::wear::dress(&mut pm, k, w); }
+    Some(Puppet::from_pixmap(k, pm))
+}
+
+/// наряд сменили: рисунки собираются заново
+pub fn dress() {
+    thread_local! { static WAS: std::cell::Cell<Option<Option<crate::wear::Wear>>> = const { std::cell::Cell::new(None) }; }
+    let now = crate::wear::current();
+    if WAS.with(|w| w.replace(Some(now))) == Some(now) { return; }
+    let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
+    if h.is_null() { return; }
+    host::with_view(h, |v| { let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) }; if !p.dolls.is_empty() { p.dolls.clear(); p.rescale(); } });
+    host::redraw(h);
+}
+
 /// сейчас же полезть на окно, с которым работает человек (для проверки)
 pub fn climb() {
     let Some(h) = crate::shell::try_with(|s| s.pet) else { return };
@@ -332,10 +363,10 @@ impl Pet {
                 (Kind::Oops, include_bytes!("../assets/img/mimi_oops.png")),
             ];
             self.dolls = art.iter().filter_map(|(k, b)| {
-                let p = Puppet::new(*k, b)?;
+                let p = dressed(*k, b)?;
                 Some(if *k == Kind::Stand { p.with_hand(include_bytes!("../assets/img/mimi_stand_hand.png")) } else { p })
             }).collect();
-            self.head = Puppet::new(Kind::Work, include_bytes!("../assets/img/mimi_crawl_head.png"));
+            self.head = dressed(Kind::Work, include_bytes!("../assets/img/mimi_crawl_head.png"));
         }
         if let Some(h) = &mut self.head { h.prepare(PET_H * CRAWL * s); }
         for d in &mut self.dolls { d.prepare(if d.kind == Kind::Sit { SIT_H } else { PET_H } * s); }
@@ -790,8 +821,8 @@ impl Pet {
         if now > self.next_think && self.calm() { self.think(now); }
         if now > self.next_chat && self.calm() && idle_s < 60 && !flag("DND", false) {
             if let Some((a, b)) = chat_every() {
-                let (v, t) = CHAT[rand_u32() as usize % CHAT.len()];
-                self.say(t, if flag("PetChatVoice", false) { Some(v) } else { None });
+                let (v, t) = chat_line();
+                self.say(t, v.filter(|_| flag("PetChatVoice", false)));
                 self.next_chat = now + a + (rand_u32() as f64 % (b - a).max(1.0));
             } else { self.next_chat = now + 600.0; }
         }
@@ -1168,7 +1199,7 @@ impl View for Pet {
         if self.menu.open { ui.overlay(0.0, 0.0, ui.w, ui.h); }
         if let Some(i) = menu(ui, &mut self.menu) {
             match i {
-                0 => { let (v, t) = CHAT[rand_u32() as usize % CHAT.len()]; self.say(t, Some(v)); }
+                0 => { let (v, t) = chat_line(); self.say(t, v); }
                 1 => { self.act(State::Eat { t0: nowd }); self.say("Ура, косточка!", None); }
                 2 => {
                     let mut rc: RECT = unsafe { std::mem::zeroed() };

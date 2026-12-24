@@ -9,6 +9,7 @@ pub mod foreign;
 pub mod stats;
 pub mod hook;
 pub mod gamebar;
+pub mod guard;
 pub mod media;
 pub mod notify;
 pub mod osd;
@@ -237,6 +238,8 @@ pub fn on_settings_changed() {
     hook::load_flags();
     stats::sync();
     crate::replay::sync();
+    crate::pet::dress();
+    guard::sync();
     deskwidgets::sync();
     let pet = with(|s| s.pet);
     let want = flag("Pet", true);
@@ -314,6 +317,8 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
         "climb" => crate::pet::climb(),
         "timer" => popup::open_over_dock(popup::Kind::Timer),
         "quick" => popup::open_over_dock(popup::Kind::Quick),
+        "phone-on" => { std::thread::spawn(|| crate::care::phone::firewall(true)); }
+        "phone-off" => { std::thread::spawn(|| crate::care::phone::firewall(false)); }
         "night" => crate::sys::quick::sync_night(true),
         c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),
         _ => {}
@@ -342,6 +347,7 @@ pub fn run_cmd(c: &search::Cmd) {
         Cmd::Pomodoro => remind::pomodoro(),
         Cmd::Store => { spawn_mimi(&["--store"]); }
         Cmd::Tour => tour::start(),
+        Cmd::Care(t) => { spawn_mimi(&["--care", t]); }
     }
 }
 
@@ -436,6 +442,7 @@ pub fn run() {
     run::create();
     osd::create();
     stats::create();
+    guard::create();
     clip::create(dock);
     with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
     refresh_windows();
@@ -453,6 +460,8 @@ pub fn run() {
         with(|s| s.pet = pet);
     }
     crate::replay::sync();
+    guard::sync();
+    std::thread::spawn(crate::sys::virustotal::register);
     crate::sys::update::hello();
     crate::sys::update::background_check();
     deskwidgets::sync();

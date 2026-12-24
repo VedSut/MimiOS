@@ -70,7 +70,7 @@ fn shot(name: &str, out: &str, w: u32, h: u32) {
     a.debug_goto(screen);
     if name == "diskask" { a.debug_ask(); }
     if name == "bye" { a.debug_bye(); }
-    if name == "donefail" { a.debug_failed(); }
+    if matches!(name, "donefail" | "postdonefail") { a.debug_failed(); }
     let mut c = Canvas::new(w, h);
     a.draw(&mut c);
     a.draw(&mut c);

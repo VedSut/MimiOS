@@ -545,7 +545,7 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
     }
     g.inp.clear_transient();
     present(hwnd, g);
-    if g.out.animate || g.view.paced() {
+    if g.out.animate || (g.view.paced() && visible(hwnd)) {
         g.pending = true;
         // тяжёлому кадру — передышка, чтобы ввод не ждал; невидимому окну частые кадры ни к чему
         let rest = if visible(hwnd) { began.elapsed().mul_f32(0.3) } else { Duration::from_millis(30) };
@@ -729,6 +729,7 @@ pub fn show(hwnd: HWND, activate: bool) {
     }
     if activate { force_foreground(hwnd); }
     if !fresh { render(hwnd); }
+    else if with_view(hwnd, |v| v.paced()) == Some(true) { want_tick(hwnd, Instant::now()); }
 }
 
 /// вывести своё окно на передний план, даже если система бережёт фокус чужого
@@ -925,6 +926,8 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
         }
         WM_APP_TICK => {
             if enter_step(hwnd, &mut g) { return 0; }
+            // спрятанному окну движение ни к чему: кадры возобновит show
+            if g.view.paced() && !visible(hwnd) { g.pending = false; return 0; }
             if g.view.paced() { g.view.timer(hwnd, 1); }
             frame_and_present(hwnd, &mut g);
             0

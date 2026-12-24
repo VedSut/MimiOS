@@ -254,6 +254,14 @@ fn file_names(dir: &Path, depth: u32, out: &mut HashSet<String>) {
     }
 }
 
+/// сжатый вид имени: «имя.sys» → «имя.sy_», «a.h» → «a.h_»
+pub fn packed_name(low: &str) -> String {
+    let mut s = low.to_string();
+    if low.rsplit_once('.').is_some_and(|(_, ext)| ext.chars().count() >= 3) { s.pop(); }
+    s.push('_');
+    s
+}
+
 /// чего из списка [SourceDisksFiles] нет среди файлов драйвера (сжатый вид «имя.sy_» тоже считается)
 fn missing_files(inf: &str, have: &HashSet<String>) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
@@ -270,10 +278,7 @@ fn missing_files(inf: &str, have: &HashSet<String>) -> Vec<String> {
         let name = name.trim().trim_matches('"').trim();
         if name.is_empty() || name.contains('%') { continue; }
         let low = name.to_lowercase();
-        let mut packed = low.clone();
-        if low.rsplit_once('.').is_some_and(|(_, ext)| ext.chars().count() >= 3) { packed.pop(); }
-        packed.push('_');
-        if !have.contains(&low) && !have.contains(&packed) && !v.iter().any(|x| x.eq_ignore_ascii_case(name)) { v.push(name.to_string()); }
+        if !have.contains(&low) && !have.contains(&packed_name(&low)) && !v.iter().any(|x| x.eq_ignore_ascii_case(name)) { v.push(name.to_string()); }
     }
     v
 }
@@ -490,6 +495,7 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     // 3. драйверы
     set(p, 2, 85.0, STEPS[2]);
     let n = drivers.len().max(1);
+    let mut again: Vec<Again> = Vec::new();
     for (i, inf) in drivers.iter().enumerate() {
         set(p, 2, 85.0 + 7.0 * i as f32 / n as f32, &format!("{} ({}/{})", STEPS[2], i + 1, drivers.len()));
         let r = run_quiet("dism.exe", &["/English", &format!("/Image:{w}:\\"), "/Add-Driver", &format!("/Driver:{}", inf.display()), "/ForceUnsigned"]);
@@ -503,17 +509,18 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
             // имя папки берём с исходного места: перенесённые в память лежат в папках с номерами
             let dir = plan.drivers.get(i).unwrap_or(inf).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
             // файлы на месте, но не встал: ещё одна попытка будет при первом входе, уже в самой системе
-            let again = why.is_empty() && inf.parent().is_some_and(|d| {
-                let to = PathBuf::from(format!("{w}:\\Windows\\Setup\\MimiOS\\drivers\\{i}"));
-                let fits = dir_size(d) + (8 << 30) < free_space(w);
-                let ok = fits && copy_dir(d, &to).is_ok();
-                if !ok { let _ = std::fs::remove_dir_all(&to); }
-                ok
-            });
-            if again { log(p, &format!("driver again at first logon: {dir}")); continue; }
-            let why = if why.is_empty() { format!("код {code}") } else { why };
+            if why.is_empty() { again.push(Again { inf: inf.clone(), name: dir, code }); continue; }
             log(p, &format!("driver failed: {dir}: {why}"));
             p.lock().unwrap().failed.push(format!("{dir}: {why}"));
+        }
+    }
+    if !again.is_empty() {
+        let to = PathBuf::from(format!("{w}:\\Windows\\Setup\\MimiOS\\drivers"));
+        let (list, lost) = save_again(&again, &to, |need| need + (8 << 30) < free_space(w));
+        log(p, &format!("drivers again at first logon:\n{list}"));
+        for a in lost {
+            log(p, &format!("driver failed: {}: код {}", a.name, a.code));
+            p.lock().unwrap().failed.push(format!("{}: код {}", a.name, a.code));
         }
     }
 
@@ -561,6 +568,59 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     let _ = std::fs::write(logdir.join("install.log"), p.lock().unwrap().log.clone());
     let _ = std::fs::write(logdir.join("choices.txt"), &plan.choices);
     Ok(())
+}
+
+/// драйвер, который DISM не принял, хотя все файлы на месте
+struct Again { inf: PathBuf, name: String, code: i32 }
+
+/// список для первого входа: строки «путь к .inf внутри drivers|название»
+const AGAIN_LIST: &str = "list.txt";
+
+/// сложить непринятые драйверы в папку to: каждую папку-источник один раз. Возвращает список и то, что не поместилось
+fn save_again<'a>(v: &'a [Again], to: &Path, fits: impl Fn(u64) -> bool) -> (String, Vec<&'a Again>) {
+    let (mut list, mut lost) = (String::new(), Vec::new());
+    // папка внутри другой папки из списка скопируется вместе с ней
+    let mut roots: Vec<&Path> = v.iter().filter_map(|a| a.inf.parent()).collect();
+    roots.sort();
+    roots.dedup();
+    let all = roots.clone();
+    roots.retain(|r| !all.iter().any(|o| o != r && r.starts_with(o)));
+    for (i, root) in roots.iter().enumerate() {
+        let dir = to.join(i.to_string());
+        let ok = fits(dir_size(root)) && copy_dir(root, &dir).is_ok();
+        if !ok { let _ = std::fs::remove_dir_all(&dir); }
+        for a in v {
+            let Ok(rel) = a.inf.strip_prefix(root) else { continue };
+            if ok { list.push_str(&format!("{i}\\{}|{}\n", rel.display(), a.name)); } else { lost.push(a); }
+        }
+    }
+    if !list.is_empty() && std::fs::write(to.join(AGAIN_LIST), &list).is_err() {
+        let _ = std::fs::remove_dir_all(to);
+        return (String::new(), v.iter().collect());
+    }
+    (list, lost)
+}
+
+/// коды pnputil: 0 — встал, 3010 и 1641 — встал и ждёт перезагрузки, 259 — принят системой,
+/// но подходящего устройства сейчас нет или у него уже есть драйвер не хуже
+fn pnputil_ok(code: i32) -> bool { matches!(code, 0 | 259 | 1641 | 3010) }
+
+/// вторая попытка при первом входе: ставятся только драйверы из списка. Папки, где всё встало, удаляются.
+/// Возвращает журнал и названия с причиной для последнего экрана
+fn install_again(dir: &Path, mut run: impl FnMut(&Path) -> (i32, String)) -> (String, Vec<String>) {
+    let list = std::fs::read_to_string(dir.join(AGAIN_LIST)).unwrap_or_default();
+    let (mut out, mut failed) = (String::new(), Vec::new());
+    let (mut seen, mut bad) = (Vec::new(), HashSet::new());
+    for (rel, name) in list.lines().filter_map(|l| l.split_once('|')) {
+        let root = rel.split('\\').next().unwrap_or("").to_string();
+        if !seen.contains(&root) { seen.push(root.clone()); }
+        let (code, text) = run(&dir.join(rel));
+        out.push_str(&format!("{rel} ({name}) -> {code}\n{text}\n"));
+        if !pnputil_ok(code) { bad.insert(root); failed.push(format!("{name}: код {code}")); }
+    }
+    for r in seen.iter().filter(|r| !r.is_empty() && !bad.contains(*r)) { let _ = std::fs::remove_dir_all(dir.join(r)); }
+    if failed.is_empty() { let _ = std::fs::remove_dir_all(dir); }
+    (out, failed)
 }
 
 /// Secure Boot включена (в WinPE это видно в реестре)
@@ -717,6 +777,9 @@ pub fn valid_pc(c: &str) -> Result<(), &'static str> {
 
 pub struct PostStep { pub label: String, pub cmd: String }
 
+/// шаг, который выполняет сам установщик, а не cmd
+const DRIVERS_STEP: &str = ":drivers";
+
 pub fn post_steps(dir: &Path) -> Vec<PostStep> {
     let Ok(t) = std::fs::read_to_string(dir.join("steps.txt")) else { return Vec::new() };
     let mut v: Vec<PostStep> = t.lines()
@@ -726,8 +789,8 @@ pub fn post_steps(dir: &Path) -> Vec<PostStep> {
     // выбор из установщика: оформление и программы, перед уборкой (она последняя)
     let mut extra = choice_steps(&std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default());
     // драйверы, которые не принял DISM: в работающей системе они часто встают
-    if dir.join("drivers").is_dir() {
-        extra.insert(0, PostStep { label: "Ставлю драйверы".into(), cmd: "pnputil /add-driver drivers\\*.inf /subdirs /install & rmdir /s /q drivers".into() });
+    if dir.join("drivers").join(AGAIN_LIST).is_file() {
+        extra.insert(0, PostStep { label: "Ставлю драйверы".into(), cmd: DRIVERS_STEP.into() });
     }
     let at = v.iter().position(|s| s.cmd.to_lowercase().contains("cleanup")).unwrap_or(v.len());
     v.splice(at..at, extra);
@@ -757,6 +820,15 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
         set(&p, i, 100.0 * i as f32 / n as f32, &s.label);
         if demo {
             std::thread::sleep(std::time::Duration::from_millis(900));
+            continue;
+        }
+        if s.cmd == DRIVERS_STEP {
+            let (out, failed) = install_again(&dir.join("drivers"), |inf| {
+                run_quiet("pnputil.exe", &["/add-driver", &inf.to_string_lossy(), "/install"]).unwrap_or_else(|e| (-1, e.to_string()))
+            });
+            logtxt.push_str(&format!("[{i}] {}\n{out}\n", s.label));
+            let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);
+            p.lock().unwrap().failed = failed;
             continue;
         }
         let r = Command::new("cmd.exe").raw_arg(format!("/d /c \"{}\"", s.cmd)).current_dir(&dir)
@@ -974,5 +1046,39 @@ mod tests {
         assert_eq!(missing_files(inf, &have), ["NvTelemetry64.dll", "b.dll"]);
         assert_eq!(missing_text(&["a.dll".into(), "b.dll".into()]), "нет файлов: a.dll и ещё 1");
         assert_eq!(missing_text(&[]), "");
+    }
+
+    #[test]
+    fn second_try_takes_only_the_rejected() {
+        let d = std::env::temp_dir().join(format!("mimi_again_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["src/LAN/a.inf", "src/LAN/b.inf", "src/LAN/off.inf", "src/LAN/sub/c.inf", "src/WiFi/w.inf", "src/Big/x.inf"] {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![b'x'; if f.contains("Big") { 5000 } else { 10 }]).unwrap();
+        }
+        let v: Vec<Again> = ["LAN/a.inf", "LAN/b.inf", "LAN/sub/c.inf", "WiFi/w.inf", "Big/x.inf"].iter()
+            .map(|f| Again { inf: d.join("src").join(f.replace('/', "\\")), name: f.to_string(), code: 5 }).collect();
+        let to = d.join("drivers");
+        let (list, lost) = save_again(&v, &to, |n| n < 1000);
+        assert_eq!(lost.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Big/x.inf"]);
+        assert_eq!(list.lines().count(), 4);
+        // две папки и список: одинаковые папки не повторяются
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 3);
+
+        let mut ran = Vec::new();
+        let (_, failed) = install_again(&to, |inf| {
+            assert!(inf.is_file(), "{}", inf.display());
+            let n = inf.file_name().unwrap().to_string_lossy().to_string();
+            ran.push(n.clone());
+            (match n.as_str() { "w.inf" => 1, "a.inf" => 259, "b.inf" => 3010, _ => 0 }, String::new())
+        });
+        ran.sort();
+        assert_eq!(ran, ["a.inf", "b.inf", "c.inf", "w.inf"]);
+        assert_eq!(failed, ["WiFi/w.inf: код 1"]);
+        // осталась только папка невставшего и список
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
+        assert!(install_again(&to, |_| (0, String::new())).1.is_empty() && !to.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

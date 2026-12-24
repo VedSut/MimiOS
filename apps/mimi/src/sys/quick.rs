@@ -89,7 +89,17 @@ fn ddc_monitors() -> Vec<windows_sys::Win32::Devices::Display::PHYSICAL_MONITOR>
 }
 
 fn wmi_capture(cmd: &str) -> Option<String> {
-    crate::util::run_capture("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", cmd]).filter(|r| r.0 == 0).map(|r| r.1)
+    use std::os::windows::process::CommandExt;
+    // оболочка работает с высшими правами, а среду и папку модулей может подменить любая программа человека:
+    // среда своя, модули не загружаются вовсе
+    let win = crate::util::windir();
+    let sys = win.join("System32");
+    let o = std::process::Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("$PSModuleAutoLoadingPreference='None'; {cmd}")])
+        .env_clear().env("SystemRoot", &win).env("windir", &win).env("SystemDrive", win.to_string_lossy().get(..2).unwrap_or("C:"))
+        .env("PATH", &sys).env("PSModulePath", sys.join(r"WindowsPowerShell\v1.0\Modules")).env("TEMP", win.join("Temp")).env("TMP", win.join("Temp"))
+        .current_dir(&sys).creation_flags(0x0800_0000).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 fn read_brightness() -> Option<(u32, u8)> {
@@ -106,7 +116,7 @@ fn read_brightness() -> Option<(u32, u8)> {
     if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
     if res.is_some() { return res; }
     // экран ноутбука
-    let out = wmi_capture("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness")?;
+    let out = wmi_capture("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightness').Get()){[Console]::Write($o.CurrentBrightness);break}")?;
     out.trim().parse::<u32>().ok().map(|v| (v.min(100), 2u8))
 }
 
@@ -127,7 +137,7 @@ pub fn set_brightness(v: u32) {
                 }
                 if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
             }
-            Some(2) => { let _ = wmi_capture(&format!("Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Brightness={v};Timeout=0}}")); }
+            Some(2) => { let _ = wmi_capture(&format!("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightnessMethods').Get()){{[void]$o.InvokeMethod('WmiSetBrightness',[object[]]@([uint32]0,[byte]{v}))}}")); }
             _ => {}
         }
     });
@@ -193,4 +203,20 @@ pub fn sync_night(force: bool) {
         if want > 0.0 || cur.unwrap_or(0.0) > 0.0 || force { apply_night(want); }
         NIGHT_ON.with(|n| n.set(Some(want)));
     }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn powershell_is_clean() {
+        std::env::set_var("COR_ENABLE_PROFILING", "1");
+        let r = super::wmi_capture("[Console]::Write([Environment]::GetEnvironmentVariable('COR_ENABLE_PROFILING') + '|' + [System.Management.ManagementObjectSearcher]::new('SELECT * FROM Win32_OperatingSystem').Get().Count)");
+        std::env::remove_var("COR_ENABLE_PROFILING");
+        assert_eq!(r.as_deref(), Some("|1"));
+    }
+
+    /// только на ноутбуке с включённым своим экраном
+    #[test]
+    #[ignore]
+    fn laptop_brightness() { println!("{:?}", super::read_brightness()); }
 }

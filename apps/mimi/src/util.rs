@@ -67,6 +67,13 @@ pub fn reg_str(root: HKEY, path: &str, name: &str) -> Option<String> {
     Some(if ty == REG_EXPAND_SZ { expand_env(&s) } else { s })
 }
 
+/// строка как записана, без подстановки %переменных%
+pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let (ty, b) = reg_raw(root, path, name)?;
+    if ty != REG_SZ && ty != REG_EXPAND_SZ { return None; }
+    Some(from_wide(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()))
+}
+
 pub fn reg_multi(root: HKEY, path: &str, name: &str) -> Vec<String> {
     let Some((_, b)) = reg_raw(root, path, name) else { return Vec::new() };
     let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -80,12 +87,14 @@ pub fn reg_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
 
 pub fn reg_bin(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> { reg_raw(root, path, name).map(|r| r.1) }
 
-pub fn reg_set_str(root: HKEY, path: &str, name: &str, v: &str) -> bool {
+pub fn reg_set_str(root: HKEY, path: &str, name: &str, v: &str) -> bool { reg_set_text(root, path, name, v, false) }
+
+pub fn reg_set_text(root: HKEY, path: &str, name: &str, v: &str, expand: bool) -> bool {
     let Some(k) = reg_open(root, path, true) else { return false };
     unsafe {
         let n = wide(name);
         let d = wide(v);
-        let r = RegSetValueExW(k, if name.is_empty() { std::ptr::null() } else { n.as_ptr() }, 0, REG_SZ, d.as_ptr() as _, (d.len() * 2) as u32);
+        let r = RegSetValueExW(k, if name.is_empty() { std::ptr::null() } else { n.as_ptr() }, 0, if expand { REG_EXPAND_SZ } else { REG_SZ }, d.as_ptr() as _, (d.len() * 2) as u32);
         reg_close(k);
         r == 0
     }
@@ -140,13 +149,15 @@ pub fn reg_values(root: HKEY, path: &str) -> Vec<(String, String)> {
     let Some(k) = reg_open(root, path, false) else { return out };
     unsafe {
         let mut i = 0;
+        let mut data = vec![0u8; 8192];
+        let mut name = vec![0u16; 16384];
         loop {
-            let mut name = [0u16; 512];
             let mut nlen = name.len() as u32;
             let mut ty = 0u32;
-            let mut data = vec![0u8; 8192];
             let mut dlen = data.len() as u32;
             let r = RegEnumValueW(k, i, name.as_mut_ptr(), &mut nlen, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dlen);
+            // длинное значение не должно прятать те, что идут за ним
+            if r == ERROR_MORE_DATA && dlen as usize > data.len() { data.resize(dlen as usize + 2, 0); continue; }
             if r != 0 { break; }
             i += 1;
             if ty == REG_SZ || ty == REG_EXPAND_SZ {
@@ -216,6 +227,10 @@ pub fn expand_env(s: &str) -> String {
         let mut buf = vec![0u16; 2048];
         let n = windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32);
         if n == 0 { return s.to_string(); }
+        if n as usize > buf.len() {
+            buf.resize(n as usize, 0);
+            windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(w.as_ptr(), buf.as_mut_ptr(), n);
+        }
         from_wide(&buf)
     }
 }
@@ -326,10 +341,49 @@ pub fn primary_monitor() -> RECT {
 
 // ------------------------------------------------------------------ запуск
 
+/// точно ли открывать нечего. Проводник о пропаже не сообщает, поэтому проверяем заранее; всё непонятное считаем существующим
+fn missing(target: &str, dir: Option<&str>) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::SearchPathW;
+    let t = target.trim().trim_matches('"');
+    if t.is_empty() { return true; }
+    let l = t.to_lowercase();
+    if t.contains(['%', '*', '?']) && !l.contains("://") || t.starts_with("::") || l.starts_with("shell:") || l.starts_with("www.") { return false; }
+    if let Some((s, _)) = t.split_once(':') {
+        // «схема:адрес», а не буква диска
+        if s.len() > 1 && !s.contains(['\\', '/', '.', ' ']) { return !reg_exists(s); }
+    }
+    if t.contains(['\\', '/']) {
+        let p = Path::new(t);
+        let p = match dir { Some(d) if p.is_relative() => Path::new(d).join(p), _ => p.to_path_buf() };
+        return !p.exists() && !["exe", "com", "bat", "cmd", "lnk"].iter().any(|e| PathBuf::from(format!("{}.{e}", p.display())).exists());
+    }
+    if dir.is_some_and(|d| Path::new(d).join(t).exists()) { return false; }
+    let n = wide(t);
+    for e in ["", ".exe", ".com", ".bat", ".cmd", ".msc", ".cpl", ".lnk"] {
+        let (e, mut b) = (wide(e), [0u16; 600]);
+        if unsafe { SearchPathW(std::ptr::null(), n.as_ptr(), e.as_ptr(), 600, b.as_mut_ptr(), std::ptr::null_mut()) } != 0 { return false; }
+    }
+    // программы, которые записали себя в «App Paths»: chrome, winword и другие
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{t}{}", if l.ends_with(".exe") { "" } else { ".exe" });
+    reg_str(HKCU, &key, "").is_none() && reg_str(HKLM, &key, "").is_none()
+}
+
+/// известна ли Windows такая схема адресов
+fn reg_exists(scheme: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut k = std::ptr::null_mut();
+        let ok = RegOpenKeyExW(HKEY_CLASSES_ROOT, wide(scheme).as_ptr(), 0, KEY_READ, &mut k) == 0;
+        if ok { RegCloseKey(k); }
+        ok
+    }
+}
+
 /// открыть файл/ссылку/программу через оболочку; verb: None = по умолчанию
 pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool {
     // оболочка работает с высшими правами, но программам их не передаёт: те запускает Проводник
     if verb != Some("runas") && is_admin() {
+        if missing(target, dir) { unsafe { SetLastError(ERROR_FILE_NOT_FOUND); } return false; }
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
         if crate::sys::desktop::explorer_open(target, args, verb, dir) { return true; }
         if target.to_lowercase().ends_with(".exe") {
@@ -418,9 +472,9 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
 }
 
 /// запустить ещё одно приложение MimiOS. Настройки, магазин и монитор получают права оболочки и ничего не спрашивают;
-/// Файлы и Терминал — обычные: из них запускают чужие программы и команды
+/// Файлы и Терминал — обычные: из них запускают чужие программы и команды. Mimi Care тоже: она принимает файлы из сети
 pub fn spawn_mimi(args: &[&str]) -> bool {
-    if matches!(args.first(), Some(&"--files" | &"--terminal")) && is_admin() {
+    if matches!(args.first(), Some(&"--files" | &"--terminal" | &"--care" | &"--virustotal")) && is_admin() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
         let line = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
         return match spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { Some(h) => { unsafe { CloseHandle(h); } true } None => false };
@@ -496,6 +550,12 @@ pub fn clipboard_open() -> bool {
 }
 
 pub fn clipboard_set_text(s: &str) { set_clipboard(s); }
+
+/// есть ли в буфере картинка
+pub fn clipboard_has_image() -> bool {
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe { [2, 8, 17].into_iter().any(|f| IsClipboardFormatAvailable(f) != 0) }
+}
 
 pub fn clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::*;
@@ -748,5 +808,15 @@ mod quote_tests {
         for (a, q) in [("--files", "--files"), (r"C:\Мои файлы", r#""C:\Мои файлы""#), (r"D:\a b\", r#""D:\a b\\""#), ("", "\"\""), (r#"a"b"#, r#""a\"b""#)] {
             assert_eq!(super::quote_arg(a), q);
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    #[test]
+    fn typos_are_found() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        for t in ["notepad", "notepad.exe", "services.msc", "ncpa.cpl", r"C:\Windows", r"C:\Windows\notepad", "https://ya.ru", "ms-settings:display", r"shell:AppsFolder\x!y", r"%windir%\x", "www.ya.ru"] { assert!(!super::missing(t, Some(&home)), "{t}"); }
+        for t in ["notepda", "", r"C:\Windows\notepda.exe", "nosuchscheme:abc"] { assert!(super::missing(t, Some(&home)), "{t}"); }
     }
 }

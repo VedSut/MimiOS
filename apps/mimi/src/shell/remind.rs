@@ -93,6 +93,7 @@ pub fn tick() {
         let late = now - r.end > 120; // проспали (компьютер был выключен)
         match r.kind {
             Kind::Work(n) => {
+                if !late { crate::sys::diary::mark("pom"); }
                 let long = n % 4 == 0;
                 super::notify::push("Перерыв!", if long { "Четыре помидора позади. Отдохни 15 минут." } else { "25 минут прошло. Отдохни 5 минут: встань, попей воды." }, "", None);
                 crate::pet::remark("Перерыв! Потянемся?", true);

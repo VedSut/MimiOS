@@ -459,6 +459,7 @@ impl Files {
         if dir { items.push(MenuItem::new("Открыть в новом окне", Some(Ic::Plus))); items.push(MenuItem::new(if pinned { "Убрать из избранного" } else { "В избранное" }, Some(Ic::Star))); }
         else { items.push(MenuItem::new("Открыть с помощью…", Some(Ic::Apps)).off(!one)); }
         if exe { items.push(MenuItem::new("От имени администратора", Some(Ic::Shield))); }
+        if crate::sys::virustotal::fits(&paths) { items.push(MenuItem::new("Проверить на VirusTotal", Some(Ic::VirusTotal))); }
         items.push(MenuItem::new("Вырезать", Some(Ic::Cut)).sep().hint("Ctrl+X"));
         items.push(MenuItem::new("Копировать", Some(Ic::Copy)).hint("Ctrl+C"));
         items.push(MenuItem::new("Переименовать", Some(Ic::Pencil)).hint("F2").off(!one));
@@ -509,6 +510,7 @@ impl Files {
                     "В избранное" | "Убрать из избранного" => self.pin_toggle(paths[0].clone()),
                     "Открыть с помощью…" => fs::open_with(&paths[0]),
                     "От имени администратора" => { shell_open(&paths[0].to_string_lossy(), None, Some("runas"), None); }
+                    "Проверить на VirusTotal" => { crate::sys::virustotal::check(&paths); self.toast("Проверяю, отчёт откроется в браузере"); }
                     "Вырезать" => self.copy(true),
                     "Копировать" => self.copy(false),
                     "Переименовать" => self.start_rename(),

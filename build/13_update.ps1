@@ -21,9 +21,10 @@ if (-not $Exe) {
 $T = "$Out\tree"
 if (Test-Path $T) { Remove-Item $T -Recurse -Force }
 $W = "$T\Windows"
-New-Item -ItemType Directory -Force "$W\MimiOS\sounds", "$W\Web\Screen", "$W\Cursors\MimiOS" | Out-Null
+New-Item -ItemType Directory -Force "$W\MimiOS\sounds", "$W\MimiOS\conpty", "$W\Web\Screen", "$W\Cursors\MimiOS" | Out-Null
 Copy-Item $Exe "$W\MimiOS\Mimi.exe"
 Copy-Item "$SRC\apps\mimi\sounds\*.wav" "$W\MimiOS\sounds\"
+Copy-Item "$SRC\apps\mimi\assets\conpty\*" "$W\MimiOS\conpty\"
 Copy-Item "$SRC\art\out\Windows\Web\Screen\mimios_lock.jpg", "$SRC\art\out\Windows\Web\Screen\mimios_welcome.png" "$W\Web\Screen\"
 Copy-Item "$SRC\art\out\Windows\Cursors\MimiOS\*" "$W\Cursors\MimiOS\"
 $m = @("version=$ver", "reboot=$([int][bool]$Reboot)")

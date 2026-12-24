@@ -23,7 +23,7 @@ pub enum Ic {
     Display, Palette, Shield, Terminal, Puzzle, Rocket, Paw, Bell, Keyboard, Undo, Image, Music, Video, Doc,
     Desktop, Drive, Usb, Eye, Hide, Task, Globe, Calc, Clock, Heart, Sliders, Tray,
     Cloud, Rain, Snow, Fog, Storm, PartSun,
-    Play, Pause, PrevTrack, NextTrack, Gamepad, Columns, Camera,
+    Play, Pause, PrevTrack, NextTrack, Gamepad, Columns, Camera, VirusTotal,
 }
 
 struct P { pb: PathBuilder, x: f32, y: f32, k: f32 }
@@ -188,6 +188,7 @@ pub fn icon(c: &mut Canvas, ic: Ic, x: f32, y: f32, size: f32, col: Rgba) {
         Ic::Display => { p.rr(3.5, 5.0, 17.0, 11.5, 2.0).m(9.0, 20.0).l(15.0, 20.0).m(12.0, 16.5).l(12.0, 20.0); }
         Ic::Desktop => { p.rr(3.5, 5.0, 17.0, 11.5, 2.0).m(9.0, 20.0).l(15.0, 20.0).m(12.0, 16.5).l(12.0, 20.0); }
         Ic::Palette => { p.m(12.0, 4.0).q(4.0, 4.0, 4.0, 12.0).q(4.0, 20.0, 11.0, 20.0).q(13.0, 20.0, 12.5, 18.0).q(12.0, 15.5, 14.5, 15.5).l(16.5, 15.5).q(20.0, 15.5, 20.0, 12.0).q(20.0, 4.0, 12.0, 4.0).circ(8.5, 11.0, 1.2).circ(12.0, 8.0, 1.2).circ(15.5, 10.5, 1.2); }
+        Ic::VirusTotal => { p.m(3.5, 4.5).l(20.5, 4.5).l(20.5, 19.5).l(3.5, 19.5).l(11.5, 12.0).z(); }
         Ic::Shield => { p.m(12.0, 4.0).l(19.0, 7.0).l(19.0, 11.5).q(19.0, 17.5, 12.0, 20.0).q(5.0, 17.5, 5.0, 11.5).l(5.0, 7.0).z(); }
         Ic::Terminal => { p.rr(3.5, 5.0, 17.0, 14.0, 2.0).m(7.0, 9.5).l(10.0, 12.0).l(7.0, 14.5).m(12.0, 15.0).l(16.5, 15.0); }
         Ic::Puzzle => { p.m(5.0, 8.0).l(9.0, 8.0).q(9.0, 5.0, 11.5, 5.0).q(14.0, 5.0, 14.0, 8.0).l(18.0, 8.0).l(18.0, 12.0).q(21.0, 12.0, 21.0, 14.5).q(21.0, 17.0, 18.0, 17.0).l(18.0, 20.0).l(5.0, 20.0).z(); }

@@ -94,6 +94,7 @@ pub fn replay_said(s: &str) {
     match k {
         "saved" => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            crate::sys::diary::mark("clip");
             stats::flash("Откат сохранён", &name, true);
             super::notify::push("Откат сохранён", &name, &format!("open:{v}"), None);
         }
@@ -249,7 +250,7 @@ mod tests {
     fn shot() {
         let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
         let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On };
-        b.m.now = stats::Now { fps: Some(crate::sys::fps::Stat { fps: 144.0, low: 98.0, ms: 6.9 }), gpu: crate::sys::gpu::Gpu { load: Some(97.0), temp: Some(71), mhz: Some(1600), watts: Some(84.0), used: Some(5 << 30), total: Some(8 << 30) }, cpu: 38.0, mem: (11 << 30, 16 << 30) };
+        b.m.now = stats::Now { fps: Some(crate::sys::fps::Stat { fps: 144.0, low: 98.0, ms: 6.9 }), gpu: crate::sys::gpu::Gpu { limits: None, load: Some(97.0), temp: Some(71), mhz: Some(1600), watts: Some(84.0), used: Some(5 << 30), total: Some(8 << 30) }, cpu: 38.0, mem: (11 << 30, 16 << 30) };
         for (i, h) in b.hist.iter_mut().enumerate() { for k in 0..40 { h.push_back([140.0, 95.0, 38.0, 70.0, 1e6][i] * (0.85 + 0.15 * (k as f32 * 0.7).sin())); } }
         host::snapshot(&mut b, W, H, 1.25, &format!("{dir}/gamebar.png"), true, None);
     }

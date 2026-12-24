@@ -120,6 +120,10 @@ static OOPS: Rig = Rig {
     legs: None,
 };
 
+/// откуда растут уши: между ними надевают наряды
+#[allow(dead_code)]
+pub fn ears(k: Kind) -> [(f32, f32); 2] { let r = rig(k); [r.ears[0].pivot, r.ears[1].pivot] }
+
 fn rig(k: Kind) -> &'static Rig { match k { Kind::Stand => &STAND, Kind::Work => &WORK, Kind::Sit => &SIT, Kind::Happy => &HAPPY, Kind::Oops => &OOPS } }
 
 /// положение всех частей на один кадр (углы в градусах, сдвиги в единицах рисунка)
@@ -338,7 +342,10 @@ const WRIST: (f32, f32) = (140.0, 91.0);
 
 impl Puppet {
     pub fn new(kind: Kind, png: &[u8]) -> Option<Puppet> {
-        let src = Pixmap::decode_png(png).ok()?;
+        Some(Self::from_pixmap(kind, Pixmap::decode_png(png).ok()?))
+    }
+
+    pub fn from_pixmap(kind: Kind, src: Pixmap) -> Puppet {
         let w = src.width() as f32 * 500.0 / src.height() as f32;
         // где в рисунке вообще что-то есть (с запасом в клетку): пустое место не считаем
         let (ow, oh) = ((w / OCC) as usize + 3, (500.0 / OCC) as usize + 3);
@@ -349,7 +356,7 @@ impl Puppet {
             let (x, y) = ((((i as u32 % src.width()) as f32 * k) / OCC) as usize + 1, (((i as u32 / src.width()) as f32 * k) / OCC) as usize + 1);
             for yy in y - 1..=(y + 1).min(oh - 1) { for xx in x - 1..=(x + 1).min(ow - 1) { occ[yy * ow + xx] = true; } }
         }
-        Some(Puppet { kind, rig: rig(kind), w, tex: src.clone(), src, k: 0.0, occ, ow, hand: None })
+        Puppet { kind, rig: rig(kind), w, tex: src.clone(), src, k: 0.0, occ, ow, hand: None }
     }
 
     /// рука отдельным рисунком того же размера: машет, не задевая волос за ней

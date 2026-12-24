@@ -67,6 +67,9 @@ pub struct Terminal {
     size: f32,
     menu: Menu,
     selecting: bool,
+    /// кнопка нажата в программе, которая сама следит за мышью; последняя клетка
+    mouse: Option<(usize, usize)>,
+    wheel: f32,
     bar_drag: bool,
     skip_char: bool,
     high: u16,
@@ -104,7 +107,7 @@ pub fn run(args: &[String]) {
     std::env::set_var("COLORTERM", "truecolor");
     let size = setting("TermSize").and_then(|s| s.parse().ok()).unwrap_or(19.0f32).clamp(12.0, 40.0);
     let v = Terminal {
-        tabs: Vec::new(), cur: 0, next: 1, dir, hwnd: std::ptr::null_mut(), size, menu: Menu::default(), selecting: false, bar_drag: false, skip_char: false, high: 0,
+        tabs: Vec::new(), cur: 0, next: 1, dir, hwnd: std::ptr::null_mut(), size, menu: Menu::default(), selecting: false, mouse: None, wheel: 0.0, bar_drag: false, skip_char: false, high: 0,
         info: None, theme_msg: theme_msg(), admin: is_admin(), blink: 0.0, error: None, want: Some(shell),
     };
     let h = host::create(Spec::app("MimiTerminal", "Mimi Terminal", 1040.0, 660.0), Box::new(v));
@@ -169,9 +172,13 @@ impl Terminal {
     }
 
     fn paste(&mut self) {
-        let Some(s) = clipboard_text() else { return };
-        let mut s = s.replace("\r\n", "\r").replace('\n', "\r").replace('\x1b', "");
         let marks = self.tabs.get(self.cur).and_then(|t| t.pty.term.lock().ok().map(|x| x.paste_marks)).unwrap_or(false);
+        let Some(s) = clipboard_text().filter(|s| !s.is_empty()) else {
+            // в буфере картинка: Claude Code забирает её сам по Alt+V
+            if marks && clipboard_has_image() { self.send(b"\x1bv"); }
+            return;
+        };
+        let mut s = s.replace("\r\n", "\r").replace('\n', "\r").replace('\x1b', "");
         if marks { s = format!("\x1b[200~{s}\x1b[201~"); }
         self.send(s.as_bytes());
     }
@@ -217,6 +224,7 @@ impl Terminal {
                 _ => {}
             }
         }
+        if let Some(k) = alt_key(vk, c, s, a) { self.send(&k); return true; }
         if s && !c && vk == VK_INSERT { self.paste(); return true; }
         if s && !c && (vk == VK_PRIOR || vk == VK_NEXT) {
             let rows = self.tabs.get(self.cur).map(|t| t.pty.size.1).unwrap_or(20) as f32 - 1.0;
@@ -347,16 +355,33 @@ impl Terminal {
             let d = std::mem::take(&mut ui.inp.wheel);
             if ui.inp.ctrl { self.zoom(d.signum()); ui.animate(); }
             else {
-                let alt = self.tabs[self.cur].pty.term.lock().map(|m| m.alt_on).unwrap_or(false);
-                if alt { let k = if d > 0.0 { "\x1b[A" } else { "\x1b[B" }.repeat(3); self.tabs[self.cur].pty.write(k.as_bytes()); } else { self.scroll(d * 3.0); }
+                let (alt, app, ev) = {
+                    let x = ((((mx * s) as i32 - x0) / cw).max(0) as usize).min(cols - 1);
+                    let y = ((((my * s) as i32 - y0) / ch).max(0) as usize).min(rows - 1);
+                    self.tabs[self.cur].pty.term.lock().map(|m| (m.alt_on, m.app_keys, m.mouse_event(if d > 0.0 { 64 } else { 65 }, x, y, true))).unwrap_or((false, false, None))
+                };
+                // с Shift листаем историю терминала, даже если колесо нужно программе
+                if alt || ev.is_some() && !ui.inp.shift {
+                    // тачпад присылает доли щелчка: копим до целого
+                    if self.wheel * d < 0.0 { self.wheel = 0.0; }
+                    self.wheel += d;
+                    let n = self.wheel.abs().floor() as usize;
+                    self.wheel -= self.wheel.signum() * n as f32;
+                    let one = ev.unwrap_or_else(|| match (d > 0.0, app) { (true, false) => "\x1b[A", (false, false) => "\x1b[B", (true, true) => "\x1bOA", (false, true) => "\x1bOB" }.repeat(3).into_bytes());
+                    if n > 0 { self.tabs[self.cur].pty.write(&one.repeat(n)); }
+                } else { self.scroll(d * 3.0); }
             }
         }
         let t = &mut self.tabs[self.cur];
         t.pty.dirty.store(false, Ordering::Release);
         t.pty.resize(cols, rows);
-        let Ok(m) = t.pty.term.lock() else { return };
-        let m = &*m;
-        t.scroll = t.scroll.min(m.back.len() as f32);
+        // ответы программе уходят после отрисовки: запись может ждать, а замок нужен читающему потоку
+        let mut out: Vec<u8> = Vec::new();
+        let term = t.pty.term.clone();
+        let Ok(guard) = term.lock() else { return };
+        let m = &*guard;
+        // у полноэкранной программы истории нет
+        t.scroll = if m.alt_on { 0.0 } else { t.scroll.min(m.back.len() as f32) };
         let first = m.back.len() - t.scroll.round() as usize;
         // мышь: выделение
         let at = |mx: f32, my: f32| -> Pos {
@@ -372,6 +397,18 @@ impl Terminal {
                 link = m.line(l - m.dropped).and_then(|r| url_at(r, c));
                 if link.is_some() { ui.cursor(Cursor::Hand); }
             }
+        }
+        // программа сама следит за мышью: щелчки отдаём ей; с Shift — обычное выделение
+        let cell = { let p = at(mx, my); (p.1, p.0 - first - m.dropped) };
+        if ui.inp.pressed && inside && !ui.inp.used && m.mouse != 0 && !ui.inp.shift && link.is_none() {
+            ui.inp.used = true;
+            t.sel = None;
+            self.mouse = Some(cell);
+            if let Some(e) = m.mouse_event(0, cell.0, cell.1, true) { out.extend(e); }
+        }
+        if let Some(was) = self.mouse {
+            if ui.inp.down && was != cell && m.mouse >= 1002 { if let Some(e) = m.mouse_event(32, cell.0, cell.1, true) { out.extend(e); } self.mouse = Some(cell); }
+            if !ui.inp.down { if let Some(e) = m.mouse_event(0, cell.0, cell.1, false) { out.extend(e); } self.mouse = None; }
         }
         if ui.inp.pressed && inside && !ui.inp.used {
             ui.inp.used = true;
@@ -476,8 +513,17 @@ impl Terminal {
             if self.bar_drag { t.scroll = ((1.0 - (my - by - hh / 2.0) / (bh - hh)) * maxs).clamp(0.0, maxs); }
             ui.c.rrect(bx, ty, if hov || self.bar_drag { 7.0 } else { 5.0 }, hh, 3.5, p.muted.a(if hov || self.bar_drag { 190 } else { 90 }));
         }
+        drop(guard);
+        if !out.is_empty() { t.pty.write(&out); }
     }
 
+}
+
+/// Alt с буквой — команда программе, и в русской раскладке она та же: Alt+V, а не Alt+М
+fn alt_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Vec<u8>> {
+    if !alt || ctrl || !(0x41..=0x5A).contains(&vk) { return None; }
+    let c = vk as u8;
+    Some(vec![0x1b, if shift { c } else { c.to_ascii_lowercase() }])
 }
 
 /// "C:\Windows\System32\cmd.exe - ping ya.ru" → "ping ya.ru", путь → последняя папка
@@ -586,4 +632,15 @@ impl View for Terminal {
     }
 
     fn min_size(&self) -> (f32, f32) { (520.0, 320.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alt_letters_ignore_layout() {
+        assert_eq!(super::alt_key(0x56, false, false, true).unwrap(), b"\x1bv");
+        assert_eq!(super::alt_key(0x56, false, true, true).unwrap(), b"\x1bV");
+        // AltGr и обычные буквы — это текст
+        assert!(super::alt_key(0x56, true, false, true).is_none() && super::alt_key(0x56, false, false, false).is_none());
+    }
 }

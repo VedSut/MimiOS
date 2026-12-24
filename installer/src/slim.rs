@@ -67,6 +67,55 @@ pub fn slim(text: &str) -> (String, Vec<String>) {
     (out, files)
 }
 
+/// где по словам .inf лежит каждый файл: строчное имя → папка относительно .inf.
+/// [SourceDisksNames]: номер = описание,метка,,\папка; [SourceDisksFiles]: файл = номер,папка
+fn places(text: &str) -> HashMap<String, PathBuf> {
+    let clean = |s: Option<&str>| s.unwrap_or("").trim().trim_matches('"').trim_matches(['\\', '/']).to_string();
+    let (mut disks, mut files): (HashMap<String, String>, Vec<(String, String, String)>) = Default::default();
+    let mut cur = String::new();
+    for l in text.lines() {
+        if let Some(s) = section(l) { cur = s; continue; }
+        let Some((k, v)) = pair(l) else { continue };
+        let mut f = v.split(',');
+        match cur.as_str() {
+            "sourcedisksnames" | "sourcedisksnames.amd64" => { disks.insert(k, clean(f.nth(3))); }
+            "sourcedisksfiles" | "sourcedisksfiles.amd64" => files.push((k, clean(f.next()).to_ascii_lowercase(), clean(f.next()))),
+            _ => {}
+        }
+    }
+    files.into_iter().map(|(name, disk, sub)| (name, Path::new(disks.get(&disk).map(String::as_str).unwrap_or("")).join(sub))).collect()
+}
+
+/// файлы драйвера и вложенных папок: строчное имя → путь
+fn tree(dir: &Path, depth: u32, out: &mut HashMap<String, PathBuf>) {
+    if depth > 8 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut subs = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if e.file_name().to_string_lossy().starts_with("mimi_pe") { continue; }
+        // ближний к .inf файл важнее одноимённого в глубине
+        if p.is_dir() { subs.push(p); } else { out.entry(e.file_name().to_string_lossy().to_lowercase()).or_insert(p); }
+    }
+    for s in subs { tree(&s, depth + 1, out); }
+}
+
+/// найти каждый файл: сначала там, где велит .inf, потом по всему дереву. Ошибка — список ненайденных
+fn locate(dir: &Path, text: &str, files: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
+    let (at, mut all) = (places(text), HashMap::new());
+    tree(dir, 0, &mut all);
+    let (mut found, mut lost) = (Vec::new(), Vec::new());
+    for f in files {
+        let low = f.to_lowercase();
+        let packed = sys::packed_name(&low);
+        let own = at.get(&low).map(|d| dir.join(d));
+        let hit = own.iter().flat_map(|d| [d.join(&low), d.join(&packed)]).find(|p| p.is_file())
+            .or_else(|| all.get(&low).or_else(|| all.get(&packed)).cloned());
+        match hit { Some(p) => found.push(p), None => lost.push(f.clone()) }
+    }
+    if lost.is_empty() { Ok(found) } else { Err(lost) }
+}
+
 /// метка «драйвер загружается»: остаётся на носителе, только если компьютер завис или перезагрузился
 fn mark_path(inf: &Path) -> PathBuf { inf.with_file_name("mimi_pe.try") }
 
@@ -89,10 +138,14 @@ pub const LOG: &str = "X:\\MimiOS\\video.log";
 /// загрузить драйвер видеокарты в среду установки
 pub fn load(inf: &Path) -> Result<(), Fail> {
     let Some(dir) = inf.parent() else { return Err(Fail::Broken) };
-    let (body, files) = slim(&sys::inf_text(inf));
-    let lost: Vec<&String> = files.iter().filter(|f| !dir.join(f.as_str()).is_file()).collect();
-    if files.is_empty() || !lost.is_empty() { note(&format!("{}: broken, lost {lost:?}", inf.display())); return Err(Fail::Broken); }
-    let size: u64 = files.iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok()).map(|m| m.len()).sum();
+    let text = sys::inf_text(inf);
+    let (body, files) = slim(&text);
+    if files.is_empty() { note(&format!("{}: broken, no files", inf.display())); return Err(Fail::Broken); }
+    let found = match locate(dir, &text, &files) {
+        Ok(v) => v,
+        Err(lost) => { note(&format!("{}: broken, lost {lost:?}", inf.display())); return Err(Fail::Broken); }
+    };
+    let size: u64 = found.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| if p.to_string_lossy().ends_with('_') { m.len() * 3 } else { m.len() })).sum(); // сжатый файл в памяти распакуется
     let spare = 64 << 20;
     let free = crate::parts::free_space("X:\\");
     // Windows копирует файлы дважды: во временную папку и в хранилище драйверов
@@ -130,13 +183,35 @@ mod tests {
         for left in ["AddService = nvlddmkm", "CopyFiles = drv, sys32", "AddReg = regs", "HKR,,A,,\"x.dll\"", "[svc_b]"] { assert!(t.contains(left), "{left}"); }
     }
 
+    /// у AMD файлы лежат в папке из [SourceDisksNames], у других — в папке из [SourceDisksFiles]
+    #[test]
+    fn files_in_folders() {
+        let inf = "[SourceDisksNames]\r\n1 = %Disk%,,,\\B390182\r\n2 = %Disk%\r\n[SourceDisksFiles]\r\namdkmdag.sys = 1\r\nextra.sys = 2,sub ; x\r\nnear.sys = 2\r\nzip.sys = 1\r\n";
+        let d = std::env::temp_dir().join(format!("mimi_slim_{}", std::process::id()));
+        for (p, n) in [("B390182/amdkmdag.sys", 5), ("old/amdkmdag.sys", 9), ("sub/extra.sys", 1), ("near.sys", 1), ("B390182/zip.sy_", 1)] {
+            let p = d.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; n]).unwrap();
+        }
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = locate(&d, inf, &names(&["AmdKmdag.sys", "extra.sys", "near.sys", "zip.sys"])).unwrap();
+        assert_eq!(std::fs::metadata(&r[0]).unwrap().len(), 5);
+        assert_eq!(r.len(), 4);
+        assert_eq!(locate(&d, inf, &names(&["near.sys", "gone.sys"])).unwrap_err(), ["gone.sys"]);
+        let _ = std::fs::remove_dir_all(&d);
+        // пути в урезанном .inf остаются прежними
+        let t = slim(inf).0;
+        assert!(t.contains("1 = %Disk%,,,\\B390182") && t.contains("extra.sys = 2,sub"));
+    }
+
     /// настоящий драйвер: MIMI_TEST_INF=путь cargo test -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_driver() {
         let inf = PathBuf::from(std::env::var("MIMI_TEST_INF").expect("MIMI_TEST_INF"));
-        let (t, files) = slim(&sys::inf_text(&inf));
-        let size: u64 = files.iter().map(|f| std::fs::metadata(inf.parent().unwrap().join(f)).expect(f).len()).sum();
+        let text = sys::inf_text(&inf);
+        let (t, files) = slim(&text);
+        let size: u64 = locate(inf.parent().unwrap(), &text, &files).unwrap().iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
         println!("{} files, {} MB: {files:?}", files.len(), size >> 20);
         assert!(files.iter().any(|f| f.eq_ignore_ascii_case("nvlddmkm.sys")));
         assert!(size < 260 << 20);

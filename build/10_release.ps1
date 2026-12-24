@@ -1,17 +1,16 @@
 ﻿# Выпуск обновления Mimi на GitHub: тег vX.Y.Z из apps\mimi\Cargo.toml, вложения Mimi.exe (для версий до 1.2) и подписанный
 # пакет обновления, который ставит Mimi Store. Скрипт пакета: -UpdateScript путь.cmd, перезагрузка: -Reboot.
 # Образ и прочие файлы: -Files путь1,путь2 (каждый меньше 2 ГБ), текст выпуска: -NotesFile notes.md.
-# Пакет обновления уходит в открытый -UpdateRepo (оттуда его берёт Mimi Store, текст: -UpdateNotesFile), образ — только в закрытый -Repo.
+# Всё лежит в одном открытом репозитории -Repo: исходники, выпуски и пакет обновления, который берёт Mimi Store. Пакет нужен
+# в каждом выпуске: Mimi Store смотрит только на последний.
 # Выпуск сначала черновик и публикуется, когда всё загружено.
 # Токен берётся из Git Credential Manager (тот же вход, что для git push).
-param([string]$Repo = 'VedSut/MimiOS-src', [string]$UpdateRepo = 'VedSut/MimiOS', [string]$UpdateNotesFile = '', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
+param([string]$Repo = 'VedSut/MimiOS', [string]$Notes = '', [string]$NotesFile = '', [string[]]$Files = @(), [string]$UpdateScript = '', [switch]$Reboot)
 $ErrorActionPreference = 'Stop'
 # без метки BOM: с ней git и curl не понимают то, что им подают на вход
 $OutputEncoding = New-Object Text.UTF8Encoding $false
 [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 if ($NotesFile) { $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8) }
-$UpdateNotes = ''
-if ($UpdateNotesFile) { $UpdateNotes = [IO.File]::ReadAllText((Resolve-Path $UpdateNotesFile), [Text.Encoding]::UTF8) }
 foreach ($f in $Files) { if ((Get-Item $f).Length -ge 2GB) { throw "$f больше 2 ГБ: GitHub не примет" } }
 $SRC = Split-Path $PSScriptRoot -Parent
 $exe = "$SRC\apps\mimi\target\release\Mimi.exe"
@@ -51,6 +50,5 @@ function Publish-Release($repo, $text, $list) {
   }
   "$tag -> $($rel.html_url)"
 }
-# закрытый — первым: обновление появляется у людей, только когда всё остальное уже загружено
-if ($Repo) { Publish-Release $Repo $Notes (@($exe) + $pack + $Files) }  # -Repo "" — только обновление, без закрытого выпуска
-if ($UpdateRepo) { Publish-Release $UpdateRepo $UpdateNotes $pack }
+# выпуск остаётся черновиком, пока не загрузится всё: обновление появляется у людей последним
+Publish-Release $Repo $Notes (@($exe) + $pack + $Files)

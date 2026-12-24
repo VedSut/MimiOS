@@ -36,7 +36,9 @@ $MI = "$W\MimiOS"
 
 # ------------------------------------------------------------------ файлы
 Step 'files'
-New-Item -ItemType Directory -Force "$MI\sounds", "$W\Web\Screen" | Out-Null
+New-Item -ItemType Directory -Force "$MI\sounds", "$MI\conpty", "$W\Web\Screen" | Out-Null
+# консоль для Mimi Terminal: встроенная в Windows 10 не передаёт программам колесо мыши
+Copy-Item "$SRC\apps\mimi\assets\conpty\*" "$MI\conpty\" -Force
 Copy-Item "$SRC\apps\mimi\target\release\Mimi.exe" "$MI\Mimi.exe" -Force
 # первый вход (выбор программ и оформления из установщика) выполняет MimiSetup внутри системы
 Copy-Item "$SRC\installer\target\release\MimiSetup.exe" "$W\Setup\MimiOS\MimiSetup.exe" -Force

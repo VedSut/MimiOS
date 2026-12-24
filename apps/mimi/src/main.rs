@@ -9,6 +9,7 @@ mod util;
 mod widgets;
 mod admin;
 mod art;
+mod care;
 mod dialogs;
 mod files;
 mod monitor;
@@ -23,6 +24,7 @@ mod sounds;
 mod store;
 mod sys;
 mod term;
+mod wear;
 
 
 fn main() {
@@ -40,6 +42,8 @@ fn main() {
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }
         "--terminal" => term::run(&args[1..]),
+        "--virustotal" => sys::virustotal::run(&args[1..]),
+        "--care" => care::run(&args[1..]),
         "--store" => store::run(&args[1..]),
         "--update-run" => std::process::exit(sys::update::run_task()),
         "--restart-shell" => settings::restart_shell(),

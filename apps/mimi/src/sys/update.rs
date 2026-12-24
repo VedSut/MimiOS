@@ -119,10 +119,26 @@ pub fn shell_setup() -> i32 {
     create_task(SHELL_TASK, &xml)
 }
 
+/// есть ли у вошедшего права администратора, которые сейчас придержал контроль учётных записей
+fn can_raise() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeLimited, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut t: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 { return false; }
+        let (mut ty, mut n) = (0i32, 0u32);
+        let ok = GetTokenInformation(t, TokenElevationType, &mut ty as *mut i32 as _, 4, &mut n) != 0;
+        CloseHandle(t);
+        ok && ty == TokenElevationTypeLimited
+    }
+}
+
 /// true — оболочку уже подняла задача с высшими правами, этому процессу делать нечего
 pub fn shell_raise() -> bool {
     use windows_sys::Win32::System::Threading::OpenMutexW;
-    if is_admin() || !run_capture("schtasks.exe", &["/run", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) { return false; }
+    // у обычной учётной записи высших прав нет: задача подняла бы такую же оболочку, та — следующую, и так без конца
+    if is_admin() || !can_raise() || !run_capture("schtasks.exe", &["/run", "/tn", SHELL_TASK]).map(|r| r.0 == 0).unwrap_or(false) { return false; }
     // задача могла не сработать: без оболочки человека не оставляем
     for _ in 0..80 {
         std::thread::sleep(std::time::Duration::from_millis(100));

@@ -7,26 +7,26 @@ use crate::widgets::{icon, Ic};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MimiApp { Files, Settings, Monitor, Store, Terminal }
+pub enum MimiApp { Files, Settings, Monitor, Store, Terminal, Care }
 
 impl MimiApp {
     pub fn key(self) -> &'static str {
-        match self { MimiApp::Files => "mimi:files", MimiApp::Settings => "mimi:settings", MimiApp::Monitor => "mimi:monitor", MimiApp::Store => "mimi:store", MimiApp::Terminal => "mimi:terminal" }
+        match self { MimiApp::Files => "mimi:files", MimiApp::Settings => "mimi:settings", MimiApp::Monitor => "mimi:monitor", MimiApp::Store => "mimi:store", MimiApp::Terminal => "mimi:terminal", MimiApp::Care => "mimi:care" }
     }
     pub fn class(self) -> &'static str {
-        match self { MimiApp::Files => "MimiFiles", MimiApp::Settings => "MimiSettings", MimiApp::Monitor => "MimiMonitor", MimiApp::Store => "MimiStore", MimiApp::Terminal => "MimiTerminal" }
+        match self { MimiApp::Files => "MimiFiles", MimiApp::Settings => "MimiSettings", MimiApp::Monitor => "MimiMonitor", MimiApp::Store => "MimiStore", MimiApp::Terminal => "MimiTerminal", MimiApp::Care => "MimiCare" }
     }
     pub fn arg(self) -> &'static str {
-        match self { MimiApp::Files => "--files", MimiApp::Settings => "--settings", MimiApp::Monitor => "--monitor", MimiApp::Store => "--store", MimiApp::Terminal => "--terminal" }
+        match self { MimiApp::Files => "--files", MimiApp::Settings => "--settings", MimiApp::Monitor => "--monitor", MimiApp::Store => "--store", MimiApp::Terminal => "--terminal", MimiApp::Care => "--care" }
     }
     pub fn name(self) -> &'static str {
-        match self { MimiApp::Files => "Mimi Files", MimiApp::Settings => "Mimi Settings", MimiApp::Monitor => "Mimi Monitor", MimiApp::Store => "Mimi Store", MimiApp::Terminal => "Mimi Terminal" }
+        match self { MimiApp::Files => "Mimi Files", MimiApp::Settings => "Mimi Settings", MimiApp::Monitor => "Mimi Monitor", MimiApp::Store => "Mimi Store", MimiApp::Terminal => "Mimi Terminal", MimiApp::Care => "Mimi Care" }
     }
     pub fn from_class(c: &str) -> Option<MimiApp> {
-        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal].into_iter().find(|m| m.class() == c)
+        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal, MimiApp::Care].into_iter().find(|m| m.class() == c)
     }
     pub fn from_key(k: &str) -> Option<MimiApp> {
-        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal].into_iter().find(|m| m.key() == k)
+        [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal, MimiApp::Care].into_iter().find(|m| m.key() == k)
     }
 }
 
@@ -55,13 +55,14 @@ fn sys32(n: &str) -> String { windir().join("System32").join(n).to_string_lossy(
 
 fn builtins() -> Vec<App> {
     let mut v = Vec::new();
-    for m in [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal] {
+    for m in [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal, MimiApp::Care] {
         let kw = match m {
             MimiApp::Files => "файлы проводник explorer папки files менеджер",
             MimiApp::Settings => "параметры настройки settings панель управления",
             MimiApp::Monitor => "диспетчер задач процессы task manager монитор",
             MimiApp::Store => "магазин store программы установить скачать браузер игры",
             MimiApp::Terminal => "терминал консоль командная строка powershell cmd wt",
+            MimiApp::Care => "забота уровень наряды неделя телефон место диск тормозит care",
         };
         v.push(App { name: m.name().into(), key: m.key().into(), launch: Launch::Mimi(m), icon: IconSrc::Mimi(m), kw: kw.into(), system: false, has_args: false });
     }
@@ -222,6 +223,7 @@ pub fn mimi_tile(c: &mut Canvas, m: MimiApp, x: f32, y: f32, s: f32) {
         MimiApp::Monitor => (Rgba::rgb(203, 70, 115), Ic::Task, Rgba::rgb(255, 255, 255)),
         MimiApp::Store => (Rgba::rgb(240, 184, 96), Ic::Download, Rgba::rgb(74, 47, 40)),
         MimiApp::Terminal => (Rgba::rgb(150, 208, 186), Ic::Terminal, Rgba::rgb(74, 47, 40)),
+        MimiApp::Care => (Rgba::rgb(186, 160, 226), Ic::Heart, Rgba::rgb(74, 47, 40)),
     };
     c.rrect(x + s * 0.06, y + s * 0.06, s * 0.88, s * 0.88, s * 0.26, bg);
     let is = s * 0.52;

@@ -882,7 +882,7 @@ impl App {
                 if p.failed.is_empty() && self.done_at.map(|t| t.elapsed().as_secs() >= 15).unwrap_or(false) { self.reboot(); }
             }
             Screen::PostDone => {
-                if self.done_at.map(|t| t.elapsed().as_secs() >= 25).unwrap_or(false) { self.quit = true; }
+                if p.failed.is_empty() && self.done_at.map(|t| t.elapsed().as_secs() >= 25).unwrap_or(false) { self.quit = true; }
             }
             _ => {}
         }
@@ -1635,19 +1635,23 @@ impl App {
     fn draw_done(&mut self, c: &mut Canvas, y0: f32) {
         let left = self.done_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let y = CY1 - 86.0;
-        if self.screen == Screen::Done {
-            let failed = self.prog.lock().unwrap().failed.clone();
-            let label = if failed.is_empty() { format!("Перезагрузить сейчас ({})", 15u64.saturating_sub(left)) } else { "Перезагрузить".to_string() };
-            if !failed.is_empty() {
-                let f = self.fonts;
-                let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
-                c.rrect(x, y0, w, 150.0, 16.0, DANGER_CHIP);
-                c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, "Эти драйверы не установились, их нужно поставить заново:");
-                let lines = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0);
-                for (i, l) in lines.iter().take(5).enumerate() {
-                    c.text(&f.medium, 14.0, x + 20.0, y0 + 54.0 + i as f32 * 19.0, Rgba::rgb(120, 30, 50), l);
-                }
+        let failed = self.prog.lock().unwrap().failed.clone();
+        if !failed.is_empty() {
+            let f = self.fonts;
+            let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
+            c.rrect(x, y0, w, 150.0, 16.0, DANGER_CHIP);
+            c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, "Эти драйверы не установились, их нужно поставить заново:");
+            let mut lines = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0);
+            // при первом входе файлы остаются на диске: говорим, где их взять
+            let room = if self.screen == Screen::PostDone { 4 } else { 5 };
+            lines.truncate(room);
+            if self.screen == Screen::PostDone { lines.push("Файлы: C:\\Windows\\Setup\\MimiOS\\drivers".into()); }
+            for (i, l) in lines.iter().enumerate() {
+                c.text(&f.medium, 14.0, x + 20.0, y0 + 54.0 + i as f32 * 19.0, Rgba::rgb(120, 30, 50), l);
             }
+        }
+        if self.screen == Screen::Done {
+            let label = if failed.is_empty() { format!("Перезагрузить сейчас ({})", 15u64.saturating_sub(left)) } else { "Перезагрузить".to_string() };
             self.button(c, CX0 + 48.0, y, &label, true, Act::Reboot);
         } else {
             self.button(c, CX0 + 48.0, y, "Поехали!", true, Act::Close);

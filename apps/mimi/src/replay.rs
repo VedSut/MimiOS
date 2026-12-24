@@ -68,15 +68,23 @@ fn window() -> windows_sys::Win32::Foundation::HWND { unsafe { wm::FindWindowW(w
 
 /// привести запись в соответствие с настройками
 pub fn sync() {
-    let h = window();
     let want = flag("Replay", false);
-    if !h.is_null() {
+    let sign = cfg().sign();
+    let mut kept = false;
+    let mut all = Vec::new();
+    let mut h = std::ptr::null_mut();
+    loop {
+        h = unsafe { wm::FindWindowExW(std::ptr::null_mut(), h, wide(CLASS).as_ptr(), std::ptr::null()) };
+        if h.is_null() || all.len() > 50 { break; }
+        all.push(h);
+    }
+    for h in all {
         let mut b = [0u16; 1024];
         let n = unsafe { wm::GetWindowTextW(h, b.as_mut_ptr(), 1024) };
-        if want && String::from_utf16_lossy(&b[..n.max(0) as usize]) == cfg().sign() { return; }
+        if want && !kept && String::from_utf16_lossy(&b[..n.max(0) as usize]) == sign { kept = true; continue; }
         unsafe { wm::PostMessageW(h, wm::WM_CLOSE, 0, 0); }
     }
-    if want { spawn_mimi(&["--replay"]); }
+    if want && !kept { spawn_mimi(&["--replay"]); }
 }
 
 pub fn state() -> State {
@@ -218,11 +226,17 @@ unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg: u32
 }
 
 pub fn run() {
-    let cfg = cfg();
+    // пишет только один процесс; прежний перед уходом может дописывать файл
+    unsafe {
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let m = CreateMutexW(std::ptr::null(), 0, wide(r"Local\MimiOS.Replay").as_ptr());
+        if !m.is_null() && WaitForSingleObject(m, 30_000) == windows_sys::Win32::Foundation::WAIT_TIMEOUT { return; }
+    }
+    if !flag("Replay", false) { return; }
     // прежняя запись закрывается по просьбе оболочки
     let t = Instant::now();
     while !window().is_null() { if t.elapsed() > Duration::from_secs(4) { return; } std::thread::sleep(Duration::from_millis(50)); }
-    unsafe {
+    let cfg = unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         windows_sys::Win32::Media::timeBeginPeriod(1);
@@ -232,8 +246,13 @@ pub fn run() {
         wc.lpfnWndProc = Some(proc);
         wc.lpszClassName = class.as_ptr();
         wm::RegisterClassW(&wc);
-        wm::CreateWindowExW(wm::WS_EX_TOOLWINDOW, class.as_ptr(), wide(&cfg.sign()).as_ptr(), wm::WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
-    }
+        let h = wm::CreateWindowExW(wm::WS_EX_TOOLWINDOW, class.as_ptr(), wide("").as_ptr(), wm::WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+        // настройки читаем, когда окно уже есть: всё, что поменяют позже, sync пришлёт через него
+        if !flag("Replay", false) { return; }
+        let cfg = cfg();
+        wm::SetWindowTextW(h, wide(&cfg.sign()).as_ptr());
+        cfg
+    };
     let tmp = PathBuf::from(env("LOCALAPPDATA")).join("MimiOS").join("replay");
     let s = Arc::new(Shared {
         clock: Mutex::default(), store: Mutex::new(Store::new(tmp, cfg.secs)), kind: Mutex::new(None),
@@ -322,11 +341,11 @@ fn video(s: &Shared) {
     }
 }
 
-/// на переднем плане игра: окно занимает весь экран и это не рабочий стол
+/// на переднем плане игра: окно занимает весь экран, и это не рабочий стол и не развёрнутая программа
 fn game_in_front() -> bool {
     unsafe {
         let h = wm::GetForegroundWindow();
-        if h.is_null() || matches!(crate::shell::wins::class_name(h as isize).as_str(), "Progman" | "WorkerW") { return false; }
+        if h.is_null() || matches!(crate::shell::wins::class_name(h as isize).as_str(), "Progman" | "WorkerW") || crate::shell::dock::plain_max(h) { return false; }
         let mut r = std::mem::zeroed();
         wm::GetWindowRect(h, &mut r);
         let m = primary_monitor();
@@ -445,6 +464,26 @@ impl Scaler {
     }
 }
 
+/// поворачивает кадр так, как его видит человек
+struct Turner { sc: Scaler, from: ID3D11VideoProcessorInputView, to: ID3D11VideoProcessorOutputView }
+
+impl Turner {
+    unsafe fn new(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, (a, aw, ah): (&ID3D11Texture2D, u32, u32), (b, bw, bh): (&ID3D11Texture2D, u32, u32), turn: DXGI_MODE_ROTATION, fps: u32) -> Result<Option<Self>> {
+        let r = match turn {
+            DXGI_MODE_ROTATION_ROTATE90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            DXGI_MODE_ROTATION_ROTATE180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            DXGI_MODE_ROTATION_ROTATE270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+            _ => return Ok(None),
+        };
+        let sc = Scaler::new(dev, ctx, (aw, ah), (bw, bh), fps)?;
+        // цвета не меняются: полный диапазон RGB и на входе, и на выходе
+        sc.vc.VideoProcessorSetOutputColorSpace(&sc.vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+        sc.vc.VideoProcessorSetStreamRotation(&sc.vp, 0, true, r);
+        Ok(Some(Turner { from: sc.input(a)?, to: sc.output(b)?, sc }))
+    }
+    unsafe fn run(&self) -> Result<()> { self.sc.run(&self.from, &self.to) }
+}
+
 /// видна ли стрелка на записываемом экране и где
 unsafe fn cursor(org: &WRECT) -> Option<(wm::HCURSOR, i32, i32)> {
     let mut ci: wm::CURSORINFO = std::mem::zeroed();
@@ -461,8 +500,11 @@ unsafe fn cursor(org: &WRECT) -> Option<(wm::HCURSOR, i32, i32)> {
 unsafe fn session(s: &Shared) -> Result<()> {
     let c = &s.cfg;
     let (adapter, out) = screen()?;
-    let org = out.GetDesc()?.DesktopCoordinates;
+    let od = out.GetDesc()?;
+    let (org, turn) = (od.DesktopCoordinates, od.Rotation);
     let (sw, sh) = ((org.right - org.left) as u32, (org.bottom - org.top) as u32);
+    // повёрнутый экран приходит в исходном положении панели
+    let (rw, rh) = if matches!(turn, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270) { (sh, sw) } else { (sw, sh) };
     let (mut dev, mut ctx) = (None, None);
     D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
     let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
@@ -473,10 +515,11 @@ unsafe fn session(s: &Shared) -> Result<()> {
 
     let h = (if c.height == 0 { sh } else { c.height.min(sh) }) & !1;
     let w = (sw as u64 * h as u64 / sh as u64) as u32 & !1;
-    let bgra = |misc| texture(&dev, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0, misc);
-    let (desk, comp) = (bgra(0)?, bgra(D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0)?);
+    let bgra = |w, h, misc| texture(&dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0, misc);
+    let (desk, comp) = (bgra(rw, rh, 0)?, bgra(sw, sh, D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0)?);
+    let rot = Turner::new(&dev, &ctx, (&desk, rw, rh), (&comp, sw, sh), turn, c.fps)?;
     let sc = Scaler::new(&dev, &ctx, (sw, sh), (w, h), c.fps)?;
-    let (desk_in, comp_in) = (sc.input(&desk)?, sc.input(&comp)?);
+    let (desk_in, comp_in) = (if rot.is_none() { Some(sc.input(&desk)?) } else { None }, sc.input(&comp)?);
     let mut pool = Vec::new();
     for _ in 0..16 { let t = texture(&dev, w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0, 0)?; let v = sc.output(&t)?; pool.push((t, v)); }
 
@@ -529,7 +572,7 @@ unsafe fn session(s: &Shared) -> Result<()> {
                         let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
                         let mut td = D3D11_TEXTURE2D_DESC::default();
                         tex.GetDesc(&mut td);
-                        if td.Width != sw || td.Height != sh { return Ok(false); }
+                        if td.Width != rw || td.Height != rh { return Ok(false); }
                         if fi.LastPresentTime != 0 || !have { ctx.CopyResource(&desk, &tex); have = true; }
                         Ok(true)
                     })();
@@ -541,8 +584,9 @@ unsafe fn session(s: &Shared) -> Result<()> {
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     dup = None;
                     let (_, o) = screen()?;
-                    let r = o.GetDesc()?.DesktopCoordinates;
-                    if (r.right - r.left) as u32 != sw || (r.bottom - r.top) as u32 != sh { return Ok(()); }
+                    let d = o.GetDesc()?;
+                    let r = d.DesktopCoordinates;
+                    if d.Rotation != turn || (r.right - r.left) as u32 != sw || (r.bottom - r.top) as u32 != sh { return Ok(()); }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -552,9 +596,10 @@ unsafe fn session(s: &Shared) -> Result<()> {
         if !have || needs <= 0 || t <= last_t { continue; }
         let (tex, view) = &pool[slot];
         slot = (slot + 1) % pool.len();
-        match cursor(&org) {
-            Some((cur, x, y)) => {
-                ctx.CopyResource(&comp, &desk);
+        if let Some(t) = &rot { t.run()?; }
+        match (cursor(&org), &desk_in) {
+            (Some((cur, x, y)), _) => {
+                if rot.is_none() { ctx.CopyResource(&comp, &desk); }
                 let surf: IDXGISurface1 = comp.cast()?;
                 if let Ok(dc) = surf.GetDC(false) {
                     wm::DrawIconEx(dc.0 as _, x, y, cur, 0, 0, 0, std::ptr::null_mut(), wm::DI_NORMAL);
@@ -562,7 +607,8 @@ unsafe fn session(s: &Shared) -> Result<()> {
                 }
                 sc.run(&comp_in, view)?;
             }
-            None => sc.run(&desk_in, view)?,
+            (None, Some(d)) => sc.run(d, view)?,
+            (None, None) => sc.run(&comp_in, view)?,
         }
         let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
         let len = buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
@@ -750,5 +796,39 @@ mod tests {
     fn names() {
         assert_eq!(clean("Game: The <Best>?"), "Game The Best");
         assert_eq!(clean("..."), "Рабочий стол");
+    }
+
+    /// нужна видеокарта: угол, который у панели слева сверху, у повёрнутого экрана оказывается там, где его видит человек
+    #[test]
+    #[ignore]
+    fn turns_the_picture() {
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            let bind = D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0;
+            let (w, h) = (256u32, 128u32);
+            let px: Vec<u32> = (0..w * h).map(|i| if i % w < 64 && i / w < 64 { 0xFFFF_0000 } else { 0xFF00_00FF }).collect();
+            for (turn, bw, bh, x, y) in [(DXGI_MODE_ROTATION_ROTATE90, h, w, h - 20, 20), (DXGI_MODE_ROTATION_ROTATE180, w, h, w - 20, h - 20), (DXGI_MODE_ROTATION_ROTATE270, h, w, 20, w - 20)] {
+                let a = texture(&dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, 0).unwrap();
+                ctx.UpdateSubresource(&a, 0, None, px.as_ptr() as _, w * 4, 0);
+                let b = texture(&dev, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0).unwrap();
+                Turner::new(&dev, &ctx, (&a, w, h), (&b, bw, bh), turn, 60).unwrap().unwrap().run().unwrap();
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                b.GetDesc(&mut d);
+                (d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+                let mut c = None;
+                dev.CreateTexture2D(&d, None, Some(&mut c)).unwrap();
+                let c = c.unwrap();
+                ctx.CopyResource(&c, &b);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&c, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                let at = |x: u32, y: u32| { let p = *((m.pData as *const u8).add((y * m.RowPitch + x * 4) as usize) as *const u32); (p >> 16 & 255, p & 255) };
+                let red = |p: (u32, u32)| p.0 > 200 && p.1 < 60;
+                assert!(red(at(x, y)), "{turn:?}: {:?}", at(x, y));
+                assert_eq!([(20, 20), (bw - 20, 20), (20, bh - 20), (bw - 20, bh - 20)].iter().filter(|p| red(at(p.0, p.1))).count(), 1);
+                ctx.Unmap(&c, 0);
+            }
+        }
     }
 }

@@ -53,6 +53,8 @@ const INDEX: &[Entry] = &[
     (Page::Privacy, "Камера", "Доступ приложений", "веб-камера webcam доступ"),
     (Page::Privacy, "Микрофон", "Доступ приложений", "микрофон доступ запись"),
     (Page::Privacy, "Местоположение", "Доступ приложений", "геолокация gps где"),
+    (Page::Guard, "Проверка на VirusTotal", "Новые файлы загружаются сами", "virustotal вирустотал ключ api проверить файл"),
+    (Page::Guard, "Mimi Guard", "Защита паролей и автозапуска", "защита вирус стилер rat антивирус пароли троян"),
     (Page::Mimi, "Mimi на рабочем столе", "Гуляет, сидит на доке, засыпает", "питомец pet собачка"),
     (Page::Mimi, "Размер", "Маленькая, обычная, большая", "размер питомец"),
     (Page::Mimi, "Как часто болтает", "Реплики без повода", "реплики болтовня тишина"),
@@ -87,7 +89,7 @@ fn page_pose(pg: Page) -> art::Pose {
     match pg {
         Page::Look | Page::Sound | Page::Games | Page::Mimi => art::Pose::Happy,
         Page::Display | Page::Startup | Page::Input => art::Pose::Hello,
-        Page::Network | Page::Apps | Page::System | Page::Drivers => art::Pose::Work,
+        Page::Network | Page::Guard | Page::Apps | Page::System | Page::Drivers => art::Pose::Work,
         Page::Power | Page::Time => art::Pose::Sit,
         Page::Features | Page::Privacy | Page::Advanced => art::Pose::Oops,
     }
