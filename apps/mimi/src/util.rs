@@ -747,7 +747,11 @@ pub fn dlog(s: &str) {
 }
 
 /// положить текст в буфер обмена
-pub fn set_clipboard(s: &str) -> bool {
+pub fn set_clipboard(s: &str) -> bool { set_clipboard_then(s, || ()) }
+
+/// then выполняется, пока буфер ещё открыт нами и другие его тронуть не могут.
+/// EmptyClipboard ждёт ответа от прежнего владельца: если он не отвечает, вызов повиснет
+pub fn set_clipboard_then(s: &str, then: impl FnOnce()) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
     let w = wide(s);
@@ -764,6 +768,7 @@ pub fn set_clipboard(s: &str) -> bool {
                 ok = !SetClipboardData(13, h as _).is_null(); // CF_UNICODETEXT
             }
         }
+        then();
         CloseClipboard();
         ok
     }

@@ -18,7 +18,7 @@ impl Data {
 
 impl Settings {
     pub(super) fn page_guard(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
-        y += self.title(ui, x, y, w, "Защита", "Mimi Guard останавливает незнакомые программы, которые лезут к паролям или в автозапуск, и спрашивает, что с ними делать.");
+        y += self.title(ui, x, y, w, "Защита", "Mimi Guard останавливает незнакомые программы, которые лезут к паролям и в автозапуск, портят документы или подменяют адрес кошелька, и спрашивает, что с ними делать.");
         let d = self.guard.clone();
 
         group(ui, x, y, w, ROW);

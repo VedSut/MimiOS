@@ -88,17 +88,18 @@ impl View for Ask {
             ty += 21.0;
         }
         ty += 6.0;
-        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, match &c.why { Why::Start { place: Place::Extension, now, .. } => now, _ => &c.exe });
+        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, match &c.why { Why::Start { place: Place::Extension, now, .. } => now, _ if c.nameless() => "Windows не говорит, какая именно.", _ => &c.exe });
         ty += 19.0;
-        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, if matches!(c.why, Why::Start { place: Place::Extension, .. }) { "Если компьютер не рабочий и расширение тебе незнакомо, отмени." } else if c.hollow() { "Это настоящая программа Windows, но внутри неё, похоже, работает чужой код." } else if c.shared() { "Эта программа Windows выполняет чужие команды: дело в том, кто её запустил." } else { "Издатель неизвестен: у программы нет подписи." });
+        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, if matches!(c.why, Why::Start { place: Place::Extension, .. }) { "Если компьютер не рабочий и расширение тебе незнакомо, отмени." } else if c.nameless() { "Закрой незнакомые программы и проверь компьютер антивирусом." } else if matches!(c.why, Why::Swap { .. }) && !c.can_jail() { "Проверь, что это за программа и чем она занята." } else if c.hollow() { "Это настоящая программа Windows, но внутри неё, похоже, работает чужой код." } else if c.shared() { "Эта программа Windows выполняет чужие команды: дело в том, кто её запустил." } else { "Издатель неизвестен: у программы нет подписи." });
         let by = y + h - 62.0;
         if self.busy { ui.c.text(F::Semi, 14.5, x + 24.0, by + 25.0, p.muted, "Выполняю…"); return; }
         // окно всплывает само: щелчок, который предназначался игре, решением не считаем
         let ready = ui.now - self.born > 0.7;
-        let mut list = vec![(if c.can_jail() { "В карантин" } else if c.shared() && c.frozen.is_empty() { "Понятно" } else { "Остановить" }, if c.can_jail() { Verdict::Jail } else { Verdict::Kill }, Btn::Primary)];
+        let mut list = vec![(if c.can_jail() { "В карантин" } else if (c.shared() || c.nameless()) && c.frozen.is_empty() { "Понятно" } else { "Остановить" }, if c.can_jail() { Verdict::Jail } else { Verdict::Kill }, Btn::Primary)];
         if c.autostart() { list.push(("Без автозапуска", Verdict::Undo, Btn::Soft)); } else if c.can_jail() { list.push(("Остановить", Verdict::Kill, Btn::Soft)); }
         if c.only_entry() { list = vec![("Отменить", Verdict::Undo, Btn::Primary)]; }
-        list.push(("Разрешить", Verdict::Allow, Btn::Outline));
+        // неизвестно кого разрешить нельзя
+        if !c.nameless() || c.autostart() { list.push(("Разрешить", Verdict::Allow, Btn::Outline)); }
         let bw = (W - 48.0 - 10.0 * (list.len() - 1) as f32) / list.len() as f32;
         for (i, (t, v, b)) in list.into_iter().enumerate() {
             if button(ui, x + 24.0 + i as f32 * (bw + 10.0), by, bw, 40.0, t, b) && ready {
@@ -130,7 +131,10 @@ mod tests {
         c.frozen.clear();
         let mut d = one(Why::Loot(Loot::Wallet), r"C:\Windows\System32\notepad.exe");
         d.frozen.clear();
-        for (n, v) in [("ask1", vec![a.clone(), b.clone()]), ("ask2", vec![b]), ("ask3", vec![c]), ("ask4", vec![d])] {
+        let e = one(Why::Swap { safe: true }, r"C:\Users\Mimi\AppData\Roaming\update\helper.exe");
+        let mut f = one(Why::Swap { safe: false }, "Неизвестная программа");
+        f.frozen.clear();
+        for (n, v) in [("ask5", vec![e]), ("ask6", vec![f]), ("ask1", vec![a.clone(), b.clone()]), ("ask2", vec![b]), ("ask3", vec![c]), ("ask4", vec![d])] {
             let h = height(&v[0]);
             host::snapshot(&mut Ask { cases: v, busy: false, born: 0.0 }, W + PAD * 2.0, h + PAD * 2.0, 1.5, &format!("{dir}/{n}.png"), true, None);
         }

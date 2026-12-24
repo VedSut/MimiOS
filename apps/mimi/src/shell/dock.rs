@@ -680,7 +680,7 @@ impl View for Dock {
             hook::MSG_EMOJI => { host::later(super::emoji::toggle); Some(0) }
             hook::MSG_SNIP => { host::later(super::snip::start); Some(0) }
             hook::MSG_DESKMENU => { let (x, y) = (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32); host::later(move || super::deskmenu::open(x, y)); Some(0) }
-            0x031D => { host::later(super::clip::on_update); Some(0) } // WM_CLIPBOARDUPDATE
+            0x031D => { crate::sys::guard::on_clip(); host::later(super::clip::on_update); Some(0) } // WM_CLIPBOARDUPDATE
             WM_DROPFILES => { host::later(move || super::drag::dropped(wp)); Some(0) }
             WM_COPYDATA => { if super::notify::from_copydata(lp) || super::from_cmd_copydata(lp) { Some(1) } else { None } }
             m if m == super::APPBAR_MSG => {

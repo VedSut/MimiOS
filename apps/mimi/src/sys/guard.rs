@@ -26,7 +26,7 @@ const NAME: &str = "MimiGuard";
 // ------------------------------------------------------------------ что считается чужим
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Loot { Decoy, Browser, Discord, Telegram, Steam, Wallet, Chat, Game, Server, Vpn, Vault }
+pub enum Loot { Decoy, Browser, Discord, Telegram, Steam, Wallet, Chat, Game, Server, Vpn, Vault, Bait }
 
 impl Loot {
     pub fn what(self) -> &'static str {
@@ -42,6 +42,7 @@ impl Loot {
             Loot::Server => "открывает сохранённые пароли от серверов",
             Loot::Vpn => "открывает настройки и ключи VPN",
             Loot::Vault => "открывает хранилище менеджера паролей",
+            Loot::Bait => "портит файлы в твоих документах. Так работают вирусы-шифровальщики",
         }
     }
 }
@@ -77,6 +78,7 @@ pub fn loot(path: &str) -> Option<Loot> {
     let p = path.to_lowercase();
     let name = p.rsplit('\\').next().unwrap_or("");
     if DECOYS.iter().any(|d| p.contains(&format!(r"\appdata\local\{}\", d.to_lowercase()))) && BAIT.iter().any(|b| p.ends_with(&format!(r"\{}", b.to_lowercase()))) { return Some(Loot::Decoy); }
+    if CANARIES.iter().any(|c| name == c.to_lowercase()) { return Some(Loot::Bait); }
     let roam = p.contains(r"\appdata\");
     if roam {
         let chromium = matches!(name, "login data" | "login data for account" | "cookies" | "web data" | "local state" | "ya passman data" | "ya credit cards");
@@ -93,6 +95,176 @@ pub fn loot(path: &str) -> Option<Loot> {
     if p.contains(r"\tdata\") && (session || matches!(name, "key_data" | "key_datas" | "key_data0" | "key_data1")) { return Some(Loot::Telegram); }
     if p.contains(r"\steam\") && (p.ends_with(r"\config\config.vdf") || name.starts_with("ssfn")) { return Some(Loot::Steam); }
     None
+}
+
+// ------------------------------------------------------------------ шифровальщики
+
+/// скрытые файлы в личных папках: человеку они не нужны, а шифровальщик портит всё подряд. «!» ставит их первыми по алфавиту
+const CANARIES: [&str; 3] = ["!Mimi Guard.docx", "!Mimi Guard.xlsx", "!Mimi Guard.jpg"];
+
+fn canary_paths() -> Vec<PathBuf> {
+    #[cfg(test)]
+    let v = vec![std::env::temp_dir().join("mimi_guard_docs")];
+    #[cfg(not(test))]
+    let v = { let f = user_dirs(); vec![f.documents, f.desktop, f.pictures] };
+    v.into_iter().flat_map(|d| CANARIES.map(|c| d.join(c))).collect()
+}
+fn canary_body() -> Vec<u8> { "Приманка Mimi Guard: если этот файл изменится, Mimi остановит программу, которая это сделала. Исчезнет, если выключить Guard.\r\n".bytes().cycle().take(4096).collect() }
+
+/// вернуть приманки на место или убрать их
+fn canaries(on: bool) {
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    let body = canary_body();
+    for p in canary_paths() {
+        let now = std::fs::read(&p).ok();
+        if on && now.as_ref() == Some(&body) || !on && now.is_none() { continue; }
+        let _ = std::fs::remove_file(&p);
+        if on && std::fs::write(&p, &body).is_ok() { unsafe { SetFileAttributesW(wide(&p.to_string_lossy()).as_ptr(), FILE_ATTRIBUTE_HIDDEN); } }
+    }
+}
+
+/// испорчена ли хоть одна. Занятая файлом программа ещё пишет: ответа пока нет
+fn spoiled() -> bool {
+    let body = canary_body();
+    canary_paths().iter().any(|p| match std::fs::read(p) { Ok(b) => b != body, Err(e) => e.kind() == std::io::ErrorKind::NotFound && p.parent().is_some_and(Path::exists) })
+}
+
+// ------------------------------------------------------------------ подмена кошелька
+
+/// какой монеты адрес. Нужен только для сравнения двух подряд, поэтому контрольная сумма не проверяется
+fn coin(t: &str) -> Option<&'static str> {
+    let n = t.len();
+    if !(25..=110).contains(&n) || !t.is_ascii() { return None; }
+    let low = t.to_ascii_lowercase();
+    let word = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric());
+    if let Some(h) = low.strip_prefix("0x") { return (h.len() == 40 && h.bytes().all(|c| c.is_ascii_hexdigit())).then_some("ETH"); }
+    if let Some(h) = low.strip_prefix("bitcoincash:") { return word(h).then_some("BCH"); }
+    if low.starts_with("bc1") && n <= 62 && word(t) { return Some("BTC"); }
+    if low.starts_with("ltc1") && n <= 63 && word(t) { return Some("LTC"); }
+    if n == 48 && (t.starts_with("UQ") || t.starts_with("EQ")) && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { return Some("TON"); }
+    if !t.bytes().all(|c| c.is_ascii_alphanumeric() && !matches!(c, b'0' | b'O' | b'I' | b'l')) { return None; }
+    Some(match (t.as_bytes()[0], n) {
+        (b'1' | b'3', 26..=35) => "BTC",
+        (b'L' | b'M', 33..=34) => "LTC",
+        (b'D', 34) => "DOGE",
+        (b'T', 34) => "TRX",
+        (b'r', 25..=35) => "XRP",
+        (b'4' | b'8', 95 | 106) => "XMR",
+        (_, 43 | 44) => "SOL",
+        _ => return None,
+    })
+}
+
+/// front — чьё окно было впереди; 0 — ничьё или невидимое: за таким прячутся
+struct Copied { text: String, at: std::time::Instant, owner: u32, front: u32 }
+/// последний скопированный адрес; живёт только в памяти, в журнал и реестр не попадает
+static COPIED: Mutex<Option<Copied>> = Mutex::new(None);
+/// адрес, который вернул сам Guard
+static GIVEN: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Swap { Quick, Hidden }
+/// Quick: человек не успеет скопировать второй адрес той же монеты в другой программе за полторы секунды.
+/// Hidden: адрес положила программа, которой нет на переднем плане. Быстрый вирус успевает раньше, чем мы прочтём настоящий,
+/// поэтому прежний адрес тут не нужен и возвращать его нельзя: он мог быть скопирован давно и для другого перевода.
+/// У знакомых программ так бывает, поэтому важно, чья она
+fn swapped(was: Option<&Copied>, now: &Copied) -> Option<Swap> {
+    if coin(&now.text).is_none() { return None; }
+    if let Some(was) = was {
+        if was.text == now.text || now.owner != 0 && now.owner == was.owner { return None; }
+        if coin(&was.text) == coin(&now.text) && now.at.duration_since(was.at).as_millis() < 1500 { return Some(Swap::Quick); }
+    }
+    (now.owner != 0 && now.owner != now.front).then_some(Swap::Hidden)
+}
+
+/// буфер обмена изменился (зовёт док)
+pub fn on_clip() {
+    static READER: OnceLock<Mutex<Sender<(std::time::Instant, u32, u32)>>> = OnceLock::new();
+    if !RUNNING.load(Ordering::Relaxed) { return; }
+    let at = std::time::Instant::now();
+    let (mut owner, mut front) = (0, 0);
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let h = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
+        if !h.is_null() { GetWindowThreadProcessId(h, &mut owner); }
+        let f = GetForegroundWindow();
+        if !f.is_null() && IsWindowVisible(f) != 0 && IsIconic(f) == 0 { GetWindowThreadProcessId(f, &mut front); }
+    }
+    // текст Windows иногда просит у самой программы, и та отвечает не сразу: док ждать не должен
+    let tx = READER.get_or_init(|| {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || { urgent(); while let Ok((at, owner, front)) = rx.recv() { on_copied(at, owner, front); } });
+        Mutex::new(tx)
+    });
+    if let Ok(t) = tx.lock() { let _ = t.send((at, owner, front)); }
+}
+
+fn on_copied(at: std::time::Instant, owner: u32, front: u32) {
+    let text = clipboard_text().unwrap_or_default().trim().to_string();
+    let Ok(mut g) = COPIED.lock() else { return };
+    if coin(&text).is_none() { *g = None; return; }
+    let now = Copied { text, at, owner, front };
+    let mine = owner == std::process::id() || GIVEN.lock().map(|x| *x == now.text).unwrap_or(false);
+    let how = if mine { None } else { swapped(g.as_ref(), &now) };
+    let was = g.replace(now).map(|w| w.text).unwrap_or_default();
+    drop(g);
+    let Some(how) = how else { return };
+    let gen = GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || { urgent(); on_swap(gen, owner, front, was, how); });
+}
+
+/// команду запустили из окна, в котором человек сейчас работает (терминал, редактор). Рабочий стол и Mimi не в счёт: через них запускают всё
+fn from_front(owner: u32, front: u32) -> bool {
+    let v = all();
+    let Some(f) = v.iter().find(|p| p.0 == front) else { return false };
+    if front == std::process::id() || f.2.to_lowercase().ends_with(r"\explorer.exe") { return false; }
+    let mut id = owner;
+    for _ in 0..8 {
+        let Some(p) = v.iter().find(|p| p.0 == id) else { return false };
+        if p.1 == front { return true; }
+        id = p.1;
+    }
+    false
+}
+
+/// owner = 0: буфер заполнили без окна, и чья это программа, Windows не говорит
+fn on_swap(gen: u64, owner: u32, front: u32, was: String, how: Swap) {
+    if !live(gen) { return; }
+    let back = how == Swap::Quick;
+    let exe = if owner == 0 { None } else { super::procs::exe_path(owner) };
+    let mut fr = Vec::new();
+    if let (Some(exe), Some(p)) = (&exe, pid(owner)) {
+        if !back && (trusted(exe) || from_front(owner, front)) { return; }
+        // человек уже разрешил эту программу
+        if !hands(exe) && !look(exe).0 && trusted(exe) { return; }
+        if !trusted(exe) && may_freeze(owner, exe) {
+            let was = if back { was } else { String::new() };
+            if back { if let Ok(mut g) = GIVEN.lock() { *g = was.clone(); } }
+            // сначала вернуть адрес (или очистить буфер), потом остановить: замороженный владелец буфера запер бы его для всех.
+            // Останавливаем, пока буфер держим мы, чтобы программа не успела подменить адрес снова
+            let stop = { let exe = exe.clone(); move || { let mut v = hold(vec![p]); if !v.is_empty() { v.extend(hold(family(Some(owner), &exe).into_iter().filter(|q| *q != p).collect())); } v } };
+            // дать ей дописать в буфер: многие делают это в два приёма, и мы ждали бы друг друга
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let late = std::sync::Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            let (s2, l2, w2) = (stop.clone(), late.clone(), was.clone());
+            std::thread::spawn(move || { urgent(); set_clipboard_then(&w2, || { if !l2.swap(true, Ordering::SeqCst) { let _ = tx.send(s2()); } }); });
+            // пока ждём, буфер держим мы, и чужой адрес никто не вставит. Программа не отвечает: останавливаем и так, адрес вернётся, когда её закроют
+            fr = rx.recv_timeout(std::time::Duration::from_millis(2500)).unwrap_or_else(|_| if late.swap(true, Ordering::SeqCst) { rx.recv().unwrap_or_default() } else { stop() });
+        }
+    }
+    // остановленная программа адрес больше не тронет. Остальные подменят снова, поэтому буфер лучше очистить
+    let safe = back && !fr.is_empty();
+    if fr.is_empty() { set_clipboard(""); }
+    let exe = exe.unwrap_or_else(|| UNKNOWN.into());
+    if !join(&exe, &fr, fr.is_empty()) { open_case(gen, exe, Why::Swap { safe }, fr); }
+}
+
+/// об этой программе уже спрашиваем: добавить к тому же вопросу
+fn join(exe: &str, fr: &[Pid], same: bool) -> bool {
+    let found = CASES.lock().map(|mut g| match g.iter_mut().find(|c| c.exe.eq_ignore_ascii_case(exe) && same) { Some(c) => { c.frozen.extend(fr); true } None => false }).unwrap_or(false);
+    if found { unhold(); }
+    found
 }
 
 // ------------------------------------------------------------------ кому верим
@@ -406,6 +578,7 @@ fn from_store(v: &str) -> bool {
     ["https://clients2.google.com/", "https://edge.microsoft.com/"].iter().any(|s| u.starts_with(s))
 }
 const EXTENSION: &str = "Расширение браузера";
+const UNKNOWN: &str = "Неизвестная программа";
 
 impl Place {
     fn key(self) -> Option<(windows_sys::Win32::System::Registry::HKEY, &'static str)> {
@@ -604,6 +777,8 @@ fn take(file: &str) -> std::io::Result<()> {
 }
 
 pub fn give_back(name: &str) -> Result<(), String> {
+    // без прав файл вернулся бы, а запись о нём осталась
+    if !is_admin() && !cfg!(test) { return Err("Не получилось: нужны права администратора".into()); }
     let mut v = jailed();
     let Some(i) = v.iter().position(|a| a.0 == name) else { return Err("Файла уже нет в карантине".into()) };
     let to = PathBuf::from(&v[i].1);
@@ -621,7 +796,7 @@ pub fn give_back(name: &str) -> Result<(), String> {
 // ------------------------------------------------------------------ случаи
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Why { Loot(Loot), Start { place: Place, name: String, was: Option<String>, now: String } }
+pub enum Why { Loot(Loot), Swap { safe: bool }, Start { place: Place, name: String, was: Option<String>, now: String } }
 
 #[derive(Clone, Debug)]
 pub struct Case { pub id: u64, pub exe: String, pub why: Why, pub frozen: Vec<Pid> }
@@ -631,14 +806,19 @@ pub enum Verdict { Allow, Undo, Kill, Jail }
 
 impl Case {
     pub fn name(&self) -> String { self.exe.rsplit('\\').next().unwrap_or("").to_string() }
-    pub fn text(&self) -> String { match &self.why { Why::Loot(l) => l.what().into(), Why::Start { place, .. } => place.what().into() } }
+    pub fn text(&self) -> String { match &self.why { Why::Loot(l) => l.what().into(),
+        Why::Swap { safe: true } => "подменяет адрес кошелька в буфере обмена. Mimi вернула твой адрес, но сверь его перед переводом".into(),
+        Why::Swap { safe: false } => "похоже, подменяет адрес кошелька в буфере обмена. Mimi очистила буфер: деньги пока не переводи".into(),
+        Why::Start { place, .. } => place.what().into() } }
     /// powershell.exe и подобные — часть Windows, их файл трогать нельзя
-    pub fn can_jail(&self) -> bool { 
+    pub fn can_jail(&self) -> bool {
         !self.shared() && Path::new(&self.exe).is_file() && straight(Path::new(&self.exe))
     }
     pub fn autostart(&self) -> bool { matches!(self.why, Why::Start { .. }) }
     /// общая программа вроде powershell.exe: виновата не она, а тот, кто её запустил
     pub fn shared(&self) -> bool { hands(&self.exe) || genuine(&self.exe) }
+    /// файла за вопросом нет: запись в реестре или программа, которую не удалось узнать
+    pub fn nameless(&self) -> bool { !self.exe.contains('\\') }
     /// настоящая программа Windows не из тех, что выполняют команды: внутри чужой код
     pub fn hollow(&self) -> bool { !hands(&self.exe) && genuine(&self.exe) }
     /// останавливать нечего: только сама запись
@@ -675,9 +855,25 @@ pub fn log_lines() -> Vec<(String, String)> { reg_multi(HKLM, REG, "Journal").it
 /// заморозить и сразу записать это: упадёт оболочка — новая разморозит. Лишняя разморозка безвредна
 fn hold(v: Vec<Pid>) -> Vec<Pid> {
     if v.is_empty() { return v; }
+    let_go(&v);
     if let Ok(mut h) = HOLD.lock() { h.extend(&v); }
     note_frozen();
     v.into_iter().filter(|p| freeze(*p)).collect()
+}
+/// программа, которую сейчас остановят, последней положила что-то в буфер обмена: забрать его себе, иначе никто не сможет копировать.
+/// Обычно это не так, и проверка ничего не стоит
+fn let_go(v: &[Pid]) {
+    let mut id = 0;
+    unsafe {
+        let h = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
+        if h.is_null() { return; }
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, &mut id);
+    }
+    if !v.iter().any(|p| p.id == id) { return; }
+    let (tx, rx) = channel();
+    std::thread::spawn(move || { let t = clipboard_text().unwrap_or_default(); set_clipboard(&t); let _ = tx.send(()); });
+    // дольше ждать нельзя: программа в это время работает
+    let _ = rx.recv_timeout(std::time::Duration::from_millis(150));
 }
 fn unhold() { if let Ok(mut h) = HOLD.lock() { h.clear(); } note_frozen(); }
 
@@ -718,7 +914,7 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
         let Some(i) = g.iter().position(|c| c.id == id) else { return Ok(()) };
         let c = g.remove(i);
         // решение о самой программе закрывает и остальные вопросы о ней
-        let same = |o: &Case| v != Verdict::Undo && !c.shared() && c.exe != EXTENSION && o.exe.eq_ignore_ascii_case(&c.exe);
+        let same = |o: &Case| v != Verdict::Undo && !c.shared() && !c.nameless() && o.exe.eq_ignore_ascii_case(&c.exe);
         let more: Vec<Case> = g.iter().filter(|o| same(o)).cloned().collect();
         g.retain(|o| !same(o));
         (c, more)
@@ -737,14 +933,14 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
     match v {
         Verdict::Allow => {
             // powershell и подобным навсегда не разрешаем: завтра та же программа выполнит чужую команду
-            if c.exe == EXTENSION {} else if !c.shared() { allow(&c.exe); } else if let Ok(mut g) = PASS.lock() { g.extend(&frozen); }
+            if c.nameless() {} else if !c.shared() { allow(&c.exe); } else if let Ok(mut g) = PASS.lock() { g.extend(&frozen); }
             frozen.iter().for_each(|p| thaw(*p));
         }
         Verdict::Undo => frozen.iter().for_each(|p| thaw(*p)),
         Verdict::Kill | Verdict::Jail => {
             // за время вопроса программу могли запустить ещё раз
             let mut all = frozen.clone();
-            if !c.shared() && c.exe != EXTENSION { all.extend(family(None, &c.exe)); all.extend(twins(&c.exe)); }
+            if !c.shared() && !c.nameless() { all.extend(family(None, &c.exe)); all.extend(twins(&c.exe)); }
             nobody = all.is_empty() && !c.autostart();
             // сначала остановить всех, потом завершать: иначе один сторож перезапустит другого
             all.iter().filter(|p| !frozen.contains(p)).for_each(|p| { freeze(*p); });
@@ -755,6 +951,7 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
     }
     journal(&format!("{}: {}{}", c.name(), match v { Verdict::Allow => "разрешено", Verdict::Undo => "автозапуск отменён", Verdict::Kill if nobody => "останавливать уже некого", Verdict::Kill => "остановлено", Verdict::Jail => "в карантине" }, if r.is_err() { " (не полностью)" } else { "" }));
     note_frozen();
+    if RUNNING.load(Ordering::SeqCst) { canaries(true); }
     // список автозапуска запоминается уже с этим решением
     if let Ok(g) = SINK.lock() { if let Some(s) = g.as_ref() { let _ = s.send(Ev::Starts); } }
     r
@@ -762,7 +959,7 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
 
 // ------------------------------------------------------------------ наблюдение
 
-enum Ev { File(u32, u64, String), Settled((Place, String), String), Starts, Stop }
+enum Ev { File(u32, u64, String), Spoiled(u32, u64, String), Settled((Place, String), String), Starts, Stop }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SESSION: AtomicU64 = AtomicU64::new(0);
@@ -804,7 +1001,7 @@ fn maybe(w: &[u16]) -> bool {
     let end = |s: &str| n.len() >= s.len() && n[n.len() - s.len()..].iter().zip(s.bytes()).all(|(a, b)| *a < 128 && (*a as u8).to_ascii_lowercase() == b);
     match n.len() {
         0 => false,
-        7..=23 if ["ya passman data", "ya credit cards", "login data", "login data for account", "cookies", "web data", "local state", "logins.json", "key4.db", "cookies.sqlite", "key_data", "key_datas", "key_data0", "key_data1", "config.vdf"].iter().any(|s| is(s)) => true,
+        7..=23 if ["!mimi guard.docx", "!mimi guard.xlsx", "!mimi guard.jpg", "ya passman data", "ya credit cards", "login data", "login data for account", "cookies", "web data", "local state", "logins.json", "key4.db", "cookies.sqlite", "key_data", "key_datas", "key_data0", "key_data1", "config.vdf"].iter().any(|s| is(s)) => true,
         _ => {
             if end(".ldb") || end(".log") || n.len() > 4 && n[0] | 32 == b's' as u16 && n[1] | 32 == b's' as u16 && n[2] | 32 == b'f' as u16 { return true; }
             if n.len() == 17 && n[16] | 32 == b's' as u16 && n[..16].iter().all(|c| *c < 128 && (*c as u8).is_ascii_hexdigit()) { return true; }
@@ -912,6 +1109,23 @@ fn watch_starts(gen: u64, tx: Sender<Ev>) {
     });
 }
 
+/// приманку открыли. Читать её можно, портить нельзя: секунду смотрим, что с ней станет
+fn watch_bait(gen: u64, id: u32, at: u64, path: String) {
+    static BUSY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Some(exe) = super::procs::exe_path(id) else { return };
+    if !may_freeze(id, &exe) || trusted(&exe) { return; }
+    { let Ok(mut b) = BUSY.lock() else { return }; if b.contains(&id) { return; } b.push(id); }
+    std::thread::spawn(move || {
+        urgent();
+        for _ in 0..50 {
+            if !live(gen) { break; }
+            if spoiled() { if let Ok(g) = SINK.lock() { if let Some(s) = g.as_ref() { let _ = s.send(Ev::Spoiled(id, at, path)); } } break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if let Ok(mut b) = BUSY.lock() { b.retain(|x| *x != id); }
+    });
+}
+
 /// кто-то открыл чужие секреты
 fn on_file(gen: u64, id: u32, at: u64, path: &str) {
     if !live(gen) { return; }
@@ -932,9 +1146,7 @@ fn on_file(gen: u64, id: u32, at: u64, path: &str) {
     if !fr.is_empty() { fr.extend(hold(family(Some(id), &exe).into_iter().filter(|q| *q != p).collect())); }
     let common = odd || hands(&exe);
     // программу уже спрашивали: добавить к тому же вопросу
-    if let Ok(mut g) = CASES.lock() {
-        if let Some(c) = g.iter_mut().find(|c| c.exe.eq_ignore_ascii_case(&exe) && (!common || fr.is_empty())) { c.frozen.extend(fr); drop(g); unhold(); return; }
-    }
+    if join(&exe, &fr, !common || fr.is_empty()) { return; }
     open_case(gen, exe, Why::Loot(l), fr);
 }
 
@@ -997,7 +1209,7 @@ pub fn set_enabled(on: bool) -> bool { reg_set_dword(HKLM, REG, "On", on as u32)
 pub fn sync(notify: fn()) {
     let _ = WAKE.set(notify);
     if enabled() { start(); return; }
-    if RUNNING.load(Ordering::SeqCst) { stop(); } else if is_admin() { thaw_left(); }
+    if RUNNING.load(Ordering::SeqCst) { stop(); } else if is_admin() { thaw_left(); decoys(false); canaries(false); }
 }
 
 fn start() -> bool {
@@ -1008,6 +1220,7 @@ fn start() -> bool {
     let (tx, rx) = channel();
     if let Ok(mut s) = SINK.lock() { *s = Some(tx.clone()); }
     decoys(true);
+    canaries(true);
     if !trace_on() { log("guard: ETW не запустился"); }
     watch_starts(gen, tx);
     std::thread::spawn(move || {
@@ -1024,7 +1237,8 @@ fn start() -> bool {
             while let Some(e) = next {
                 if !live(gen) { return; }
                 match e {
-                    Ev::File(id, at, p) => on_file(gen, id, at, &p),
+                    Ev::File(id, at, p) if loot(&p) == Some(Loot::Bait) => watch_bait(gen, id, at, p),
+                    Ev::File(id, at, p) | Ev::Spoiled(id, at, p) => on_file(gen, id, at, &p),
                     Ev::Settled(k, c) => { base.insert(k, c); save_base(gen, &base); }
                     Ev::Starts => { again = true; end.get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_millis(150)); }
                     Ev::Stop => return,
@@ -1049,6 +1263,7 @@ pub fn stop() {
     }
     note_frozen();
     decoys(false);
+    canaries(false);
     wake();
 }
 
@@ -1076,6 +1291,7 @@ mod tests {
             // быстрый отсев не должен терять то, что узнаёт точная проверка
             if l.is_some() { assert!(maybe(&p.encode_utf16().collect::<Vec<_>>()), "{p}"); }
         }
+        for c in CANARIES { let p = format!(r"C:\Users\Я\Documents\{c}"); assert!(loot(&p) == Some(Loot::Bait) && maybe(&p.encode_utf16().collect::<Vec<_>>()), "{p}"); }
         assert_eq!(loot(r"C:\Program Files (x86)\Steam\config\config.vdf"), Some(Loot::Steam));
         assert!(!maybe(&r"C:\Windows\System32\kernel32.dll".encode_utf16().collect::<Vec<_>>()));
     }
@@ -1100,6 +1316,45 @@ mod tests {
         let _ = std::fs::remove_file(bad);
         assert!(!may_freeze(std::process::id(), r"C:\a.exe") && !may_freeze(4, "x") && !may_freeze(500, &format!(r"{w}\System32\lsass.exe")) && may_freeze(500, r"C:\a.exe"));
     }
+
+    #[test]
+    fn swapped_wallets() {
+        let (a, b) = ("0x52908400098527886E0F7030069857D2E4169EE7", "0x8617E340B3D01FA5F11F306F4090FD50E238070D");
+        for (t, c) in [(a, Some("ETH")), ("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", Some("BTC")), ("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", Some("BTC")), ("привет, как дела, что нового у тебя?", None),
+            ("https://example.com/some/long/address", None), ("0x5290840009852788", None), ("C:\\Users\\Mimi\\Documents\\report.docx", None), ("", None)] { assert_eq!(coin(t), c, "{t}"); }
+        let t0 = Instant::now();
+        let c = |t: &str, ms: u64, owner| Copied { text: t.into(), at: t0 + Duration::from_millis(ms), owner, front: owner };
+        let behind = |t: &str, ms: u64, owner| Copied { front: 99, ..c(t, ms, owner) };
+        for x in [c(b, 300, 7), c(b, 300, 0), behind(b, 300, 7)] { assert_eq!(swapped(Some(&c(a, 0, 5)), &x), Some(Swap::Quick)); }
+        // настоящий адрес прочесть не успели: прежний старый, другой монеты или его нет
+        for w in [Some(c(a, 0, 5)), Some(c("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 59_900, 5)), None] {
+            assert_eq!(swapped(w.as_ref(), &behind(b, 60_000, 7)), Some(Swap::Hidden));
+            assert_eq!(swapped(w.as_ref(), &Copied { front: 0, ..c(b, 60_000, 7) }), Some(Swap::Hidden));
+            assert_eq!(swapped(w.as_ref(), &behind(b, 60_000, 0)), None);
+            assert_eq!(swapped(w.as_ref(), &c(b, 60_000, 7)), None);
+        }
+        // повторная копия, другая монета, та же программа, прошло время
+        for x in [c(a, 300, 7), c("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 300, 7), c(b, 300, 5), c(b, 4000, 7)] { assert_eq!(swapped(Some(&c(a, 0, 5)), &x), None, "{}", x.text); }
+        assert_eq!(swapped(Some(&c(b, 0, 7)), &behind(b, 100, 7)), None);
+        assert_eq!(swapped(None, &behind("привет", 100, 7)), None);
+    }
+
+    #[test]
+    fn canaries_come_and_go() {
+        let d = std::env::temp_dir().join("mimi_guard_docs");
+        std::fs::create_dir_all(&d).unwrap();
+        let _g = CANARY.lock().unwrap_or_else(|e| e.into_inner());
+        canaries(true);
+        assert!(!spoiled());
+        std::fs::remove_file(d.join(CANARIES[1])).unwrap();
+        assert!(spoiled(), "удаление не замечено");
+        canaries(true);
+        assert!(!spoiled());
+        canaries(false);
+        assert!(std::fs::read_dir(&d).unwrap().next().is_none());
+        let _ = std::fs::remove_dir(d);
+    }
+    static CANARY: Mutex<()> = Mutex::new(());
 
     /// файл в папке Windows ещё не Windows
     #[test]
@@ -1159,8 +1414,107 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         if t == "run" { reg_set_str(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Run", "MimiGuardTest", &format!("\"{}\"", me.display())); }
         else if t == "decoy" { let _ = std::fs::read(PathBuf::from(env("LOCALAPPDATA")).join(DECOYS[0]).join(r"Default\Login Data")); }
+        else if t == "crypt" { for p in canary_paths() { let _ = std::fs::read(&p); let _ = std::fs::write(p.with_extension("enc"), "x"); let _ = std::fs::remove_file(&p); std::thread::sleep(Duration::from_millis(30)); } }
+        else if t == "critical" { debug_right(); unsafe { NtSetInformationProcess(GetCurrentProcess(), 29, &1, 4); } }
+        else if t == "read" { for p in canary_paths() { let _ = std::fs::read(&p); } }
+        else if t == "clip" {
+            let end = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < end { if clipboard_text().is_some_and(|t| coin(&t) == Some("ETH") && t != EVIL) { set_clipboard(EVIL); } std::thread::sleep(Duration::from_millis(300)); }
+        }
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(20) { let _ = std::fs::write(me.with_extension("tick"), t0.elapsed().as_millis().to_string()); std::thread::sleep(Duration::from_millis(2)); }
+    }
+
+    const EVIL: &str = "0x8617E340B3D01FA5F11F306F4090FD50E238070D";
+
+    /// программа объявила себя незаменимой: завершить её и не уронить Windows. Ошибка здесь — синий экран, поэтому только в виртуальной машине
+    #[test]
+    #[ignore = "только в виртуальной машине: GUARD_VM=1"]
+    fn live_critical() {
+        if std::env::var("GUARD_VM").as_deref() != Ok("1") { return; }
+        assert!(is_admin(), "нет прав администратора");
+        let exe = std::env::temp_dir().join("guard_victim3.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut ch = std::process::Command::new(&exe).args(["--ignored", "--exact", "sys::guard::tests::victim"]).env("GUARD_VICTIM", "critical").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let p = pid(ch.id()).unwrap();
+        let mut v = 0u32;
+        with_proc(p, |h| unsafe { NtQueryInformationProcess(h, 29, &mut v, 4, std::ptr::null_mut()) });
+        assert_eq!(v, 1, "учебная программа не стала критической");
+        assert!(freeze(p) && finish(p));
+        assert!(!ch.wait().unwrap().success());
+        println!("критический процесс завершён, Windows жива");
+        for e in ["exe", "tick"] { let _ = std::fs::remove_file(exe.with_extension(e)); }
+    }
+
+    /// шифровальщик и подмена кошелька на учебной программе. Меняет буфер обмена, поэтому запускать в виртуальной машине
+    #[test]
+    #[ignore = "нужны права администратора; меняет буфер обмена"]
+    fn live_money() {
+        assert!(is_admin(), "нет прав администратора");
+        let _g = CANARY.lock().unwrap_or_else(|e| e.into_inner());
+        let docs = std::env::temp_dir().join("mimi_guard_docs");
+        let _ = std::fs::remove_dir_all(&docs);
+        std::fs::create_dir_all(&docs).unwrap();
+        let exe = std::env::temp_dir().join("guard_victim2.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let run = |t: &str| { use std::os::windows::process::CommandExt; std::process::Command::new(&exe).args(["--ignored", "--exact", "sys::guard::tests::victim"]).env("GUARD_VICTIM", t).creation_flags(0x0800_0000).spawn().unwrap() };
+        RUNNING.store(true, Ordering::SeqCst);
+        let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = channel();
+        *SINK.lock().unwrap() = Some(tx);
+        canaries(true);
+        assert!(trace_on());
+        let wait = |id: u32, secs: u64| { let end = Instant::now() + Duration::from_secs(secs); while cases().is_empty() && Instant::now() < end { match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ev::File(i, at, p)) if i == id && loot(&p) == Some(Loot::Bait) => watch_bait(gen, i, at, p),
+            Ok(Ev::Spoiled(i, at, p)) if i == id => on_file(gen, i, at, &p),
+            _ => {}
+        } } };
+
+        // читать приманку можно
+        let mut ch = run("read");
+        wait(ch.id(), 4);
+        assert!(cases().is_empty(), "чтение принято за шифрование");
+        ch.kill().unwrap(); ch.wait().unwrap();
+
+        let mut ch = run("crypt");
+        wait(ch.id(), 6);
+        assert_eq!(cases().len(), 1, "шифровальщик не замечен");
+        assert_eq!(cases()[0].why, Why::Loot(Loot::Bait));
+        std::thread::sleep(Duration::from_millis(400));
+        let lost = canary_paths().iter().filter(|p| !p.exists()).count();
+        println!("испорчено файлов до остановки: {lost} из {}", canary_paths().len());
+        assert!(lost < canary_paths().len());
+        decide(cases()[0].id, Verdict::Kill).unwrap();
+        assert!(!ch.wait().unwrap().success());
+        assert!(!spoiled(), "приманки не вернулись");
+
+        // подмена кошелька
+        let good = "0x52908400098527886E0F7030069857D2E4169EE7";
+        let mut ch = run("clip");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(set_clipboard(good));
+        let mut seq = 0;
+        let end = Instant::now() + Duration::from_secs(6);
+        while cases().is_empty() && Instant::now() < end {
+            let s = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+            if s != seq { seq = s; on_clip(); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cases().len(), 1, "подмена не замечена");
+        println!("{:?} {}", cases()[0].why, cases()[0].exe);
+        std::thread::sleep(Duration::from_millis(1000));
+        let t = clipboard_text().unwrap_or_default();
+        assert_ne!(t, EVIL, "в буфере остался чужой адрес");
+        assert!(matches!(cases()[0].why, Why::Swap { safe } if safe == (t == good)));
+        decide(cases()[0].id, Verdict::Kill).unwrap();
+        let _ = ch.kill();
+        ch.wait().unwrap();
+        stop();
+        assert!(canary_paths().iter().all(|p| !p.exists()));
+        let _ = std::fs::remove_dir_all(docs);
+        for e in ["exe", "tick"] { let _ = std::fs::remove_file(exe.with_extension(e)); }
+        unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKLM, wide(REG).as_ptr()); }
     }
 
     /// весь путь на настоящей Windows; нужны права администратора. Чужие программы не трогает: события других процессов отбрасываются
