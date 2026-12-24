@@ -2,7 +2,7 @@
 
 use crate::gfx::{Rgba, F};
 use crate::host::{self, Spec, Ui, View};
-use crate::sys::guard::{self as g, Case, Verdict};
+use crate::sys::guard::{self as g, Case, Place, Verdict, Why};
 use crate::util::*;
 use crate::widgets::*;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -79,7 +79,7 @@ impl View for Ask {
         ui.c.image(&head, x + 46.0 - head.w() as f32 * k / 2.0, y + 25.0, head.w() as f32 * k, 42.0, 1.0);
         let more = self.cases.len() - 1;
         let tail = if more > 0 { format!("Ещё {}", plural(more, "вопрос", "вопроса", "вопросов")) } else { String::new() };
-        ui.c.text(F::Medium, 13.0, x + 84.0, y + 36.0, p.muted, if c.frozen.is_empty() { "Mimi Guard" } else { "Mimi Guard: программа остановлена" });
+        ui.c.text(F::Medium, 13.0, x + 84.0, y + 36.0, p.muted, if c.autostart() && c.frozen.is_empty() { "Mimi Guard" } else if c.frozen.is_empty() { "Mimi Guard: остановить не удалось" } else { "Mimi Guard: программа остановлена" });
         ui.c.text_right(F::Medium, 13.0, x + W - 24.0, y + 36.0, p.muted, &tail);
         ui.c.text_fit(F::Extra, 19.0, x + 84.0, y + 60.0, W - 108.0, p.ink, &c.name());
         let mut ty = y + 100.0;
@@ -88,15 +88,16 @@ impl View for Ask {
             ty += 21.0;
         }
         ty += 6.0;
-        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, &c.exe);
+        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, match &c.why { Why::Start { place: Place::Extension, now, .. } => now, _ => &c.exe });
         ty += 19.0;
-        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, if c.shared() { "Эта программа Windows выполняет чужие команды: дело в том, кто её запустил." } else { "Издатель неизвестен: у программы нет подписи." });
+        ui.c.text_fit(F::Medium, 13.0, x + 24.0, ty, W - 48.0, p.muted, if matches!(c.why, Why::Start { place: Place::Extension, .. }) { "Если компьютер не рабочий и расширение тебе незнакомо, отмени." } else if c.hollow() { "Это настоящая программа Windows, но внутри неё, похоже, работает чужой код." } else if c.shared() { "Эта программа Windows выполняет чужие команды: дело в том, кто её запустил." } else { "Издатель неизвестен: у программы нет подписи." });
         let by = y + h - 62.0;
         if self.busy { ui.c.text(F::Semi, 14.5, x + 24.0, by + 25.0, p.muted, "Выполняю…"); return; }
         // окно всплывает само: щелчок, который предназначался игре, решением не считаем
         let ready = ui.now - self.born > 0.7;
-        let mut list = vec![(if c.can_jail() { "В карантин" } else { "Остановить" }, if c.can_jail() { Verdict::Jail } else { Verdict::Kill }, Btn::Primary)];
+        let mut list = vec![(if c.can_jail() { "В карантин" } else if c.shared() && c.frozen.is_empty() { "Понятно" } else { "Остановить" }, if c.can_jail() { Verdict::Jail } else { Verdict::Kill }, Btn::Primary)];
         if c.autostart() { list.push(("Без автозапуска", Verdict::Undo, Btn::Soft)); } else if c.can_jail() { list.push(("Остановить", Verdict::Kill, Btn::Soft)); }
+        if c.only_entry() { list = vec![("Отменить", Verdict::Undo, Btn::Primary)]; }
         list.push(("Разрешить", Verdict::Allow, Btn::Outline));
         let bw = (W - 48.0 - 10.0 * (list.len() - 1) as f32) / list.len() as f32;
         for (i, (t, v, b)) in list.into_iter().enumerate() {
@@ -116,7 +117,7 @@ impl View for Ask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::guard::{Loot, Pid, Place, Why};
+    use crate::sys::guard::{Loot, Pid};
 
     /// картинки для глаз: MIMI_SHOTS=папка
     #[test]
@@ -125,7 +126,11 @@ mod tests {
         let one = |why, exe: &str| Case { id: 1, exe: exe.into(), why, frozen: vec![Pid { id: 1, born: 1 }] };
         let a = one(Why::Loot(Loot::Decoy), r"C:\Users\Mimi\AppData\Local\Temp\Rar$EXa1234.5678\free_skins_2026\setup_free.exe");
         let b = one(Why::Start { place: Place::Service, name: "x".into(), was: None, now: String::new() }, r"C:\Users\Mimi\Downloads\setup_free.exe");
-        for (n, v) in [("ask1", vec![a.clone(), b.clone()]), ("ask2", vec![b])] {
+        let mut c = one(Why::Start { place: Place::Extension, name: "x".into(), was: None, now: "abcdefghijklmnop;https://example.invalid/update.xml".into() }, "Расширение браузера");
+        c.frozen.clear();
+        let mut d = one(Why::Loot(Loot::Wallet), r"C:\Windows\System32\notepad.exe");
+        d.frozen.clear();
+        for (n, v) in [("ask1", vec![a.clone(), b.clone()]), ("ask2", vec![b]), ("ask3", vec![c]), ("ask4", vec![d])] {
             let h = height(&v[0]);
             host::snapshot(&mut Ask { cases: v, busy: false, born: 0.0 }, W + PAD * 2.0, h + PAD * 2.0, 1.5, &format!("{dir}/{n}.png"), true, None);
         }

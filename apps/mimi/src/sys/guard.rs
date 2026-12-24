@@ -26,7 +26,7 @@ const NAME: &str = "MimiGuard";
 // ------------------------------------------------------------------ что считается чужим
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Loot { Decoy, Browser, Discord, Telegram, Steam, Wallet }
+pub enum Loot { Decoy, Browser, Discord, Telegram, Steam, Wallet, Chat, Game, Server, Vpn, Vault }
 
 impl Loot {
     pub fn what(self) -> &'static str {
@@ -37,31 +37,60 @@ impl Loot {
             Loot::Telegram => "открывает данные входа Telegram",
             Loot::Steam => "открывает данные входа Steam",
             Loot::Wallet => "открывает файлы криптокошелька",
+            Loot::Chat => "открывает переписку и вход мессенджера",
+            Loot::Game => "открывает данные входа в игровой аккаунт",
+            Loot::Server => "открывает сохранённые пароли от серверов",
+            Loot::Vpn => "открывает настройки и ключи VPN",
+            Loot::Vault => "открывает хранилище менеджера паролей",
         }
     }
 }
 
 /// несуществующие у пользователя браузеры, которые обычно перебирают стилеры
-const DECOYS: [&str; 3] = [r"Amigo\User Data", r"CentBrowser\User Data", r"Orbitum\User Data"];
+const DECOYS: [&str; 4] = [r"Kometa\User Data", r"360Browser\Browser\User Data", r"CentBrowser\User Data", r"Orbitum\User Data"];
+/// приманка прежних версий: только убрать за собой
+const OLD_DECOY: &str = r"Amigo\User Data";
+/// файлы поддельного профиля. Без Web Data часть стилеров не считает папку профилем, а расширение MetaMask ищут все
+const BAIT: [&str; 4] = [r"Default\Login Data", r"Default\Web Data", "Local State", r"Default\Local Extension Settings\nkbihfbeogaeaoehlefnkodbefgpgknn\000003.log"];
 
 /// настоящие браузеры по папкам. Просто «User Data» мало: такую же папку заводят себе игры на NW.js
-const BROWSERS: [&str; 11] = [r"\google\chrome\user data\", r"\google\chrome beta\user data\", r"\google\chrome sxs\user data\", r"\microsoft\edge\user data\", r"\bravesoftware\brave-browser\user data\",
+const BROWSERS: [&str; 18] = [r"\avast software\browser\user data\", r"\comodo\dragon\user data\", r"\coccoc\browser\user data\", r"\iridium\user data\", r"\slimjet\user data\", r"\google(x86)\chrome\user data\", r"\yandex\yandexbrowser beta\user data\",
+    r"\google\chrome\user data\", r"\google\chrome beta\user data\", r"\google\chrome sxs\user data\", r"\microsoft\edge\user data\", r"\bravesoftware\brave-browser\user data\",
     r"\yandex\yandexbrowser\user data\", r"\vivaldi\user data\", r"\chromium\user data\", r"\opera software\", r"\epic privacy browser\user data\", r"\arc\user data\"];
+
+/// остальное в AppData узнаётся по куску пути; второе — окончание имени файла, пустое — любой файл
+const PLACES: [(&str, &str, Loot); 31] = [
+    (r"\exodus\exodus.wallet\", "", Loot::Wallet), (r"\electrum\wallets\", "", Loot::Wallet), (r"\ethereum\keystore\", "", Loot::Wallet),
+    (r"\atomic\local storage\leveldb\", "", Loot::Wallet), (r"\guarda\local storage\leveldb\", "", Loot::Wallet), (r"\coinomi\coinomi\wallets\", "", Loot::Wallet),
+    (r"\com.liberty.jaxx\indexeddb\", "", Loot::Wallet), (r"\roaming\armory\", ".wallet", Loot::Wallet), (r"\roaming\zcash\", "wallet.dat", Loot::Wallet), (r"\roaming\bitcoin\", "wallet.dat", Loot::Wallet),
+    (r"\roaming\bytecoin\", ".wallet", Loot::Wallet), (r"\ledger live\", "app.json", Loot::Wallet), (r"\sparrow\wallets\", "", Loot::Wallet),
+    (r"\filezilla\", "sitemanager.xml", Loot::Server), (r"\filezilla\", "recentservers.xml", Loot::Server), (r"\ngrok\", "ngrok.yml", Loot::Server), (r"\playit_gg\", "playit.toml", Loot::Server),
+    (r"\local\steam\", "local.vdf", Loot::Steam),
+    (r"\riot games\", "riotgamesprivatesettings.yaml", Loot::Game), (r"\epicgameslauncher\saved\config\", "gameusersettings.ini", Loot::Game), (r"\roblox\", "robloxcookies.dat", Loot::Game),
+    (r"\nordvpn\", "user.config", Loot::Vpn), (r"\protonvpn\", "user.config", Loot::Vpn), (r"\openvpn connect\profiles\", "", Loot::Vpn), (r"\local\surfshark\", ".dat", Loot::Vpn),
+    (r"\signal\sql\", "", Loot::Chat), (r"\signal\", "config.json", Loot::Chat), (r"\element\local storage\leveldb\", "", Loot::Chat), (r"\.purple\", "accounts.xml", Loot::Chat),
+    (r"\bitwarden\", "data.json", Loot::Vault), (r"\1password\data\", "", Loot::Vault),
+];
 
 /// путь к файлу (любой вид, хоть \Device\HarddiskVolume3\…) → чьи это секреты
 pub fn loot(path: &str) -> Option<Loot> {
     let p = path.to_lowercase();
     let name = p.rsplit('\\').next().unwrap_or("");
-    if DECOYS.iter().any(|d| p.contains(&format!(r"\appdata\local\{}\", d.to_lowercase()))) && !name.is_empty() && name.contains(' ') { return Some(Loot::Decoy); }
+    if DECOYS.iter().any(|d| p.contains(&format!(r"\appdata\local\{}\", d.to_lowercase()))) && BAIT.iter().any(|b| p.ends_with(&format!(r"\{}", b.to_lowercase()))) { return Some(Loot::Decoy); }
     let roam = p.contains(r"\appdata\");
     if roam {
-        let chromium = matches!(name, "login data" | "login data for account" | "cookies" | "web data" | "local state");
-        if chromium && BROWSERS.iter().any(|b| p.contains(b)) { return Some(Loot::Browser); }
+        let chromium = matches!(name, "login data" | "login data for account" | "cookies" | "web data" | "local state" | "ya passman data" | "ya credit cards");
+        let browser = || BROWSERS.iter().any(|b| p.contains(b));
+        if chromium && browser() { return Some(Loot::Browser); }
+        // расширения: кошельки и менеджеры паролей. Остальные расширения хранят там же своё, но чужой программе и они ни к чему
+        if p.contains(r"\local extension settings\") && (name.ends_with(".ldb") || name.ends_with(".log")) && browser() { return Some(Loot::Wallet); }
         if matches!(name, "logins.json" | "key4.db" | "cookies.sqlite") && p.contains(r"\profiles\") && [r"\mozilla\firefox\", r"\thunderbird\", r"\librewolf\", r"\waterfox\"].iter().any(|b| p.contains(b)) { return Some(Loot::Browser); }
-        if p.contains(r"\appdata\roaming\discord") && (name == "local state" || p.contains(r"\local storage\leveldb\") && (name.ends_with(".ldb") || name.ends_with(".log"))) { return Some(Loot::Discord); }
-        if p.contains(r"\exodus\exodus.wallet\") || p.contains(r"\electrum\wallets\") || p.contains(r"\ethereum\keystore\") { return Some(Loot::Wallet); }
+        if [r"\roaming\discord\", r"\roaming\discordptb\", r"\roaming\discordcanary\", r"\roaming\lightcord\"].iter().any(|d| p.contains(d)) && (name == "local state" || p.contains(r"\local storage\leveldb\") && (name.ends_with(".ldb") || name.ends_with(".log"))) { return Some(Loot::Discord); }
+        if let Some(x) = PLACES.iter().find(|x| !name.is_empty() && name.ends_with(x.1) && p.contains(x.0)) { return Some(x.2); }
     }
-    if p.contains(r"\tdata\") && matches!(name, "key_data" | "key_datas" | "key_data0" | "key_data1") { return Some(Loot::Telegram); }
+    // рядом с ключом лежат файлы входа: 16 шестнадцатеричных знаков и «s»
+    let session = name.len() == 17 && name.ends_with('s') && name.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit);
+    if p.contains(r"\tdata\") && (session || matches!(name, "key_data" | "key_datas" | "key_data0" | "key_data1")) { return Some(Loot::Telegram); }
     if p.contains(r"\steam\") && (p.ends_with(r"\config\config.vdf") || name.starts_with("ssfn")) { return Some(Loot::Steam); }
     None
 }
@@ -69,7 +98,7 @@ pub fn loot(path: &str) -> Option<Loot> {
 // ------------------------------------------------------------------ кому верим
 
 /// подписаны или лежат в Windows, но выполняют чужие команды: сами по себе доверия не дают
-const HANDS: [&str; 22] = ["powershell.exe", "powershell_ise.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "msbuild.exe",
+const HANDS: [&str; 28] = ["jsc.exe", "caspol.exe", "csc.exe", "vbc.exe", "cvtres.exe", "aspnet_compiler.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "msbuild.exe",
     "installutil.exe", "regasm.exe", "regsvcs.exe", "python.exe", "pythonw.exe", "node.exe", "java.exe", "javaw.exe", "autohotkey.exe", "esentutl.exe", "robocopy.exe", "xcopy.exe"];
 
 fn hands(exe: &str) -> bool { let n = exe.rsplit('\\').next().unwrap_or("").to_lowercase(); HANDS.contains(&n.as_str()) }
@@ -81,6 +110,78 @@ fn of_windows(exe: &str) -> bool {
     !e.contains(r"\..\") && ![r"temp\", r"tasks\", r"tracing\", r"system32\tasks\", r"system32\spool\", r"debug\"].iter().any(|d| r.starts_with(d))
 }
 
+/// настоящий файл Windows. Одной папки мало: программа с правами администратора кладёт себя прямо в неё
+fn genuine(exe: &str) -> bool { of_windows(exe) && (ours(exe) || !catalogs() || look(exe).0) }
+
+/// сама Mimi, в том числе прежняя: после обновления её окна работают из папки для возврата, пока их не закроют.
+/// Писать сюда может только администратор, а он и так сумел бы разрешить себя в HKLM
+fn ours(exe: &str) -> bool { exe.to_lowercase().starts_with(&format!(r"{}\mimios\", windir().to_string_lossy().to_lowercase())) }
+
+/// подписи файлов Windows лежат отдельно, в каталогах. Служба каталогов не отвечает — верим папке: заморозить настоящую Windows хуже
+fn catalogs() -> bool {
+    static OK: AtomicBool = AtomicBool::new(false);
+    if OK.load(Ordering::Relaxed) { return true; }
+    let ok = in_catalog(&windir().join(r"System32\svchost.exe").to_string_lossy());
+    OK.store(ok, Ordering::Relaxed);
+    ok
+}
+
+/// подписан каталогом Windows
+fn in_catalog(exe: &str) -> bool {
+    use windows_sys::Win32::Security::Cryptography::Catalog::*;
+    use windows_sys::Win32::Security::WinTrust::*;
+    use std::os::windows::io::AsRawHandle;
+    let Ok(file) = std::fs::File::open(exe) else { return false };
+    unsafe {
+        let mut adm = 0isize;
+        if CryptCATAdminAcquireContext2(&mut adm, std::ptr::null(), wide("SHA256").as_ptr(), std::ptr::null(), 0) == 0 { return false; }
+        let mut hash = [0u8; 64];
+        let mut n = hash.len() as u32;
+        let mut ok = false;
+        if CryptCATAdminCalcHashFromFileHandle2(adm, file.as_raw_handle() as HANDLE, &mut n, hash.as_mut_ptr(), 0) != 0 {
+            let cat = CryptCATAdminEnumCatalogFromHash(adm, hash.as_ptr(), n, 0, std::ptr::null_mut());
+            if cat != 0 {
+                let mut ci: CATALOG_INFO = std::mem::zeroed();
+                ci.cbStruct = std::mem::size_of::<CATALOG_INFO>() as u32;
+                if CryptCATCatalogInfoFromContext(cat, &mut ci, 0) != 0 {
+                    let tag = wide(&hash[..n as usize].iter().map(|b| format!("{b:02X}")).collect::<String>());
+                    let path = wide(exe);
+                    let mut c: WINTRUST_CATALOG_INFO = std::mem::zeroed();
+                    c.cbStruct = std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32;
+                    c.pcwszCatalogFilePath = ci.wszCatalogFile.as_ptr();
+                    c.pcwszMemberTag = tag.as_ptr();
+                    c.pcwszMemberFilePath = path.as_ptr();
+                    c.pbCalculatedFileHash = hash.as_mut_ptr();
+                    c.cbCalculatedFileHash = n;
+                    c.hCatAdmin = adm;
+                    let mut d: WINTRUST_DATA = std::mem::zeroed();
+                    d.dwUnionChoice = WTD_CHOICE_CATALOG;
+                    d.Anonymous.pCatalog = &mut c;
+                    ok = verify(d);
+                }
+                CryptCATAdminReleaseCatalogContext(adm, cat, 0);
+            }
+        }
+        CryptCATAdminReleaseContext(adm, 0);
+        ok
+    }
+}
+
+unsafe fn verify(mut d: windows_sys::Win32::Security::WinTrust::WINTRUST_DATA) -> bool {
+    use windows_sys::Win32::Security::WinTrust::*;
+    d.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    d.dwUIChoice = WTD_UI_NONE;
+    d.fdwRevocationChecks = WTD_REVOKE_NONE;
+    d.dwStateAction = WTD_STATEACTION_VERIFY;
+    d.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    let mut g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let none = -1isize as HWND;
+    let r = WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
+    d.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
+    r == 0
+}
+
 /// действительная подпись издателя. Отзыв сертификата не проверяется: для этого нужен интернет
 pub fn signed(exe: &str) -> bool {
     use windows_sys::Win32::Security::WinTrust::*;
@@ -90,19 +191,9 @@ pub fn signed(exe: &str) -> bool {
         fi.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
         fi.pcwszFilePath = f.as_ptr();
         let mut d: WINTRUST_DATA = std::mem::zeroed();
-        d.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
-        d.dwUIChoice = WTD_UI_NONE;
-        d.fdwRevocationChecks = WTD_REVOKE_NONE;
         d.dwUnionChoice = WTD_CHOICE_FILE;
         d.Anonymous.pFile = &mut fi;
-        d.dwStateAction = WTD_STATEACTION_VERIFY;
-        d.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-        let mut g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let none = -1isize as HWND;
-        let r = WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
-        d.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
-        r == 0
+        verify(d)
     }
 }
 
@@ -147,6 +238,14 @@ pub fn allow(exe: &str) {
 
 pub fn forget(hash: &str) { let mut v = allowed(); v.retain(|a| a.0 != hash); save_allowed(&v); }
 
+/// приоритет потока на время: остановить программу надо раньше, чем она дочитает, а подпись и отпечаток игре мешать не должны
+struct Prio(i32);
+impl Prio {
+    fn set(to: i32) -> Prio { unsafe { let was = GetThreadPriority(GetCurrentThread()); SetThreadPriority(GetCurrentThread(), to); Prio(was) } }
+}
+impl Drop for Prio { fn drop(&mut self) { unsafe { SetThreadPriority(GetCurrentThread(), self.0); } } }
+fn urgent() { unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); } }
+
 type Stamp = (u64, Option<std::time::SystemTime>);
 fn stamp(exe: &str) -> Stamp { std::fs::metadata(exe).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None)) }
 
@@ -160,8 +259,9 @@ fn seen(exe: &str) -> Option<(bool, Option<String>)> {
 
 fn look(exe: &str) -> (bool, Option<String>) {
     if let Some(r) = seen(exe) { return r; }
+    let _p = Prio::set(THREAD_PRIORITY_NORMAL);
     let st = stamp(exe);
-    let sg = signed(exe);
+    let sg = signed(exe) || of_windows(exe) && in_catalog(exe);
     // отпечаток нужен только программам без подписи и тем, что выполняют чужие команды
     let h = if sg { None } else { sha256(Path::new(exe)) };
     if let Ok(mut g) = SEEN.lock() { g.get_or_insert_with(HashMap::new).insert(exe.to_lowercase(), (st, sg, h.clone())); }
@@ -172,7 +272,7 @@ fn look(exe: &str) -> (bool, Option<String>) {
 pub fn trusted(exe: &str) -> bool {
     if exe.is_empty() { return false; }
     if hands(exe) { return false; }
-    if of_windows(exe) { return true; }
+    if genuine(exe) { return true; }
     let (sg, h) = look(exe);
     sg || h.is_some_and(|h| allowed().iter().any(|a| a.0 == h))
 }
@@ -180,7 +280,8 @@ pub fn trusted(exe: &str) -> bool {
 // ------------------------------------------------------------------ заморозка
 
 #[link(name = "ntdll")]
-extern "system" { fn NtSuspendProcess(h: HANDLE) -> i32; fn NtResumeProcess(h: HANDLE) -> i32; }
+extern "system" { fn NtSuspendProcess(h: HANDLE) -> i32; fn NtResumeProcess(h: HANDLE) -> i32;
+    fn NtQueryInformationProcess(h: HANDLE, c: i32, p: *mut u32, n: u32, r: *mut u32) -> i32; fn NtSetInformationProcess(h: HANDLE, c: i32, p: *const u32, n: u32) -> i32; }
 
 fn born(h: HANDLE) -> u64 {
     unsafe {
@@ -194,9 +295,11 @@ fn born(h: HANDLE) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pid { pub id: u32, pub born: u64 }
 
-fn with_proc<R>(p: Pid, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
+fn with_proc<R>(p: Pid, f: impl FnOnce(HANDLE) -> R) -> Option<R> { with_access(p, PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, f) }
+
+fn with_access<R>(p: Pid, access: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
     unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, p.id);
+        let h = OpenProcess(access, 0, p.id);
         if h.is_null() { return None; }
         let r = (born(h) == p.born).then(|| f(h));
         CloseHandle(h);
@@ -215,11 +318,47 @@ fn pid(id: u32) -> Option<Pid> {
 }
 
 /// системные процессы и сама Mimi неприкосновенны: остановишь — встанет вся Windows
-fn may_freeze(id: u32, exe: &str) -> bool { id > 4 && id != std::process::id() && !exe.is_empty() && (hands(exe) || !of_windows(exe)) }
+fn may_freeze(id: u32, exe: &str) -> bool { id > 4 && id != std::process::id() && !exe.is_empty() && (hands(exe) || !genuine(exe)) }
+
+/// настоящая программа Windows, внутри которой чужой код: «Блокноту» пароли браузера не нужны, а svchost запускает только services.exe
+fn hollow(id: u32, exe: &str) -> bool {
+    if !of_windows(exe) { return false; }
+    let n = exe.rsplit('\\').next().unwrap_or("").to_lowercase();
+    if matches!(n.as_str(), "notepad.exe" | "mspaint.exe" | "calc.exe" | "dwwin.exe" | "write.exe" | "charmap.exe") { return true; }
+    if n != "svchost.exe" { return false; }
+    let v = all();
+    let Some(me) = v.iter().find(|p| p.0 == id) else { return false };
+    // родителя уже нет или его не видно: не уверены — не трогаем
+    v.iter().find(|p| p.0 == me.1 && !p.2.is_empty()).is_some_and(|p| !p.2.to_lowercase().ends_with(r"\system32\services.exe"))
+}
 
 fn freeze(p: Pid) -> bool { with_proc(p, |h| unsafe { NtSuspendProcess(h) } >= 0).unwrap_or(false) }
 fn thaw(p: Pid) { with_proc(p, |h| unsafe { NtResumeProcess(h); }); }
-fn finish(p: Pid) { with_proc(p, |h| unsafe { TerminateProcess(h, 1); WaitForSingleObject(h, 3000); }); }
+/// завершить. Вирус может объявить себя незаменимым: завершишь такой процесс — синий экран, поэтому сначала снимаем отметку
+fn finish(p: Pid) -> bool {
+    const CRITICAL: i32 = 29;
+    let get = || with_proc(p, |h| unsafe { let mut v = 0u32; NtQueryInformationProcess(h, CRITICAL, &mut v, 4, std::ptr::null_mut()) >= 0 && v != 0 }).unwrap_or(false);
+    if get() {
+        debug_right();
+        with_access(p, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe { NtSetInformationProcess(h, CRITICAL, &0, 4) });
+        if get() { return false; }
+    }
+    with_proc(p, |h| unsafe { TerminateProcess(h, 1); WaitForSingleObject(h, 3000); });
+    true
+}
+
+/// право открывать процессы, которые закрыли к себе доступ
+fn debug_right() { crate::settings::features::enable_privilege("SeDebugPrivilege"); }
+
+/// тот же файл под другими именами: так вирус сторожит сам себя
+fn twins(exe: &str) -> Vec<Pid> {
+    let Ok(n) = std::fs::metadata(exe).map(|m| m.len()) else { return Vec::new() };
+    let Some(h) = sha256(Path::new(exe)) else { return Vec::new() };
+    let mut known: HashMap<String, bool> = HashMap::new();
+    all().into_iter().filter(|p| !p.2.is_empty() && !p.2.eq_ignore_ascii_case(exe))
+        .filter(|p| *known.entry(p.2.to_lowercase()).or_insert_with(|| std::fs::metadata(&p.2).is_ok_and(|m| m.len() == n) && sha256(Path::new(&p.2)).as_ref() == Some(&h)))
+        .filter(|p| may_freeze(p.0, &p.2)).filter_map(|p| pid(p.0)).collect()
+}
 
 /// все процессы: номер, родитель, путь
 fn all() -> Vec<(u32, u32, String)> { super::procs::Sampler::new().sample().into_iter().map(|p| (p.pid, p.ppid, p.path)).collect() }
@@ -243,18 +382,45 @@ fn family(root: Option<u32>, exe: &str) -> Vec<Pid> {
 // ------------------------------------------------------------------ автозапуск
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Place { UserRun, UserOnce, Run, Run32, Once, Folder, Service, Task }
+pub enum Place { UserRun, UserOnce, Run, Run32, Once, UserPolicy, Policy, Folder, Service, Task, Value, Extension }
+
+/// одиночные значения, через которые запускаются в обход автозагрузки: куст, ключ, имя, что вернуть, если прежнее неизвестно
+fn values() -> [(windows_sys::Win32::System::Registry::HKEY, &'static str, &'static str, Option<&'static str>); 9] {
+    const L: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    [
+        // без этих двух в Windows не войти: удалять их нельзя
+        (HKLM, L, "Userinit", Some(r"C:\Windows\system32\userinit.exe,")), (HKLM, L, "Shell", Some("explorer.exe")), (HKCU, L, "Shell", None), (HKCU, L, "Userinit", None),
+        (HKLM, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", None), (HKLM, r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", None),
+        (HKCU, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows", "Load", None),
+        (HKCU, "Environment", "UserInitMprLogonScript", None), (HKCU, "Environment", "UserInitMgrLogonScriptName", None),
+    ]
+}
+fn value_id(i: usize) -> String { let v = &values()[i]; format!(r"{}\{}\{}", if v.0 == HKLM { "HKLM" } else { "HKCU" }, v.1, v.2) }
+
+/// браузеры ставят расширения из этих списков без вопроса
+const FORCED: [&str; 3] = [r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist", r"SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist", r"SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"];
+/// «код;адрес»: из магазина Google или Microsoft. Без адреса браузер берёт из своего магазина
+fn from_store(v: &str) -> bool {
+    let Some((_, u)) = v.split_once(';') else { return true };
+    let u = u.trim().to_lowercase();
+    ["https://clients2.google.com/", "https://edge.microsoft.com/"].iter().any(|s| u.starts_with(s))
+}
+const EXTENSION: &str = "Расширение браузера";
 
 impl Place {
     fn key(self) -> Option<(windows_sys::Win32::System::Registry::HKEY, &'static str)> {
         const R: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
         const O: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
-        Some(match self { Place::UserRun => (HKCU, R), Place::UserOnce => (HKCU, O), Place::Run => (HKLM, R), Place::Once => (HKLM, O), Place::Run32 => (HKLM, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"), _ => return None })
+        Some(match self { Place::UserRun => (HKCU, R), Place::UserOnce => (HKCU, O), Place::Run => (HKLM, R), Place::Once => (HKLM, O), Place::Run32 => (HKLM, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
+            Place::UserPolicy => (HKCU, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"), Place::Policy => (HKLM, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"), _ => return None })
     }
     pub fn what(self) -> &'static str {
         match self {
             Place::Service => "добавляет себя в службы Windows, чтобы запускаться вместе с компьютером",
             Place::Task => "добавляет себя в планировщик заданий, чтобы запускаться без спроса",
+            Place::Value => "встраивается во вход в Windows, чтобы запускаться раньше остальных",
+            Place::Extension => "добавлено в браузер через системную политику, и не из магазина. Так крадут входы на сайты",
+            Place::UserPolicy | Place::Policy => "добавляет себя в скрытую автозагрузку",
             _ => "добавляет себя в автозагрузку",
         }
     }
@@ -280,10 +446,14 @@ fn task_cmd(b: &[u8]) -> Option<String> {
 /// prev — прошлый список: если запись сейчас не читается, она остаётся прежней, а не «пропадает»
 fn starts(prev: &Starts) -> Starts {
     let mut m = Starts::new();
-    for pl in [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once] {
+    for pl in [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once, Place::UserPolicy, Place::Policy] {
         let (root, path) = pl.key().unwrap();
         for (n, c) in reg_values(root, path) { m.insert((pl, n), c); }
     }
+    for (i, v) in values().iter().enumerate() {
+        if let Some(c) = reg_text(v.0, v.1, v.2).filter(|c| !c.trim().is_empty()) { m.insert((Place::Value, value_id(i)), c); }
+    }
+    for (h, root) in [("HKLM", HKLM), ("HKCU", HKCU)] { for k in FORCED { for (n, c) in reg_values(root, k) { m.insert((Place::Extension, format!(r"{h}\{k}\{n}")), c); } } }
     for d in folders() {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -328,9 +498,25 @@ fn target(cmd: &str) -> String {
     e
 }
 
+/// чью программу запускает запись. В некоторых значениях их несколько: важна первая незнакомая
+fn culprit(k: &(Place, String), c: &str) -> String {
+    match k.0 {
+        // в папке автозагрузки значение — уже готовый путь
+        Place::Folder => c.to_string(),
+        Place::Extension => EXTENSION.into(),
+        Place::Value if k.1.ends_with("Userinit") || k.1.ends_with("Shell") => pick(c.split(',')),
+        Place::Value if k.1.ends_with("AppInit_DLLs") => pick(c.split([',', ' '])),
+        _ => target(c),
+    }
+}
+fn pick<'a>(v: impl Iterator<Item = &'a str>) -> String {
+    let v: Vec<String> = v.map(str::trim).filter(|s| !s.is_empty()).map(target).collect();
+    v.iter().find(|e| !trusted(e)).or(v.first()).cloned().unwrap_or_default()
+}
+
 const SEP: char = '\u{1}';
 fn known() -> Option<Starts> {
-    const P: [Place; 8] = [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once, Place::Folder, Place::Service, Place::Task];
+    const P: [Place; 12] = [Place::UserPolicy, Place::Policy, Place::Value, Place::Extension, Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once, Place::Folder, Place::Service, Place::Task];
     let v = reg_multi(HKLM, REG, "Starts");
     (!v.is_empty()).then(|| v.iter().filter_map(|l| { let mut i = l.splitn(3, SEP); let p = i.next()?; Some(((*P.iter().find(|x| format!("{x:?}") == p)?, i.next()?.to_string()), i.next()?.to_string())) }).collect())
 }
@@ -350,6 +536,16 @@ fn undo(k: &(Place, String), was: Option<&String>) -> bool {
             // прежнего текста задания уже нет: выключаем, чтобы человек мог поправить его сам
             let a: &[&str] = if was.is_some() { &["/change", "/disable", "/tn", &t] } else { &["/delete", "/f", "/tn", &t] };
             run_capture("schtasks.exe", a).is_some_and(|r| r.0 == 0)
+        }
+        Place::Value => {
+            let Some(i) = (0..values().len()).find(|i| value_id(*i) == k.1) else { return false };
+            let v = values()[i];
+            match was.map(|w| w.as_str()).or(v.3) { Some(c) => reg_set_text(v.0, v.1, v.2, c, c.contains('%')), None => reg_delete_value(v.0, v.1, v.2) }
+        }
+        Place::Extension => {
+            let Some((path, name)) = k.1.rsplit_once('\\') else { return false };
+            let (root, path) = match path.strip_prefix(r"HKLM\") { Some(p) => (HKLM, p), None => (HKCU, path.trim_start_matches(r"HKCU\")) };
+            match was { Some(c) => reg_set_str(root, path, name, c), None => reg_delete_value(root, path, name) }
         }
         p => { let (root, path) = p.key().unwrap(); match was { Some(c) => reg_set_text(root, path, &k.1, c, c.contains('%')), None => reg_delete_value(root, path, &k.1) } }
     }
@@ -438,11 +634,15 @@ impl Case {
     pub fn text(&self) -> String { match &self.why { Why::Loot(l) => l.what().into(), Why::Start { place, .. } => place.what().into() } }
     /// powershell.exe и подобные — часть Windows, их файл трогать нельзя
     pub fn can_jail(&self) -> bool { 
-        !hands(&self.exe) && !of_windows(&self.exe) && Path::new(&self.exe).is_file() && straight(Path::new(&self.exe))
+        !self.shared() && Path::new(&self.exe).is_file() && straight(Path::new(&self.exe))
     }
     pub fn autostart(&self) -> bool { matches!(self.why, Why::Start { .. }) }
     /// общая программа вроде powershell.exe: виновата не она, а тот, кто её запустил
-    pub fn shared(&self) -> bool { hands(&self.exe) }
+    pub fn shared(&self) -> bool { hands(&self.exe) || genuine(&self.exe) }
+    /// настоящая программа Windows не из тех, что выполняют команды: внутри чужой код
+    pub fn hollow(&self) -> bool { !hands(&self.exe) && genuine(&self.exe) }
+    /// останавливать нечего: только сама запись
+    pub fn only_entry(&self) -> bool { self.autostart() && self.frozen.is_empty() && !self.can_jail() }
 }
 
 static CASES: Mutex<Vec<Case>> = Mutex::new(Vec::new());
@@ -518,7 +718,7 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
         let Some(i) = g.iter().position(|c| c.id == id) else { return Ok(()) };
         let c = g.remove(i);
         // решение о самой программе закрывает и остальные вопросы о ней
-        let same = |o: &Case| v != Verdict::Undo && !hands(&c.exe) && o.exe.eq_ignore_ascii_case(&c.exe);
+        let same = |o: &Case| v != Verdict::Undo && !c.shared() && c.exe != EXTENSION && o.exe.eq_ignore_ascii_case(&c.exe);
         let more: Vec<Case> = g.iter().filter(|o| same(o)).cloned().collect();
         g.retain(|o| !same(o));
         (c, more)
@@ -532,22 +732,28 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
         let stays = !ok || *place == Place::Task && was.is_some();
         if stays { if let Ok(g) = SINK.lock() { if let Some(s) = g.as_ref() { let _ = s.send(Ev::Settled((*place, name.clone()), now.clone())); } } }
     }
+    let mut nobody = false;
     let frozen: Vec<Pid> = std::iter::once(&c).chain(&more).flat_map(|c| c.frozen.clone()).collect();
     match v {
         Verdict::Allow => {
             // powershell и подобным навсегда не разрешаем: завтра та же программа выполнит чужую команду
-            if !hands(&c.exe) { allow(&c.exe); } else if let Ok(mut g) = PASS.lock() { g.extend(&frozen); }
+            if c.exe == EXTENSION {} else if !c.shared() { allow(&c.exe); } else if let Ok(mut g) = PASS.lock() { g.extend(&frozen); }
             frozen.iter().for_each(|p| thaw(*p));
         }
         Verdict::Undo => frozen.iter().for_each(|p| thaw(*p)),
         Verdict::Kill | Verdict::Jail => {
-            frozen.iter().for_each(|p| finish(*p));
             // за время вопроса программу могли запустить ещё раз
-            if !hands(&c.exe) { family(None, &c.exe).into_iter().for_each(finish); }
+            let mut all = frozen.clone();
+            if !c.shared() && c.exe != EXTENSION { all.extend(family(None, &c.exe)); all.extend(twins(&c.exe)); }
+            nobody = all.is_empty() && !c.autostart();
+            // сначала остановить всех, потом завершать: иначе один сторож перезапустит другого
+            all.iter().filter(|p| !frozen.contains(p)).for_each(|p| { freeze(*p); });
+            let left = all.iter().filter(|p| !finish(**p)).count();
+            if left > 0 { r = Err("Программа объявила себя частью Windows: завершить её нельзя, компьютер упадёт. Она осталась замороженной. Перезагрузи компьютер".into()); }
             if v == Verdict::Jail && c.can_jail() && take(&c.exe).is_err() { r = Err("Программа остановлена, но её файл занят и остался на месте".into()); }
         }
     }
-    journal(&format!("{}: {}{}", c.name(), match v { Verdict::Allow => "разрешено", Verdict::Undo => "автозапуск отменён", Verdict::Kill => "остановлено", Verdict::Jail => "в карантине" }, if r.is_err() { " (не полностью)" } else { "" }));
+    journal(&format!("{}: {}{}", c.name(), match v { Verdict::Allow => "разрешено", Verdict::Undo => "автозапуск отменён", Verdict::Kill if nobody => "останавливать уже некого", Verdict::Kill => "остановлено", Verdict::Jail => "в карантине" }, if r.is_err() { " (не полностью)" } else { "" }));
     note_frozen();
     // список автозапуска запоминается уже с этим решением
     if let Ok(g) = SINK.lock() { if let Some(s) = g.as_ref() { let _ = s.send(Ev::Starts); } }
@@ -598,12 +804,13 @@ fn maybe(w: &[u16]) -> bool {
     let end = |s: &str| n.len() >= s.len() && n[n.len() - s.len()..].iter().zip(s.bytes()).all(|(a, b)| *a < 128 && (*a as u8).to_ascii_lowercase() == b);
     match n.len() {
         0 => false,
-        7..=23 if ["login data", "login data for account", "cookies", "web data", "local state", "logins.json", "key4.db", "cookies.sqlite", "key_data", "key_datas", "key_data0", "key_data1", "config.vdf"].iter().any(|s| is(s)) => true,
+        7..=23 if ["ya passman data", "ya credit cards", "login data", "login data for account", "cookies", "web data", "local state", "logins.json", "key4.db", "cookies.sqlite", "key_data", "key_datas", "key_data0", "key_data1", "config.vdf"].iter().any(|s| is(s)) => true,
         _ => {
             if end(".ldb") || end(".log") || n.len() > 4 && n[0] | 32 == b's' as u16 && n[1] | 32 == b's' as u16 && n[2] | 32 == b'f' as u16 { return true; }
-            // кошельки: имена любые, поэтому по папке
+            if n.len() == 17 && n[16] | 32 == b's' as u16 && n[..16].iter().all(|c| *c < 128 && (*c as u8).is_ascii_hexdigit()) { return true; }
             let find = |s: &str| w.windows(s.len()).any(|x| x.iter().zip(s.bytes()).all(|(a, b)| *a < 128 && (*a as u8).to_ascii_lowercase() == b));
-            find("\\exodus.wallet\\") || find("\\electrum\\wallets\\") || find("\\ethereum\\keystore\\")
+            // почти все файлы не из AppData: дальше первой проверки дело обычно не идёт
+            find("\\appdata\\") && PLACES.iter().any(|x| end(x.1) && find(x.0))
         }
     }
 }
@@ -641,6 +848,7 @@ fn trace_on() -> bool {
         SESSION.store(s.Value, Ordering::SeqCst);
     }
     std::thread::spawn(|| unsafe {
+        urgent();
         let mut name = wide(NAME);
         let mut l: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
         l.LoggerName = name.as_mut_ptr();
@@ -651,9 +859,12 @@ fn trace_on() -> bool {
     });
     // сама Windows отдаёт события раз в секунду — для заморозки это поздно
     let me = SESSION.load(Ordering::SeqCst);
-    std::thread::spawn(move || while RUNNING.load(Ordering::Relaxed) && SESSION.load(Ordering::Relaxed) == me {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        unsafe { ControlTraceW(CONTROLTRACE_HANDLE { Value: me }, std::ptr::null(), &mut props().p, EVENT_TRACE_CONTROL_FLUSH); }
+    std::thread::spawn(move || {
+        urgent();
+        while RUNNING.load(Ordering::Relaxed) && SESSION.load(Ordering::Relaxed) == me {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            unsafe { ControlTraceW(CONTROLTRACE_HANDLE { Value: me }, std::ptr::null(), &mut props().p, EVENT_TRACE_CONTROL_FLUSH); }
+        }
     });
     true
 }
@@ -666,10 +877,16 @@ fn watch_starts(gen: u64, tx: Sender<Ev>) {
     use windows_sys::Win32::System::Registry::*;
     std::thread::spawn(move || unsafe {
         let mut keys: Vec<(HKEY, i32, u32)> = Vec::new();
+        const ANY: u32 = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
         for p in [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once] {
             let (r, k) = p.key().unwrap();
-            if let Some(h) = reg_open(r, k, false) { keys.push((h, 0, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET)); }
+            if let Some(h) = reg_open(r, k, false) { keys.push((h, 0, ANY)); }
         }
+        let mut one: Vec<(HKEY, &str)> = values().iter().map(|v| (v.0, v.1)).collect();
+        one.dedup();
+        for (r, k) in one { if let Some(h) = reg_open(r, k, false) { keys.push((h, 0, ANY)); } }
+        // самих ключей политик может ещё не быть, поэтому следим за ветками целиком: меняются они редко
+        for r in [HKLM, HKCU] { for k in [r"SOFTWARE\Policies", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"] { if let Some(h) = reg_open(r, k, false) { keys.push((h, 1, ANY)); } } }
         if let Some(h) = reg_open(HKLM, r"SYSTEM\CurrentControlSet\Services", false) { keys.push((h, 0, REG_NOTIFY_CHANGE_NAME)); }
         let mut hs: Vec<HANDLE> = Vec::new();
         for (k, sub, f) in &keys {
@@ -700,20 +917,23 @@ fn on_file(gen: u64, id: u32, at: u64, path: &str) {
     if !live(gen) { return; }
     let Some(l) = loot(path) else { return };
     let Some(exe) = super::procs::exe_path(id) else { return };
-    if !may_freeze(id, &exe) { return; }
+    let odd = hollow(id, &exe);
+    if id == std::process::id() || !odd && !may_freeze(id, &exe) { return; }
     let Some(p) = pid(id) else { return };
     // тот процесс уже закрылся, а номер достался другому
     if p.born > at { return; }
     if CASES.lock().map(|c| c.iter().any(|c| c.frozen.contains(&p))).unwrap_or(false) || PASS.lock().map(|g| g.contains(&p)).unwrap_or(false) { return; }
     // браузер читает свои пароли постоянно: знакомого не трогаем совсем
-    if seen(&exe).is_some() && trusted(&exe) { return; }
+    if !odd && seen(&exe).is_some() && trusted(&exe) { return; }
     // сначала остановить, потом разбираться: проверка подписи занимает время
     let mut fr = hold(vec![p]);
-    if fr.is_empty() || trusted(&exe) { fr.iter().for_each(|p| thaw(*p)); unhold(); return; }
-    fr.extend(hold(family(Some(id), &exe).into_iter().filter(|q| *q != p).collect()));
+    if !odd && trusted(&exe) { fr.iter().for_each(|p| thaw(*p)); unhold(); return; }
+    // остановить не вышло: программа закрылась или не подпускает к себе. Молчать об этом нельзя, пароли она уже могла прочитать
+    if !fr.is_empty() { fr.extend(hold(family(Some(id), &exe).into_iter().filter(|q| *q != p).collect())); }
+    let common = odd || hands(&exe);
     // программу уже спрашивали: добавить к тому же вопросу
     if let Ok(mut g) = CASES.lock() {
-        if let Some(c) = g.iter_mut().find(|c| c.exe.eq_ignore_ascii_case(&exe) && !hands(&exe)) { c.frozen.extend(fr); drop(g); unhold(); return; }
+        if let Some(c) = g.iter_mut().find(|c| c.exe.eq_ignore_ascii_case(&exe) && (!common || fr.is_empty())) { c.frozen.extend(fr); drop(g); unhold(); return; }
     }
     open_case(gen, exe, Why::Loot(l), fr);
 }
@@ -721,17 +941,19 @@ fn on_file(gen: u64, id: u32, at: u64, path: &str) {
 /// base — принятые записи: что было до Guard и что одобрено. Записи, о которых спрашиваем, туда не попадают, поэтому прежнее значение не теряется
 fn on_starts(gen: u64, base: &mut Starts) {
     if !live(gen) { return; }
+    // обход служб и заданий долгий, спешить с ним незачем
+    let slow = Prio::set(THREAD_PRIORITY_NORMAL);
     let new = starts(base);
+    drop(slow);
     let was_base = base.clone();
     let asked: Vec<(Place, String, String)> = cases().into_iter().filter_map(|c| match c.why { Why::Start { place, name, now, .. } => Some((place, name, now)), _ => None }).collect();
     base.retain(|k, _| new.contains_key(k) || asked.iter().any(|a| a.0 == k.0 && a.1 == k.1));
     for (k, c) in &new {
         if base.get(k) == Some(c) || asked.iter().any(|a| a.0 == k.0 && a.1 == k.1 && a.2 == *c) { continue; }
-        // в папке автозагрузки значение — уже готовый путь
-        let exe = if k.0 == Place::Folder { c.clone() } else { target(c) };
-        if trusted(&exe) { base.insert(k.clone(), c.clone()); continue; }
+        let exe = culprit(k, c);
+        if if k.0 == Place::Extension { from_store(c) } else { trusted(&exe) } { base.insert(k.clone(), c.clone()); continue; }
         // powershell и подобные запущены у многих: чужих не трогаем
-        let fr = if hands(&exe) { Vec::new() } else { hold(family(None, &exe)) };
+        let fr = if hands(&exe) || k.0 == Place::Extension { Vec::new() } else { hold(family(None, &exe)) };
         open_case(gen, exe, Why::Start { place: k.0, name: k.1.clone(), was: base.get(k).cloned(), now: c.clone() }, fr);
     }
     if *base != was_base || known().is_none() { save_base(gen, base); }
@@ -743,21 +965,24 @@ fn save_base(gen: u64, base: &Starts) { if let Ok(_g) = CASES.lock() { if live(g
 /// поддельные профили: появляются, только если такого браузера на компьютере нет
 fn decoys(on: bool) {
     let root = PathBuf::from(env("LOCALAPPDATA"));
-    for d in DECOYS {
+    for d in DECOYS.into_iter().chain([OLD_DECOY]) {
         let (dir, mark) = (root.join(d), root.join(d).join(".mimi guard"));
         if on {
-            if dir.exists() { continue; }
-            if std::fs::create_dir_all(dir.join("Default")).is_err() { continue; }
+            // своя приманка прежней версии дополняется, чужая папка остаётся как есть
+            if d == OLD_DECOY || dir.exists() && !mark.is_file() { continue; }
+            if std::fs::create_dir_all(dir.join(BAIT[3]).parent().unwrap()).is_err() { continue; }
             let _ = std::fs::write(&mark, "Приманка Mimi Guard. Удалится сама, если выключить Guard.");
             let mut db = b"SQLite format 3\0".to_vec();
             db.resize(4096, 0);
-            let _ = std::fs::write(dir.join(r"Default\Login Data"), &db);
-            let _ = std::fs::write(dir.join("Local State"), "{}");
-        } else if mark.is_file() {
+            for f in &BAIT[..2] { let _ = std::fs::write(dir.join(f), &db); }
+            let _ = std::fs::write(dir.join(BAIT[2]), "{}");
+            let _ = std::fs::write(dir.join(BAIT[3]), [0u8; 512]);
+        }
+        if (!on || d == OLD_DECOY) && mark.is_file() {
             // только своё: папку настоящего браузера не трогаем
-            for f in [r"Default\Login Data", "Local State", ".mimi guard"] { let _ = std::fs::remove_file(dir.join(f)); }
-            for f in [dir.join("Default"), dir.clone()] { let _ = std::fs::remove_dir(f); }
-            if let Some(p) = dir.parent() { let _ = std::fs::remove_dir(p); }
+            for f in BAIT.into_iter().chain([".mimi guard"]) { let _ = std::fs::remove_file(dir.join(f)); }
+            // пустые папки до самого корня; непустая не удалится
+            for f in dir.join(BAIT[3]).ancestors().skip(1).take_while(|f| *f != root) { let _ = std::fs::remove_dir(f); }
         }
     }
 }
@@ -779,6 +1004,7 @@ fn start() -> bool {
     if !is_admin() || RUNNING.swap(true, Ordering::SeqCst) { return false; }
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     thaw_left();
+    debug_right();
     let (tx, rx) = channel();
     if let Ok(mut s) = SINK.lock() { *s = Some(tx.clone()); }
     decoys(true);
@@ -786,6 +1012,7 @@ fn start() -> bool {
     watch_starts(gen, tx);
     std::thread::spawn(move || {
         unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2); }
+        urgent();
         // в первый раз всё имеющееся считается своим; потом сравнивается и то, что появилось без Guard
         let mut base = known().unwrap_or_else(|| starts(&Starts::new()));
         on_starts(gen, &mut base);
@@ -836,9 +1063,13 @@ mod tests {
         for (p, l) in [
             (r"\Local\Google\Chrome\User Data\Default\Login Data", Some(Loot::Browser)), (r"\Local\Microsoft\Edge\User Data\Profile 1\Network\Cookies", Some(Loot::Browser)),
             (r"\Roaming\Opera Software\Opera GX Stable\Login Data", Some(Loot::Browser)), (r"\Roaming\Mozilla\Firefox\Profiles\a.default\key4.db", Some(Loot::Browser)),
-            (r"\Local\Amigo\User Data\Default\Login Data", Some(Loot::Decoy)), (r"\Roaming\discord\Local Storage\leveldb\000005.ldb", Some(Loot::Discord)),
+            (r"\Local\Kometa\User Data\Default\Login Data", Some(Loot::Decoy)), (r"\Local\Orbitum\User Data\Default\Local Extension Settings\nkbihfbeogaeaoehlefnkodbefgpgknn\000003.log", Some(Loot::Decoy)),
+            (r"\Local\Google\Chrome\User Data\Default\Local Extension Settings\nkbihfbeogaeaoehlefnkodbefgpgknn\000005.ldb", Some(Loot::Wallet)), (r"\Local\Yandex\YandexBrowser\User Data\Default\Ya Passman Data", Some(Loot::Browser)),
+            (r"\Roaming\FileZilla\recentservers.xml", Some(Loot::Server)), (r"\Local\Riot Games\Riot Client\Data\RiotGamesPrivateSettings.yaml", Some(Loot::Game)), (r"\Local\Steam\local.vdf", Some(Loot::Steam)),
+            (r"\Roaming\atomic\Local Storage\leveldb\000003.log", Some(Loot::Wallet)), (r"\Roaming\Signal\sql\db.sqlite", Some(Loot::Chat)), (r"\Roaming\Telegram Desktop\tdata\D877F783D5D3EF8Cs", Some(Loot::Telegram)), (r"\Roaming\Bitwarden\data.json", Some(Loot::Vault)),
+            (r"\Roaming\discordbot\Local State", None), (r"\Roaming\FileZilla\filezilla.xml", None), (r"\Local\MyGame\Local Extension Settings\a\000003.log", None), (r"\Roaming\Signal\logs\main.txt", None), (r"\Roaming\discord\Local Storage\leveldb\000005.ldb", Some(Loot::Discord)),
             (r"\Roaming\Telegram Desktop\tdata\key_datas", Some(Loot::Telegram)), (r"\Roaming\Exodus\exodus.wallet\seed.seco", Some(Loot::Wallet)),
-            (r"\Local\Amigo\User Data", None), (r"\Local\Amigo\User Data\Default", None), (r"\Local\MyGame\Cookies", None), (r"\Local\MyGame\User Data\Default\Login Data", None), (r"\Roaming\game\debug.log", None), (r"\Local\Google\Chrome\User Data\Default\History", None),
+            (r"\Local\Kometa\User Data", None), (r"\Local\Kometa\User Data\Default", None), (r"\Local\MyGame\Cookies", None), (r"\Local\MyGame\User Data\Default\Login Data", None), (r"\Roaming\game\debug.log", None), (r"\Local\Google\Chrome\User Data\Default\History", None),
         ] {
             let p = format!("{u}{p}");
             assert_eq!(loot(&p), l, "{p}");
@@ -868,6 +1099,38 @@ mod tests {
         assert_eq!(sha256(&bad).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let _ = std::fs::remove_file(bad);
         assert!(!may_freeze(std::process::id(), r"C:\a.exe") && !may_freeze(4, "x") && !may_freeze(500, &format!(r"{w}\System32\lsass.exe")) && may_freeze(500, r"C:\a.exe"));
+    }
+
+    /// файл в папке Windows ещё не Windows
+    #[test]
+    fn windows_by_signature() {
+        let w = windir().to_string_lossy().into_owned();
+        assert!(catalogs(), "каталоги подписей не читаются");
+        for f in ["System32\\svchost.exe", "System32\\services.exe", "System32\\userinit.exe", "explorer.exe"] { assert!(genuine(&format!(r"{w}\{f}")), "{f}"); }
+        assert!(!in_catalog(&std::env::current_exe().unwrap().to_string_lossy()));
+        assert!(genuine(&format!(r"{w}\MimiOS\update\old\1_0\0")) && !genuine(&format!(r"{w}\MimiOS2\a.exe")));
+        // журналы лежат прямо в папке Windows, и подписи у них нет
+        let logs: Vec<String> = std::fs::read_dir(&w).unwrap().flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| p.to_lowercase().ends_with(".log")).collect();
+        println!("журналов: {}", logs.len());
+        for l in logs { assert!(of_windows(&l) && !genuine(&l), "поверили из-за папки: {l}"); }
+        // ни один настоящий процесс Windows нельзя принять за чужой
+        let bad: Vec<String> = all().into_iter().filter(|p| of_windows(&p.2) && !hands(&p.2) && Path::new(&p.2).is_file() && !genuine(&p.2)).map(|p| p.2).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        let odd: Vec<String> = all().into_iter().filter(|p| p.2.to_lowercase().ends_with("svchost.exe") && hollow(p.0, &p.2)).map(|p| p.2).collect();
+        assert!(odd.is_empty(), "настоящий svchost принят за поддельный");
+    }
+
+    #[test]
+    fn reads_values() {
+        let w = windir().to_string_lossy().into_owned();
+        let k = |i: usize| (Place::Value, value_id(i));
+        assert!(trusted(&culprit(&k(0), &format!(r"{w}\system32\userinit.exe,"))));
+        assert_eq!(culprit(&k(0), &format!(r"{w}\system32\userinit.exe,C:\a\bad.exe")), r"C:\a\bad.exe");
+        assert!(trusted(&culprit(&k(1), "explorer.exe")));
+        assert_eq!(culprit(&k(4), r"C:\a\bad.dll"), r"C:\a\bad.dll");
+        assert!(from_store("abc") && from_store("abc;https://clients2.google.com/service/update2/crx") && !from_store("abc;https://clients2.google.com.bad.ru/x") && !from_store("abc;file:///C:/a.xml"));
+        // на чистом компьютере новые места не дают ложных тревог
+        for (k, c) in starts(&Starts::new()) { if matches!(k.0, Place::Value) { assert!(trusted(&culprit(&k, &c)), "{k:?} {c}"); } }
     }
 
     #[test]
@@ -910,7 +1173,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("guard_victim.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        let tick = || std::fs::read_to_string(exe.with_extension("tick")).unwrap_or_default();
+        // программа переписывает файл каждые 2 мс, и между «очистить» и «записать» он пуст
+        let tick = || { for _ in 0..40 { if let Ok(t) = std::fs::read_to_string(exe.with_extension("tick")) { if !t.is_empty() { return t; } } std::thread::sleep(Duration::from_millis(1)); } String::new() };
         let run = |t: &str| { use std::os::windows::process::CommandExt; std::process::Command::new(&exe).args(["--ignored", "--exact", "sys::guard::tests::victim"]).env("GUARD_VICTIM", t).creation_flags(0x0800_0000).spawn().unwrap() };
         let still = || { std::thread::sleep(Duration::from_millis(100)); let a = tick(); std::thread::sleep(Duration::from_millis(400)); a == tick() };
 
@@ -993,12 +1257,36 @@ mod tests {
         give_back(&jailed()[0].0).unwrap();
         assert!(exe.is_file() && jailed().is_empty());
 
+        // скрытые места: сценарий входа и расширение, навязанное браузеру. Отмена убирает запись
+        const BRAVE: &str = r"SOFTWARE\Policies\BraveSoftware";
+        let had = reg_open(HKCU, BRAVE, false).map(reg_close).is_some();
+        for (root, key, name, val) in [(HKCU, "Environment", "UserInitMprLogonScript", exe.to_string_lossy().into_owned()), (HKCU, FORCED[2], "77", "mimiguardtest;https://example.invalid/a.xml".to_string())] {
+            assert!(reg_text(root, key, name).is_none(), "место занято: {key}");
+            assert!(reg_set_str(root, key, name, &val));
+            on_starts(gen, &mut old);
+            assert_eq!(cases().len(), 1, "{key}");
+            decide(cases()[0].id, Verdict::Undo).unwrap();
+            assert!(reg_text(root, key, name).is_none(), "{key}: запись осталась");
+            on_starts(gen, &mut old);
+            assert!(cases().is_empty());
+        }
+        if !had { unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKCU, wide(BRAVE).as_ptr()); } }
+        // вторая копия под другим именем закрывается вместе с первой
+        let twin = dir.join("other_name.exe");
+        std::fs::copy(&exe, &twin).unwrap();
+        let mut second = std::process::Command::new(&twin).args(["--ignored", "--exact", "sys::guard::tests::victim"]).env("GUARD_VICTIM", "idle").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(twins(&exe.to_string_lossy()).iter().map(|p| p.id).collect::<Vec<_>>(), vec![second.id()]);
+        assert!(finish(pid(second.id()).unwrap()));
+        assert!(!second.wait().unwrap().success());
+
         // 3. разрешённая программа больше вопросов не вызывает
         allow(&exe.to_string_lossy());
         assert!(trusted(&exe.to_string_lossy()));
 
         // 4. цена наблюдения
         let cpu = || unsafe { let (mut c, mut x, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed(); GetProcessTimes(GetCurrentProcess(), &mut c, &mut x, &mut k, &mut u); (k.dwLowDateTime as u64 + u.dwLowDateTime as u64) / 10_000 };
+        while rx.try_recv().is_ok() {}
         let a = cpu();
         std::thread::sleep(Duration::from_secs(5));
         println!("процессорного времени за 5 секунд: {} мс", cpu() - a);
@@ -1011,6 +1299,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1200));
         assert_eq!(hold(vec![pid(ch.id()).unwrap()]).len(), 1);
         assert!(still());
+        println!("записано замороженных: {:?}", reg_multi(HKLM, REG, "Frozen"));
         thaw_left();
         assert!(!still(), "потерянный процесс остался замороженным");
         ch.kill().unwrap();
