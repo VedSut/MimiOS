@@ -24,6 +24,7 @@ pub enum Ic {
     Desktop, Drive, Usb, Eye, Hide, Task, Globe, Calc, Clock, Heart, Sliders, Tray,
     Cloud, Rain, Snow, Fog, Storm, PartSun,
     Play, Pause, PrevTrack, NextTrack, Gamepad, Columns, Camera, VirusTotal,
+    Mouse, Headset, Bolt,
 }
 
 struct P { pb: PathBuilder, x: f32, y: f32, k: f32 }
@@ -210,6 +211,9 @@ pub fn icon(c: &mut Canvas, ic: Ic, x: f32, y: f32, size: f32, col: Rgba) {
         Ic::NextTrack => { let mut f = P::new(x, y, size); f.m(6.0, 6.0).l(15.5, 12.0).l(6.0, 18.0).z().rr(16.0, 6.0, 2.6, 12.0, 1.0); fill = f.finish(); }
         Ic::PrevTrack => { let mut f = P::new(x, y, size); f.m(18.0, 6.0).l(8.5, 12.0).l(18.0, 18.0).z().rr(5.4, 6.0, 2.6, 12.0, 1.0); fill = f.finish(); }
         Ic::Gamepad => { p.rr(3.5, 7.5, 17.0, 10.0, 5.0).m(8.0, 10.5).l(8.0, 14.5).m(6.0, 12.5).l(10.0, 12.5).circ(15.5, 11.5, 0.8).circ(17.0, 13.8, 0.8); }
+        Ic::Mouse => { p.rr(6.5, 3.5, 11.0, 17.0, 5.5).m(12.0, 7.5).l(12.0, 10.5); }
+        Ic::Headset => { p.arc(12.0, 12.5, 8.0, -90.0, 90.0).rr(3.5, 12.5, 4.0, 7.0, 1.8).rr(16.5, 12.5, 4.0, 7.0, 1.8); }
+        Ic::Bolt => { let mut f = P::new(x, y, size); f.m(13.5, 2.5).l(5.5, 13.5).l(11.0, 13.5).l(10.0, 21.5).l(18.5, 10.0).l(12.8, 10.0).z(); fill = f.finish(); }
         Ic::Columns => { p.rr(3.5, 5.0, 17.0, 14.0, 2.5).m(10.0, 5.0).l(10.0, 19.0).m(10.0, 12.0).l(20.5, 12.0); }
         Ic::Camera => { p.rr(3.5, 7.0, 17.0, 12.0, 2.5).circ(12.0, 13.0, 3.3).m(9.0, 7.0).l(10.0, 4.8).l(14.0, 4.8).l(15.0, 7.0); }
         Ic::Keyboard => { p.rr(3.0, 7.0, 18.0, 10.5, 2.0).m(7.0, 14.0).l(17.0, 14.0).m(6.5, 10.5).l(7.0, 10.5).m(10.0, 10.5).l(10.5, 10.5).m(13.5, 10.5).l(14.0, 10.5).m(17.0, 10.5).l(17.5, 10.5); }
@@ -227,6 +231,21 @@ pub fn icon(c: &mut Canvas, ic: Ic, x: f32, y: f32, size: f32, col: Rgba) {
     }
     if let Some(path) = p.finish() { c.path_stroke(&path, sw, col); }
     if let Some(f) = fill { c.path_fill(&f, col); }
+}
+
+/// кольцо заряда: тонкая дуга убывает от верхней точки, внутри значок устройства.
+/// bolt — на зарядке: молния в вырезе кольца, цвет выреза — цвет подложки
+pub fn charge_ring(c: &mut Canvas, cx: f32, cy: f32, r: f32, width: f32, frac: f32, ic: Ic, size: f32, col: Rgba, bolt: Option<Rgba>) {
+    use std::f32::consts::TAU;
+    let f = frac.clamp(0.0, 1.0);
+    c.ring(cx, cy, r, width, col.a((col.3 as f32 * 0.2) as u8));
+    if f > 0.995 { c.ring(cx, cy, r, width, col); } else if f > 0.0 { c.arc(cx, cy, r, 0.0, TAU * f, width, col); }
+    icon(c, ic, cx - size / 2.0, cy - size / 2.0, size, col);
+    if let Some(bg) = bolt {
+        let (b, k) = (r * 0.42, r * 0.72);
+        c.circle(cx + k, cy + k, b, bg);
+        icon(c, Ic::Bolt, cx + k - b * 0.86, cy + k - b * 0.86, b * 1.72, col);
+    }
 }
 
 // ------------------------------------------------------------------ кнопки
