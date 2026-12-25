@@ -3,6 +3,7 @@ package app.mimios.phone.core
 import android.net.Uri
 import android.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentSkipListMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +34,8 @@ data class Event(val at: Long, val title: String, val body: String, val guard: B
 enum class Way { Up, Down }
 data class Move(val id: Long, val name: String, val size: Long, val done: Long, val way: Way, val error: String? = null, val ready: Boolean = false, val uri: Uri? = null)
 
+private const val POWER = "power:"
+
 /** Всё, что известно о компьютере. Меняет только служба связи, экраны читают */
 object Pc {
     val status = MutableStateFlow(Status.None)
@@ -48,6 +51,8 @@ object Pc {
 
     private val next = AtomicLong(1)
     private val waits = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
+    /** перемены, о которых попросили, а компьютер ещё не ответил: сводка, посланная до просьбы, не должна вернуть кнопку назад */
+    private val hopes = ConcurrentSkipListMap<Long, (PcState) -> PcState>()
     /** послать сообщение компьютеру; ставит служба, пока связь есть */
     @Volatile var post: (suspend (JsonObject) -> Boolean)? = null
 
@@ -56,13 +61,29 @@ object Pc {
         val send = post ?: return Result.failure(Exception("Компьютер не на связи"))
         val n = next.getAndIncrement()
         val wait = CompletableDeferred<JsonObject>().also { waits[n] = it }
+        hope(op, f.toMap())?.let { h -> hopes[n] = h; state.update { it?.let(h) } }
         try {
             val m = buildJsonObject { put("op", op); put("n", n); for ((k, v) in f) when (v) { is String -> put(k, v); is Boolean -> put(k, v); is Number -> put(k, v); else -> put(k, JsonNull) } }
             if (!send(m)) return Result.failure(Exception("Компьютер не на связи"))
             val r = withTimeoutOrNull(12_000) { wait.await() } ?: return Result.failure(Exception("Компьютер не ответил"))
             return r.str("err").let { if (it.isEmpty()) Result.success(r) else Result.failure(Exception(it)) }
-        } finally { waits.remove(n) }
+        } finally { waits.remove(n); hopes.remove(n) }
     }
+    /** что станет на экране, не дожидаясь ответа */
+    private fun hope(op: String, f: Map<String, Any?>): ((PcState) -> PcState)? {
+        val on = f["on"] as? Boolean ?: return null
+        val id = f["id"] as? String
+        return when {
+            op == "mute" -> { s -> s.copy(mute = on) }
+            op != "mode" || id == null -> null
+            !id.startsWith(POWER) -> { s -> s.copy(modes = s.modes.map { if (it.id == id) it.copy(on = on) else it }) }
+            // схема питания всегда одна: новая гасит прежнюю, а выключить саму нельзя
+            on -> { s -> s.copy(modes = s.modes.map { if (it.id.startsWith(POWER)) it.copy(on = it.id == id) else it }) }
+            else -> null
+        }
+    }
+    /** сводка с компьютера */
+    fun seen(s: PcState) { state.value = hopes.values.fold(s) { a, h -> h(a) } }
     fun answered(j: JsonObject) { j.long("re")?.let { waits.remove(it)?.complete(j) } }
     fun lost() { post = null; waits.values.forEach { it.complete(buildJsonObject { put("err", "Связь прервалась") }) }; waits.clear(); state.value = null }
 

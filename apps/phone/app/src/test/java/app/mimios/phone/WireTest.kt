@@ -70,7 +70,7 @@ class WireTest {
     }
 
     /** то же через посредника: MIMI_EXE и MIMI_RELAY */
-    @Test fun throughTheRelay() {
+    @Test(timeout = 90_000) fun throughTheRelay() {
         val (exe, base) = System.getenv("MIMI_EXE") to System.getenv("MIMI_RELAY")
         assumeTrue(exe != null && base != null)
         val dir = File(System.getProperty("java.io.tmpdir"), "mimi_far_${System.nanoTime()}")
@@ -127,7 +127,7 @@ class WireTest {
     }
 
     /** настоящий сервер: MIMI_EXE — путь к Mimi.exe. Слушает только 127.0.0.1 */
-    @Test fun realServer() {
+    @Test(timeout = 90_000) fun realServer() {
         val exe = System.getenv("MIMI_EXE")
         assumeTrue(exe != null)
         val dir = File(System.getProperty("java.io.tmpdir"), "mimi_kt_${System.nanoTime()}")

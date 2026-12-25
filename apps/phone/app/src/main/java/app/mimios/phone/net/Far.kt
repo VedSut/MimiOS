@@ -45,6 +45,7 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
     private var go = false
     private var over = false
     @Volatile private var wait = 0
+    private var ear: Thread? = null
 
     /** адрес компьютера здесь не нужен: посредник сам знает, кого звать */
     override fun connect(to: SocketAddress?, timeout: Int) {
@@ -73,7 +74,7 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
         val good = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest(ascii(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
         if (lines.none { it.substringBefore(':').equals("Sec-WebSocket-Accept", true) && it.substringAfter(':').trim() == good }) throw IOException("Посредник не ответил")
         raw.soTimeout = 0
-        Thread(::listen, "mimi-far").apply { isDaemon = true }.start()
+        ear = Thread(::listen, "mimi-far").apply { isDaemon = true; start() }
         synchronized(lock) {
             val end = System.nanoTime() + 8_000_000_000
             while (!go && !over) { val left = (end - System.nanoTime()) / 1_000_000; if (left <= 0) break; lock.wait(left) }
@@ -159,5 +160,16 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
     override fun setSoTimeout(ms: Int) { wait = ms }
     override fun setTcpNoDelay(on: Boolean) {}
     override fun setKeepAlive(on: Boolean) {}
-    override fun close() { synchronized(lock) { over = true; lock.notifyAll() }; runCatching { raw.close() }; super.close() }
+    /** сначала попрощаться: если просто оборвать, последнее сообщение иногда не доходит. Вызывают и из потока экрана, поэтому ждёт отдельный поток */
+    override fun close() {
+        val first = synchronized(lock) { !over.also { over = true; lock.notifyAll() } }
+        val e = ear
+        if (e == null) runCatching { raw.close() }
+        else if (first) Thread({
+            Thread({ runCatching { frame(8, byteArrayOf(3, 0xE8.toByte()), 0, 2) } }, "mimi-bye").apply { isDaemon = true }.start()
+            e.join(3000)
+            runCatching { raw.close() }
+        }, "mimi-far-end").apply { isDaemon = true }.start()
+        super.close()
+    }
 }

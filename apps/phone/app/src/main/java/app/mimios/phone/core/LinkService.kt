@@ -74,7 +74,7 @@ class LinkService : Service() {
             combine(Pc.shown, Pc.status) { a, b -> a to b }.collectLatest { (on, st) ->
                 if (st != Status.Online) return@collectLatest
                 if (!on) { Pc.ask("watch", "on" to false); return@collectLatest }
-                while (true) { Pc.ask("watch", "on" to true).onSuccess { Pc.state.value = readState(it) }; delay(12_000) }
+                while (true) { Pc.ask("watch", "on" to true).onSuccess { Pc.seen(readState(it)) }; delay(12_000) }
             }
         }
         scope.launch { Pc.state.collectLatest { s -> val k = s?.song?.key.orEmpty(); if (k.isNotEmpty() && Pc.cover.value?.first != k) Pc.ask("cover", "key" to k).onSuccess { picture(it.str("png"))?.let { p -> Pc.cover.value = k to p } } } }
@@ -218,7 +218,7 @@ class LinkService : Service() {
                     if ("re" in j) { Pc.answered(j); continue }
                     when (j.str("ev")) {
                         "hi" -> { j.str("pc").takeIf { it.isNotEmpty() }?.let { store.renamed(it); Pc.name.value = it }; store.far = j.flag("far"); Pc.post = post; Pc.status.value = Status.Online }
-                        "state" -> Pc.state.value = readState(j)
+                        "state" -> Pc.seen(readState(j))
                         "files" -> { val (was, now) = Pc.files.value to readFiles(j); Pc.files.value = now; Notes.files(this@LinkService, now.filter { f -> was.none { it.id == f.id } }) }
                         "guard" -> quests(readQuests(j))
                         "note" -> { event(Event(System.currentTimeMillis(), j.str("title"), j.str("body"), false)); Notes.note(this@LinkService, j.str("title"), j.str("body")) }

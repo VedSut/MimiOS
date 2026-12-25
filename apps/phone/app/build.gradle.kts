@@ -22,8 +22,8 @@ android {
         minSdk = 31
         // с 37 понадобится разрешение ACCESS_LOCAL_NETWORK: до него хватает INTERNET
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.1.1"
         androidResources { localeFilters += "ru" }
     }
     signingConfigs {
