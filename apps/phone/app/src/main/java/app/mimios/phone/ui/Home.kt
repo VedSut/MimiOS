@@ -102,7 +102,7 @@ fun Home(want: String?, wanted: () -> Unit) {
                 (slideInHorizontally(spring(stiffness = 500f)) { it / 8 * d } + fadeIn(tween(200))) togetherWith (slideOutHorizontally(spring(stiffness = 500f)) { -it / 8 * d } + fadeOut(tween(120)))
             }, label = "tab") { t ->
                 if (t == -1) Setup(app, fresh, { fresh = it }, { toast = it }) { again = true }
-                else if (status != Status.Online && t < 2) Offline(status) { LinkService.start(c) }
+                else if (status != Status.Online && t < 2) Offline(status, app.store.far) { LinkService.start(c) }
                 else when (Tab.entries[t]) {
                     Tab.Remote -> Remote(state, cover, quests, Inset, { op, f -> tell(op, f) }, ::answer) { w -> if (w.ask.isEmpty()) tell("power", arrayOf("do" to w.op)) { toast = "Компьютер заблокирован" } else power = w }
                     Tab.Apps -> Apps(apps, icons, Inset, { a -> tell("stop", arrayOf("id" to a.id, "hard" to false)) { delay(700); load() } }) { halt = it }
@@ -152,7 +152,7 @@ fun Header(title: String, s: Status, settings: Boolean, gear: () -> Unit) = Row(
             val dot by animateColorAsState(if (s == Status.Online) pal.ok else pal.warn, label = "dot")
             Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
             Spacer(Modifier.width(7.dp))
-            T(when (s) { Status.Online -> "На связи"; Status.NoNet -> "Нет домашней сети"; Status.Unlinked -> "Не узнаёт этот телефон"; Status.Away -> "Не отвечает"; else -> "Ищу…" }, 13.5.sp, M, pal.muted)
+            T(when (s) { Status.Online -> "На связи"; Status.NoNet -> "Нет сети"; Status.Unlinked -> "Не узнаёт этот телефон"; Status.Away -> "Не отвечает"; else -> "Ищу…" }, 13.5.sp, M, pal.muted)
         }
     }
     Round(if (settings) Icons.Rounded.Close else Icons.Rounded.Settings, if (settings) "Закрыть настройки" else "Настройки", 48.dp, pal.card, click = gear)
@@ -175,11 +175,11 @@ fun Bottom(tab: Tab, count: Int, modifier: Modifier, go: (Tab) -> Unit) = Row(mo
 }
 
 @Composable
-fun Offline(s: Status, again: () -> Unit) = Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Inset), horizontalAlignment = Alignment.CenterHorizontally) {
+fun Offline(s: Status, far: Boolean = false, again: () -> Unit) = Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Inset), horizontalAlignment = Alignment.CenterHorizontally) {
     val (img, t, d) = when (s) {
-        Status.NoNet -> Triple(R.drawable.mimi_sit, "Телефон не в домашней сети", "Подключись к своему Wi-Fi. Вне дома связь работает, только если на телефоне включён VPN в домашнюю сеть.")
+        Status.NoNet -> if (far) Triple(R.drawable.mimi_sit, "Нет интернета", "Подключись к Wi-Fi или включи мобильный интернет.") else Triple(R.drawable.mimi_sit, "Телефон не в домашней сети", "Подключись к своему Wi-Fi. Чтобы связь работала и вне дома, включи её на компьютере, пока телефон рядом: Mimi Care, вкладка «Телефон».")
         Status.Unlinked -> Triple(R.drawable.mimi_oops, "Компьютер не узнаёт этот телефон", "Скорее всего, его отвязали. Если нет, подожди: бывает, что в чужой сети отвечает другое устройство. Подключить заново можно в настройках.")
-        Status.Away -> Triple(R.drawable.mimi_oops, "Компьютер не отвечает", "Он выключен, спит или в другой сети. Проверь и то, что в Mimi Care, во вкладке «Телефон», связь включена.")
+        Status.Away -> Triple(R.drawable.mimi_oops, "Компьютер не отвечает", if (far) "Он выключен, спит или без интернета. Проверь и то, что в Mimi Care, во вкладке «Телефон», связь включена." else "Он выключен, спит или в другой сети. Проверь и то, что в Mimi Care, во вкладке «Телефон», связь включена. Для связи вне дома там есть отдельный переключатель.")
         else -> Triple(R.drawable.mimi_work, "Ищу компьютер", "Обычно это пара секунд.")
     }
     Says(img, t, d) { Spacer(Modifier.height(8.dp)); if (s == Status.Searching || s == Status.None) Dots() else Button("Попробовать сейчас", icon = Icons.Rounded.Refresh, click = again) }
@@ -213,7 +213,7 @@ fun Setup(app: App, fresh: kotlin.Pair<String, String>?, found: (kotlin.Pair<Str
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { Button("Подключить заново", Modifier.weight(1f), Look.Soft) { again() }; Button("Забыть", Modifier.weight(1f), Look.Soft) { sure = true } }
             }
             Head("Как это работает")
-            Card { T("Телефон говорит с компьютером напрямую, по домашней сети. Всё зашифровано, чужих серверов нет.\n\nВне дома связь есть, только если телефон подключён к домашней сети через VPN.\n\nЧтобы ответить «Разрешить» на вопрос Guard, понадобится отпечаток, лицо или PIN.", 14.5.sp, M, pal.muted) }
+            Card { T("Дома телефон говорит с компьютером напрямую, по домашней сети.\n\nВне дома связь идёт через сервер-посредник, если на компьютере включено «Связь вне дома». Всё зашифровано ключом, который есть только у телефона и компьютера: посредник пересылает данные, но прочесть их не может.\n\nЧтобы ответить «Разрешить» на вопрос Guard, понадобится отпечаток, лицо или PIN.", 14.5.sp, M, pal.muted) }
             Head("Приложение")
             Card {
                 if (fresh != null) { Line("Есть версия ${fresh.first}", "Браузер скачает файл, установку подтвердишь ты", Icons.Rounded.SystemUpdate); Button("Скачать", Modifier.fillMaxWidth()) { runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fresh.second))) } } }

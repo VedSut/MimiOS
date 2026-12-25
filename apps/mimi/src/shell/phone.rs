@@ -114,7 +114,7 @@ fn attend(gen: u64, c: spawn::Child) -> Option<String> {
     let tx = writer(c.to);
     let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Компьютер".into());
     let _ = tx.try_send(obj! { "pc" => pc, "dir" => crate::care::phone::folder().to_string_lossy().to_string() });
-    let ok = sh(|s| { let ok = live(gen); if ok { let _ = tx.try_send(list(&s.phones)); s.tx = Some(tx); s.stop = Some(stop); } ok });
+    let ok = sh(|s| { let ok = live(gen); if ok { let _ = tx.try_send(list(&s.phones)); let _ = tx.try_send(obj! { "do" => "far", "on" => store::far() }); s.tx = Some(tx); s.stop = Some(stop); } ok });
     if !ok { return None; }
     let mut r = BufReader::new(c.from);
     let mut fail = None;
@@ -536,11 +536,13 @@ impl Idle {
 
 const W: f32 = 620.0;
 const PAD: f32 = 28.0;
+/// строки внизу ниже обычных: окно должно помещаться на экран высотой 768
+const LOW: f32 = 56.0;
 const ROW: f32 = 64.0;
 
 /// view — то, что рисуется: снимок общего состояния
 #[derive(Default)]
-struct Win { on: bool, walled: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(u64, String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, no_admin: bool }
+struct Win { on: bool, walled: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(u64, String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, far: bool, no_admin: bool }
 
 fn with_w<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> { host::with_view(WND.load(Ordering::SeqCst) as HWND, |v| f(unsafe { &mut *(v as *mut dyn View as *mut Win) })) }
 
@@ -590,12 +592,13 @@ impl Win {
         });
         self.notes = store::wants("Notes");
         self.guard = store::wants("Guard");
+        self.far = store::far();
     }
     fn height(&self) -> f32 {
         if self.pair.is_some() { return 330.0; }
         if !self.on { return 360.0; }
         let list = if self.phones.is_empty() { 0.0 } else { 32.0 + ROW * self.phones.len() as f32 + 20.0 };
-        96.0 + ROW + 20.0 + 252.0 + 20.0 + list + ROW * 2.0 + 24.0
+        96.0 + ROW + 20.0 + 252.0 + 20.0 + list + LOW * 3.0 + 24.0
     }
 }
 
@@ -654,7 +657,7 @@ impl View for Win {
         }
 
         ui.c.text(F::Extra, 22.0, ix, y + 42.0, p.ink, "Mimi на телефоне");
-        ui.c.text_fit(F::Medium, 14.0, ix, y + 66.0, iw - 60.0, p.muted, "Работает дома, по твоей сети, без чужих серверов.");
+        ui.c.text_fit(F::Medium, 14.0, ix, y + 66.0, iw - 60.0, p.muted, if self.far { "Дома связь идёт по твоей сети, вне дома — через интернет." } else { "Работает дома, по твоей сети, без чужих серверов." });
         let mut ty = y + 88.0;
         group(ui, ix, ty, iw, ROW);
         let state = match (&self.fail, self.on, self.ready) { (_, false, _) if self.no_admin => "Нужны права администратора: войди под своей учётной записью", (Some(e), ..) => e.as_str(), (_, false, _) => "Сейчас выключена: компьютер телефонам не отвечает", (_, _, false) => "Включаю…", _ if self.walled => "Включена, но брандмауэр может не пустить телефон", _ => "Включена" };
@@ -691,7 +694,7 @@ impl View for Win {
         let (t, d) = if show_app { ("Приложение для Android", "Наведи камеру на код и скачай файл MimiPhone. Телефон спросит, можно ли ставить приложения из браузера: разреши.") }
             else if live.is_some() { ("Наведи приложение на код", "Открой Mimi на телефоне и нажми «Подключить». Код действует две минуты и только один раз.") }
             else if self.code.is_some() { ("Код устарел", "Покажи новый: старый больше не действует.") }
-            else { ("Подключи телефон", "Телефон должен быть в той же сети, что и компьютер. Вне дома связь работает, только если у телефона есть VPN в домашнюю сеть.") };
+            else { ("Подключи телефон", "Телефон должен быть в той же сети, что и компьютер. После подключения связь можно включить и вне дома: переключатель внизу.") };
         ui.c.text_fit(F::Extra, 17.0, tx, ty + 44.0, tw, p.ink, t);
         for (i, l) in ui.c.wrap(F::Medium, 13.5, d, tw).iter().take(6).enumerate() { ui.c.text(F::Medium, 13.5, tx, ty + 70.0 + i as f32 * 19.5, p.muted, l); }
         if button(ui, tx, ty + 150.0 + 36.0, tw, 38.0, if show_app { "Назад" } else { "Где взять приложение" }, Btn::Soft) { self.store = if show_app { None } else { qr::make(SITE) }; }
@@ -716,12 +719,19 @@ impl View for Win {
             }
             ty += ROW * self.phones.len() as f32 + 20.0;
         }
-        group(ui, ix, ty, iw, ROW * 2.0);
-        row_text(ui, ix, ty, iw, ROW, "Вопросы Guard", "Телефон покажет, что остановил Guard, и передаст твой ответ", 90.0);
-        if toggle(ui, ix + iw - 72.0, ty + 18.0, self.guard) { self.guard = !self.guard; store::set_wants("Guard", self.guard); guard_changed(); }
-        hairline(ui, ix, ty + ROW, iw);
-        row_text(ui, ix, ty + ROW, iw, ROW, "Уведомления Mimi", "Готовые файлы, таймеры, напоминания", 90.0);
-        if toggle(ui, ix + iw - 72.0, ty + ROW + 18.0, self.notes) { self.notes = !self.notes; store::set_wants("Notes", self.notes); }
+        group(ui, ix, ty, iw, LOW * 3.0);
+        row_text(ui, ix, ty, iw, LOW, "Связь вне дома", "Через сервер-посредник: он видит только зашифрованные данные", 90.0);
+        if toggle(ui, ix + iw - 72.0, ty + 14.0, self.far) {
+            let v = !self.far;
+            if store::set_far(v) { self.far = v; tell(obj! { "do" => "far", "on" => v }); } else { sh(|s| s.fail = Some("Не получилось сохранить настройку".into())); }
+        }
+        ty += LOW;
+        hairline(ui, ix, ty, iw);
+        row_text(ui, ix, ty, iw, LOW, "Вопросы Guard", "Телефон покажет, что остановил Guard, и передаст твой ответ", 90.0);
+        if toggle(ui, ix + iw - 72.0, ty + 14.0, self.guard) { self.guard = !self.guard; store::set_wants("Guard", self.guard); guard_changed(); }
+        hairline(ui, ix, ty + LOW, iw);
+        row_text(ui, ix, ty + LOW, iw, LOW, "Уведомления Mimi", "Готовые файлы, таймеры, напоминания", 90.0);
+        if toggle(ui, ix + iw - 72.0, ty + LOW + 14.0, self.notes) { self.notes = !self.notes; store::set_wants("Notes", self.notes); }
     }
 }
 

@@ -42,20 +42,30 @@ class LinkService : Service() {
     private val nets = ConcurrentHashMap<Network, NetworkCapabilities>()
     private val store by lazy { (application as App).store }
     @Volatile private var live: Link? = null
+    /** сеть, через которую Android выходит в интернет, и та, через которую связь идёт сейчас, если она идёт через посредника */
+    @Volatile private var web: Network? = null
+    @Volatile private var via: Network? = null
 
     private val watcher = object : ConnectivityManager.NetworkCallback() {
-        override fun onCapabilitiesChanged(n: Network, c: NetworkCapabilities) { if (nets.put(n, c) == null) kick.trySend(Unit) }
+        override fun onCapabilitiesChanged(n: Network, c: NetworkCapabilities) { if (nets.put(n, c) == null) { again(); kick.trySend(Unit) } }
         override fun onLost(n: Network) { nets.remove(n); kick.trySend(Unit) }
     }
+    private val online = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) { web = n; if (via != null && via != n) again(); kick.trySend(Unit) }
+        override fun onLost(n: Network) { if (web == n) web = null; kick.trySend(Unit) }
+    }
+    /** связь через посредника начать заново: может быть, теперь компьютер виден и напрямую */
+    private fun again() { if (via != null) live?.close() }
     private val screen = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { kick.trySend(Unit) } }
 
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        // домашняя сеть, провод или VPN до дома. Мобильная сеть сюда не входит: через неё искать компьютер незачем
+        // домашняя сеть, провод или VPN до дома. Мобильная сеть сюда не входит: напрямую через неё компьютер не виден
         val r = NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).addTransportType(NetworkCapabilities.TRANSPORT_WIFI).addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET).addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
         getSystemService(ConnectivityManager::class.java).registerNetworkCallback(r, watcher)
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(online)
         registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_ON))
         scope.launch { run() }
         scope.launch { Pc.status.collectLatest { Notes.ongoing(this@LinkService, it) } }
@@ -82,7 +92,7 @@ class LinkService : Service() {
     }
 
     override fun onDestroy() {
-        runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(watcher) }
+        for (w in listOf(watcher, online)) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(w) }
         runCatching { unregisterReceiver(screen) }
         live?.close()
         scope.cancel()
@@ -99,7 +109,7 @@ class LinkService : Service() {
         while (true) {
             val pc = store.pc ?: break
             Pc.name.value = pc.name
-            if (nets.isEmpty()) { Pc.status.value = Status.NoNet; kick.receive(); bad = 0; continue }
+            if (nets.isEmpty() && !(store.far && web != null)) { Pc.status.value = Status.NoNet; kick.receive(); bad = 0; continue }
             if (Pc.status.value != Status.Away && Pc.status.value != Status.Unlinked) Pc.status.value = Status.Searching
             val r = runCatching { withContext(Dispatchers.IO) { reach(pc) } }
             val l = r.getOrNull()
@@ -124,9 +134,19 @@ class LinkService : Service() {
         stopSelf()
     }
 
-    /** прежний адрес, а если компьютера там нет — поиск по сети */
+    /** напрямую, а если компьютер не виден и это разрешено — через посредника */
     private fun reach(pc: Saved): Link {
         val k = Vault.sealer(pc.alias) ?: throw IOException("Ключ потерян")
+        via = null
+        val near = runCatching { if (nets.isEmpty()) throw IOException("Компьютер не найден"); beside(pc, k) }
+        val net = web
+        if (near.isSuccess || !store.far || net == null) return near.getOrThrow()
+        return try { far(pc, k).also { via = net } } catch (e: IOException) { throw near.exceptionOrNull() as? Refused ?: e }
+    }
+    private fun far(pc: Saved, k: Sealer) = dial(Far(room(k)), InetSocketAddress(0), false, pc.id, k).first
+
+    /** прежний адрес, а если компьютера там нет — поиск по сети */
+    private fun beside(pc: Saved, k: Sealer): Link {
         var last: Throwable? = null
         fun attempt(host: InetAddress, port: Int): Link? {
             for (s in sockets()) try { return dial(s, InetSocketAddress(host, port), false, pc.id, k).first } catch (e: Throwable) { if (last !is Refused || e is Refused) last = e }
@@ -188,11 +208,12 @@ class LinkService : Service() {
                     awake.acquire(4000)
                     if ("re" in j) { Pc.answered(j); continue }
                     when (j.str("ev")) {
-                        "hi" -> { j.str("pc").takeIf { it.isNotEmpty() }?.let { store.renamed(it); Pc.name.value = it }; Pc.post = post; Pc.status.value = Status.Online }
+                        "hi" -> { j.str("pc").takeIf { it.isNotEmpty() }?.let { store.renamed(it); Pc.name.value = it }; store.far = j.flag("far"); Pc.post = post; Pc.status.value = Status.Online }
                         "state" -> Pc.state.value = readState(j)
                         "files" -> { val (was, now) = Pc.files.value to readFiles(j); Pc.files.value = now; Notes.files(this@LinkService, now.filter { f -> was.none { it.id == f.id } }) }
                         "guard" -> quests(readQuests(j))
                         "note" -> { event(Event(System.currentTimeMillis(), j.str("title"), j.str("body"), false)); Notes.note(this@LinkService, j.str("title"), j.str("body")) }
+                        "far" -> store.far = j.flag("on")
                         "unlinked" -> { gone = true; break }
                     }
                 }
@@ -216,6 +237,7 @@ class LinkService : Service() {
     private fun side(pc: Saved): Link {
         val k = Vault.sealer(pc.alias) ?: throw IOException("Ключ потерян")
         val now = store.pc ?: pc
+        if (via != null) return far(now, k)
         var last: Throwable? = null
         for (s in sockets()) try { return dial(s, InetSocketAddress(now.host, now.port), false, now.id, k).first } catch (e: Throwable) { last = e }
         throw last ?: IOException("Компьютер не отвечает")

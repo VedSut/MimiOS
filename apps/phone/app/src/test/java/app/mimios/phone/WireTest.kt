@@ -42,6 +42,7 @@ class WireTest {
         assertArrayEquals(g("ask"), ask(k, nonce))
         assertEquals(47115, here(k, nonce, g("here")))
         assertNull(here(SoftKey(g("shared")), nonce, g("here")))
+        assertEquals(b64(g("room")), room(k))
         assertArrayEquals(g("sign_data"), allowData(g("allow_ask"), "allow", String(g("allow_face"))))
         for (d in listOf("sign_der")) assertEquals(64, rawSign(g(d))!!.size)
         val sg = java.security.Signature.getInstance("SHA256withECDSA").run { initVerify(unpack(g("sign_open"))); update(g("sign_data")); verify(g("sign_der")) }
@@ -66,6 +67,63 @@ class WireTest {
         assertEquals(47115, ticket("MIMI1/192.168.1.20:47115/$id/$s")!!.port)
         for (t in listOf("", "https://github.com", "MIMI1/8.8.8.8:47115/$id/$s", "MIMI1/192.168.1.300:47115/$id/$s", "MIMI1/192.168.1.2:0/$id/$s", "MIMI1/192.168.1.2:47115/$id/", "MIMI2/192.168.1.2:47115/$id/$s", "MIMI1/evil.com:47115/$id/$s")) assertNull(t, ticket(t))
         assertTrue(near(InetAddress.getByName("100.80.0.1")) && !near(InetAddress.getByName("100.128.0.1")))
+    }
+
+    /** то же через посредника: MIMI_EXE и MIMI_RELAY */
+    @Test fun throughTheRelay() {
+        val (exe, base) = System.getenv("MIMI_EXE") to System.getenv("MIMI_RELAY")
+        assumeTrue(exe != null && base != null)
+        val dir = File(System.getProperty("java.io.tmpdir"), "mimi_far_${System.nanoTime()}")
+        val p = ProcessBuilder(exe, "--phone-link").start()
+        try {
+            val (out, inp) = p.outputStream.bufferedWriter() to p.inputStream.bufferedReader()
+            fun tell(j: JsonObject) { out.write(j.toString()); out.newLine(); out.flush() }
+            fun wait(k: String): JsonObject { while (true) { val j = Json.parseToJsonElement(inp.readLine()) as JsonObject; if (k in j) return j } }
+            tell(buildJsonObject { put("bind", "127.0.0.1"); put("port", 47935); put("pc", "Проверка"); put("dir", dir.path); put("relay", base) })
+            wait("up")
+            val (id, key) = random(16) to random(32)
+            val k = SoftKey(key)
+            fun far(k2: Sealer = k) = dial(Far(room(k), base!!), InetSocketAddress(0), false, id, k2).first
+            tell(buildJsonObject { put("do", "phones"); putJsonArray("list") { addJsonObject { put("id", b64(id)); put("name", "Телефон"); put("key", b64(key)) } } })
+            assertTrue("выключено", runCatching { far() }.isFailure)
+            tell(buildJsonObject { put("do", "far"); put("on", true) })
+            var l: Link? = null
+            for (i in 0 until 40) { l = runCatching { far() }.getOrNull(); if (l != null) break; Thread.sleep(250) }
+            l!!.send(buildJsonObject { put("op", "hi") })
+            assertTrue(l.words().getValue("far").jsonPrimitive.boolean)
+            assertEquals("files", l.words().getValue("ev").jsonPrimitive.content)
+            assertTrue("чужой ключ", runCatching { far(SoftKey(random(32))) }.isFailure)
+            // молчание — срок ожидания, а не обрыв
+            assertTrue(runCatching { l.words(300) }.exceptionOrNull() is java.net.SocketTimeoutException)
+            l.send(buildJsonObject { put("op", "ping"); put("n", 5) })
+            assertEquals(5, l.words().getValue("re").jsonPrimitive.int)
+            // файл больше окна в обе стороны
+            val body = ByteArray(9_000_001) { (it * 31 shr 3).toByte() }
+            far().use { u ->
+                u.send(buildJsonObject { put("op", "put"); put("name", "проба.bin"); put("size", body.size) })
+                assertTrue("ok" in u.words())
+                for (i in body.indices step 131072) { val c = body.copyOfRange(i, minOf(i + 131072, body.size)); u.data(c, c.size) }
+                assertTrue("done" in u.words(30_000))
+            }
+            val f = File(wait("got").getValue("got").jsonPrimitive.content)
+            assertArrayEquals(body, f.readBytes())
+            tell(buildJsonObject { put("do", "offer"); putJsonArray("paths") { add(f.path) } })
+            val n = l.words().getValue("list").jsonArray[0].jsonObject.getValue("id")
+            far().use { d ->
+                d.send(buildJsonObject { put("op", "get"); put("id", n) })
+                assertEquals(body.size, d.words().getValue("size").jsonPrimitive.int)
+                // телефон задумался: компьютер ждёт подтверждений, данные не теряются
+                Thread.sleep(1500)
+                val got = java.io.ByteArrayOutputStream()
+                while (got.size() < body.size) (d.next(10_000) as Msg.Data).let { got.write(it.b, it.from, it.b.size - it.from) }
+                assertArrayEquals(body, got.toByteArray())
+                d.send(buildJsonObject { put("op", "saved") })
+            }
+            wait("gave")
+            tell(buildJsonObject { put("do", "phones"); putJsonArray("list") {} })
+            assertEquals("unlinked", l.words().getValue("ev").jsonPrimitive.content)
+            assertTrue(runCatching { l.words() }.isFailure)
+        } finally { p.outputStream.close(); if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly(); dir.deleteRecursively() }
     }
 
     /** настоящий сервер: MIMI_EXE — путь к Mimi.exe. Слушает только 127.0.0.1 */

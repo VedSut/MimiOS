@@ -22,8 +22,8 @@ android {
         minSdk = 31
         // с 37 понадобится разрешение ACCESS_LOCAL_NETWORK: до него хватает INTERNET
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         androidResources { localeFilters += "ru" }
     }
     signingConfigs {
@@ -57,8 +57,8 @@ android {
         unitTests.all {
             it.maxHeapSize = "2g"
             it.systemProperty("mimi.vectors", rootProject.file("vectors.txt").path)
-            // настоящий Mimi.exe для проверки связи на 127.0.0.1 и папка для картинок экранов; без них эти проверки пропускаются
-            listOf("MIMI_EXE", "MIMI_SHOTS").forEach { n -> System.getenv(n)?.let { v -> it.environment(n, v); it.inputs.property(n, v) } }
+            // настоящий Mimi.exe для проверки связи на 127.0.0.1, посредник (npx wrangler dev или настоящий) и папка для картинок экранов; без них эти проверки пропускаются
+            listOf("MIMI_EXE", "MIMI_SHOTS", "MIMI_RELAY").forEach { n -> System.getenv(n)?.let { v -> it.environment(n, v); it.inputs.property(n, v) } }
         }
     }
 }

@@ -1106,24 +1106,34 @@ fn watch_starts(gen: u64, tx: Sender<Ev>) {
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::Registry::*;
     std::thread::spawn(move || unsafe {
-        let mut keys: Vec<(HKEY, i32, u32)> = Vec::new();
+        // раздел могут удалить и создать заново, а каких-то ещё нет: пустые открываем снова, как только появятся
+        struct Eye { root: HKEY, path: String, sub: i32, what: u32, key: HKEY, ev: HANDLE }
+        impl Eye {
+            unsafe fn arm(&mut self) -> bool {
+                for _ in 0..2 {
+                    if self.key.is_null() { match reg_open(self.root, &self.path, false) { Some(k) => self.key = k, None => return false } }
+                    if RegNotifyChangeKeyValue(self.key, self.sub, self.what, self.ev, 1) == 0 { return true; }
+                    reg_close(self.key);
+                    self.key = std::ptr::null_mut();
+                }
+                false
+            }
+        }
+        let mut keys: Vec<Eye> = Vec::new();
+        let mut add = |root: HKEY, path: &str, sub: i32, what: u32| keys.push(Eye { root, path: path.into(), sub, what, key: std::ptr::null_mut(), ev: CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
         const ANY: u32 = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
         for p in [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once] {
             let (r, k) = p.key().unwrap();
-            if let Some(h) = reg_open(r, k, false) { keys.push((h, 0, ANY)); }
+            add(r, k, 0, ANY);
         }
         let mut one: Vec<(HKEY, &str)> = values().iter().map(|v| (v.0, v.1)).collect();
         one.dedup();
-        for (r, k) in one { if let Some(h) = reg_open(r, k, false) { keys.push((h, 0, ANY)); } }
+        for (r, k) in one { add(r, k, 0, ANY); }
         // самих ключей политик может ещё не быть, поэтому следим за ветками целиком: меняются они редко
-        for r in [HKLM, HKCU] { for k in [r"SOFTWARE\Policies", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"] { if let Some(h) = reg_open(r, k, false) { keys.push((h, 1, ANY)); } } }
-        if let Some(h) = reg_open(HKLM, r"SYSTEM\CurrentControlSet\Services", false) { keys.push((h, 0, REG_NOTIFY_CHANGE_NAME)); }
-        let mut hs: Vec<HANDLE> = Vec::new();
-        for (k, sub, f) in &keys {
-            let e = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-            RegNotifyChangeKeyValue(*k, *sub, *f, e, 1);
-            hs.push(e);
-        }
+        for r in [HKLM, HKCU] { for k in [r"SOFTWARE\Policies", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"] { add(r, k, 1, ANY); } }
+        add(HKLM, r"SYSTEM\CurrentControlSet\Services", 0, REG_NOTIFY_CHANGE_NAME);
+        for k in &mut keys { k.arm(); }
+        let mut hs: Vec<HANDLE> = keys.iter().map(|k| k.ev).collect();
         let nk = hs.len();
         for (d, sub) in [(folders()[0].clone(), 0), (folders()[1].clone(), 0), (tasks_dir(), 1)] {
             let h = FindFirstChangeNotificationW(wide(&d.to_string_lossy()).as_ptr(), sub, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
@@ -1131,14 +1141,14 @@ fn watch_starts(gen: u64, tx: Sender<Ev>) {
         }
         while live(gen) {
             let r = WaitForMultipleObjects(hs.len() as u32, hs.as_ptr(), 0, 1000);
-            if r == WAIT_TIMEOUT { continue; }
             if r == WAIT_FAILED { break; }
-            let i = (r - WAIT_OBJECT_0) as usize;
-            if i < nk { let (k, sub, f) = keys[i]; RegNotifyChangeKeyValue(k, sub, f, hs[i], 1); } else { FindNextChangeNotification(hs[i]); }
-            if tx.send(Ev::Starts).is_err() { break; }
+            let mut news = r != WAIT_TIMEOUT;
+            if news { let i = (r - WAIT_OBJECT_0) as usize; if i < nk { keys[i].arm(); } else { FindNextChangeNotification(hs[i]); } }
+            for k in keys.iter_mut().filter(|k| k.key.is_null()) { news |= k.arm(); }
+            if news && tx.send(Ev::Starts).is_err() { break; }
         }
         for (i, h) in hs.iter().enumerate() { if i < nk { CloseHandle(*h); } else { FindCloseChangeNotification(*h); } }
-        for (k, ..) in keys { reg_close(k); }
+        for k in keys { if !k.key.is_null() { reg_close(k.key); } }
     });
 }
 

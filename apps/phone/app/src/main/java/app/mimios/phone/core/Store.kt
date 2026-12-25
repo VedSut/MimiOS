@@ -32,11 +32,13 @@ class Store(ctx: Context) {
             return Saved(id, p.getString("name", "") ?: "", p.getString("host", "") ?: "", p.getInt("port", 0), p.getString("alias", "") ?: "")
         }
         // commit, а не apply: ключ уже в хранилище, и запись о нём не должна потеряться
-        set(v) { p.edit().apply { if (v == null) for (k in listOf("id", "name", "host", "port", "alias")) remove(k) else { putString("id", b64(v.id)); putString("name", v.name); putString("host", v.host); putInt("port", v.port); putString("alias", v.alias) } }.commit() }
+        set(v) { p.edit().apply { if (v == null) for (k in listOf("id", "name", "host", "port", "alias", "far")) remove(k) else { remove("far");  putString("id", b64(v.id)); putString("name", v.name); putString("host", v.host); putInt("port", v.port); putString("alias", v.alias) } }.commit() }
 
     fun moved(host: String, port: Int) = p.edit().putString("host", host).putInt("port", port).apply()
     fun renamed(name: String) = p.edit().putString("name", name).apply()
 
+    /** на компьютере разрешена связь вне дома: только тогда телефон обращается к посреднику */
+    var far: Boolean get() = p.getBoolean("far", false); set(v) = p.edit().putBoolean("far", v).apply()
     var events: String get() = p.getString("events", "[]") ?: "[]"; set(v) = p.edit().putString("events", v).apply()
     var checked: Long get() = p.getLong("checked", 0); set(v) = p.edit().putLong("checked", v).apply()
     var fresh: String get() = p.getString("fresh", "") ?: ""; set(v) = p.edit().putString("fresh", v).apply()

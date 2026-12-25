@@ -97,7 +97,7 @@ fun Connect(first: Step = Step.Hello, back: (() -> Unit)? = null, done: () -> Un
                     if (back != null) Row(Modifier.fillMaxWidth()) { Round(Icons.AutoMirrored.Rounded.ArrowBack, "Назад", 46.dp, pal.card) { back() } }
                     Mimi(R.drawable.mimi_hello, 270.dp)
                     T("Привет! Я Mimi", 30.sp, X, align = TextAlign.Center)
-                    T("Сделаю телефон пультом для компьютера. Работаю только дома, без чужих серверов.", 15.5.sp, M, pal.muted, align = TextAlign.Center)
+                    T("Сделаю телефон пультом для компьютера. Дома работаю напрямую, а вне дома — если разрешишь.", 15.5.sp, M, pal.muted, align = TextAlign.Center)
                     Card {
                         How(1, "Открой на компьютере Mimi Care", "Вкладка «Телефон», кнопка «Подключить»")
                         How(2, "Включи связь и нажми «Показать код»", "Телефон и компьютер должны быть в одной сети")

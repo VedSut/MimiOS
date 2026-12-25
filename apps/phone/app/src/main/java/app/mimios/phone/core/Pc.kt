@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
-enum class Status { /** компьютер ещё не подключён */ None, /** телефон не в домашней сети */ NoNet, Searching, Away, /** компьютер отвечает, но телефон отвязан */ Unlinked, Online }
+enum class Status { /** компьютер ещё не подключён */ None, /** телефон не в домашней сети, а вне дома связь не включена или нет интернета */ NoNet, Searching, Away, /** компьютер отвечает, но телефон отвязан */ Unlinked, Online }
 
 fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull ?: ""
 fun JsonObject.flag(k: String) = (this[k] as? JsonPrimitive)?.booleanOrNull ?: false

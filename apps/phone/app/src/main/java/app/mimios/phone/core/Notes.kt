@@ -33,7 +33,7 @@ object Notes {
     private fun show(c: Context, tag: String?, id: Int, n: Notification) { if (nm(c).areNotificationsEnabled()) nm(c).notify(tag, id, n) }
 
     fun link(c: Context, s: Status): Notification = base(c, QUIET).setOngoing(true).setAutoCancel(false).setShowWhen(false).setContentIntent(open(c, "")).setCategory(Notification.CATEGORY_SERVICE)
-        .setContentTitle(when (s) { Status.Online -> "На связи с компьютером"; Status.NoNet -> "Жду домашнюю сеть"; Status.Unlinked -> "Компьютер не узнаёт телефон"; else -> "Ищу компьютер" }).build()
+        .setContentTitle(when (s) { Status.Online -> "На связи с компьютером"; Status.NoNet -> "Жду сеть"; Status.Unlinked -> "Компьютер не узнаёт телефон"; else -> "Ищу компьютер" }).build()
     fun ongoing(c: Context, s: Status) { if (s != Status.None) show(c, null, LINK, link(c, s)) }
 
     fun guard(c: Context, list: List<Quest>) {
