@@ -165,12 +165,29 @@ pub fn force_foreground(h: HWND) { host::force_foreground(h) }
 
 // ------------------------------------------------------------------ состояние
 
-pub fn refresh_status() -> bool {
-    let vol = crate::sys::audio::get();
-    let netst = net::status();
+pub fn refresh_status() -> bool { status_from(crate::sys::audio::get(), Some(net::status())) }
+
+/// то же раз в две секунды из дока: сеть спрашиваем, когда в ней что-то менялось, и раз в 10 секунд (сила Wi-Fi)
+pub fn poll_status() -> bool {
+    thread_local! { static AT: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
+    let now = host::now();
+    let (mut last, mut until) = AT.with(|a| a.get());
+    // адрес и шлюз приходят чуть позже самого подключения: ещё немного следим внимательно
+    if net::changed() { until = now + 10.0; }
+    // в игре на весь экран дока не видно
+    let slow = with(|s| s.fullscreen);
+    if slow && now - last < 10.0 { AT.with(|a| a.set((last, until))); return false; }
+    let ask = now < until || now - last >= 10.0;
+    if ask { last = now; }
+    AT.with(|a| a.set((last, until)));
+    status_from(crate::sys::audio::poll(), ask.then(net::status))
+}
+
+fn status_from(vol: Option<(f32, bool)>, netst: Option<net::Status>) -> bool {
     let batt = crate::sys::power::battery();
     let mut lang = current_lang();
     with(|s| {
+        let netst = netst.unwrap_or_else(|| s.net.clone());
         // окно консоли раскладку не сообщает: показываем прежнюю
         if lang == "00" { lang = if s.lang.is_empty() { "EN".into() } else { s.lang.clone() }; }
         let changed = s.vol.map(|v| ((v.0 * 100.0) as i32, v.1)) != vol.map(|v| ((v.0 * 100.0) as i32, v.1))
@@ -490,6 +507,7 @@ mod tests {
         let t = |n: &str, k: u32, f: &mut dyn FnMut()| { f(); let a = std::time::Instant::now(); for _ in 0..k { f(); } println!("{n}: {:.3} мс", a.elapsed().as_secs_f64() * 1000.0 / k as f64); };
         t("настройка из реестра", 200, &mut || { crate::util::flag("PetDance", true); });
         t("громкость", 50, &mut || { crate::sys::audio::get(); });
+        t("громкость, как в доке", 50, &mut || { crate::sys::audio::poll(); });
         t("уровень звука", 50, &mut || { crate::sys::audio::peak(); });
         t("сеть", 50, &mut || { crate::sys::net::status(); });
         t("окна", 50, &mut || { super::wins::list(); });

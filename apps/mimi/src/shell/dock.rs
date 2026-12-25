@@ -624,7 +624,7 @@ impl View for Dock {
             1 => {
                 super::hide_taskbar();
                 host::later(|| { super::focus::tick(); after_game(); });
-                let a = super::refresh_status();
+                let a = super::poll_status();
                 let b = super::refresh_windows();
                 let t = super::tray::any();
                 let c = with(|s| { let ch = s.has_tray != t; s.has_tray = t; ch });
