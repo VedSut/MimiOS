@@ -103,7 +103,7 @@ class LinkService : Service() {
     // -------------------------------------------------------------- связь
 
     private suspend fun run() {
-        var bad = 0
+        var (bad, brief) = 0 to 0
         // сети Android сообщает сразу после подписки, но не мгновенно
         delay(300)
         while (true) {
@@ -119,17 +119,20 @@ class LinkService : Service() {
                 val unknown = (r.exceptionOrNull() as? Refused)?.unknown == true
                 Pc.status.value = if (unknown) Status.Unlinked else Status.Away
                 bad++
-                withTimeoutOrNull(if (unknown) 300_000L else PAUSE[minOf(bad - 1, PAUSE.size - 1)]) { kick.receive() }
+                withTimeoutOrNull(if (unknown) 300_000L else if (nets.isEmpty() && bad > PAUSE.size) FAR_PAUSE else PAUSE[minOf(bad - 1, PAUSE.size - 1)]) { kick.receive() }
                 continue
             }
-            bad = 0
+            val since = System.nanoTime()
             val gone = talk(l)
             Pc.lost()
             Pc.quests.value = emptyList()
             Notes.guard(this, emptyList())
             if (gone) { forget(this, store); break }
             Pc.status.value = Status.Searching
-            delay(500)
+            // связь, которая сразу рвётся, не должна крутиться без пауз
+            bad = 0
+            brief = if (System.nanoTime() - since > 60_000_000_000) 0 else minOf(brief + 1, PAUSE.size)
+            if (brief < 3) delay(500) else withTimeoutOrNull(PAUSE[brief - 1]) { kick.receive() }
         }
         stopSelf()
     }
@@ -139,9 +142,15 @@ class LinkService : Service() {
         val k = Vault.sealer(pc.alias) ?: throw IOException("Ключ потерян")
         via = null
         val near = runCatching { if (nets.isEmpty()) throw IOException("Компьютер не найден"); beside(pc, k) }
-        val net = web
+        val (net, seen) = web to nets.keys.toSet()
         if (near.isSuccess || !store.far || net == null) return near.getOrThrow()
-        return try { far(pc, k).also { via = net } } catch (e: IOException) { throw near.exceptionOrNull() as? Refused ?: e }
+        return try {
+            val l = far(pc, k)
+            via = net
+            // пока здоровались, появилась другая сеть: искать заново, теперь компьютер может быть виден напрямую
+            if (web != net || !seen.containsAll(nets.keys)) { l.close(); kick.trySend(Unit); throw IOException("Сеть сменилась") }
+            l
+        } catch (e: IOException) { throw near.exceptionOrNull() as? Refused ?: e }
     }
     private fun far(pc: Saved, k: Sealer) = dial(Far(room(k)), InetSocketAddress(0), false, pc.id, k).first
 
@@ -298,6 +307,8 @@ class LinkService : Service() {
     companion object {
         private const val SEND = "send"
         private const val GET = "get"
+        /** компьютер выключен: у посредника общий на всех дневной лимит. Включение экрана пробует сразу */
+        private const val FAR_PAUSE = 900_000L
         private val PAUSE = longArrayOf(2_000, 5_000, 15_000, 30_000, 60_000, 300_000)
 
         fun start(c: Context) { runCatching { c.startForegroundService(Intent(c, LinkService::class.java)) } }

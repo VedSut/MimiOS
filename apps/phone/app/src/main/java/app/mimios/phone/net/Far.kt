@@ -64,7 +64,9 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
         val key = Base64.getEncoder().encodeToString(random(16))
         output.write(ascii("GET /1/phone HTTP/1.1\r\nHost: ${at.rawAuthority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nX-Mimi-Room: $room\r\n\r\n"))
         val head = StringBuilder()
-        while (!head.endsWith("\r\n\r\n")) { val c = input.read(); if (c < 0 || head.length > 8192) throw IOException("Посредник не ответил"); head.append(c.toChar()) }
+        // срок на весь ответ: по байту в несколько секунд он тянулся бы часами
+        val late = System.nanoTime() + 10_000_000_000
+        while (!head.endsWith("\r\n\r\n")) { val c = input.read(); if (c < 0 || head.length > 8192 || System.nanoTime() > late) throw IOException("Посредник не ответил"); head.append(c.toChar()) }
         val lines = head.split("\r\n")
         // 404 — компьютер не на связи
         if (lines[0].split(' ').getOrNull(1) != "101") throw IOException("Компьютер не на связи")
@@ -88,7 +90,7 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
                 if (b and 128 != 0 || n !in 0..FRAME) break
                 val d = ByteArray(n.toInt()).also { input.readFully(it) }
                 when (a and 15) {
-                    0, 2 -> synchronized(lock) { queue.addLast(d); queued += d.size; lock.notifyAll(); if (queued > WINDOW + FRAME) throw IOException() }
+                    0, 2 -> if (n > 0) synchronized(lock) { queue.addLast(d); queued += d.size; lock.notifyAll(); if (queued > WINDOW + FRAME) throw IOException() }
                     1 -> { val t = String(d, Charsets.US_ASCII); synchronized(lock) { if (t == "go") go = true else { val k = t.removePrefix("a").toLong(); if (k > sent) throw IOException(); acked = maxOf(acked, k) }; lock.notifyAll() } }
                     9 -> frame(10, d, 0, d.size)
                     10 -> {}
@@ -134,7 +136,7 @@ class Far(private val room: String, base: String = RELAY) : Socket() {
             }
             // подтверждаем прочитанное: дальше компьютер шлёт только после этого
             if (tell > 0) ascii("a$tell").let { frame(1, it, 0, it.size) }
-            return if (n == 0) read(b, off, len) else n
+            return n
         }
     }
     override fun getOutputStream(): OutputStream = object : OutputStream() {

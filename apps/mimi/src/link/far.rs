@@ -70,7 +70,11 @@ impl Ws {
     }
     fn h(&self) -> *mut c_void { self.ws.load(Ordering::SeqCst) }
     /// закрыть сразу. Ждать ответа recv может вечно: срока ожидания у WebSocket в WinHTTP нет, а закрытие его прерывает
-    fn cut(&self) { let h = self.ws.swap(std::ptr::null_mut(), Ordering::SeqCst); if !h.is_null() { unsafe { WinHttpCloseHandle(h); } } }
+    fn cut(&self) {
+        // кто-то как раз отправляет — ждать его нельзя, он может висеть; иначе новая отправка увидит уже пустую ручку
+        let _one = self.one.try_lock();
+        let h = self.ws.swap(std::ptr::null_mut(), Ordering::SeqCst); if !h.is_null() { unsafe { WinHttpCloseHandle(h); } }
+    }
     fn recv(&self, b: &mut [u8]) -> Option<Got> {
         let (mut n, mut kind) = (0u32, 0i32);
         if unsafe { WinHttpWebSocketReceive(self.h(), b.as_mut_ptr() as _, b.len() as u32, &mut n, &mut kind) } != 0 { return None; }
@@ -205,8 +209,10 @@ fn join(ws: Arc<Ws>, bridge: TcpStream) -> Option<(JoinHandle<()>, JoinHandle<()
         let mut b = vec![0u8; CHUNK];
         while let Ok(n @ 1..) = inp.read(&mut b) {
             let mut f = flow.0.lock().unwrap_or_else(|e| e.into_inner());
-            while !f.over && f.sent + n as u64 > f.acked + WINDOW { f = flow.1.wait(f).unwrap_or_else(|e| e.into_inner()); }
-            if f.over { break; }
+            // телефон пропал, не попрощавшись: не ждать подтверждений вечно
+            let end = Instant::now() + Duration::from_secs(30);
+            while !f.over && f.sent + n as u64 > f.acked + WINDOW && Instant::now() < end { f = flow.1.wait_timeout(f, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0; }
+            if f.over || f.sent + n as u64 > f.acked + WINDOW { break; }
             f.sent += n as u64;
             drop(f);
             if w3.send(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, &b[..n]).is_none() { break; }
@@ -307,15 +313,17 @@ mod tests {
         println!("на телефон {:.1} МБ/с", 12.0 / t.elapsed().as_secs_f32());
         f.tx.json(&obj! { "op" => "saved" }).unwrap();
         wait(&rx, "gave");
-        // телефон не читает: компьютер останавливается на окне, а не гонит всё посреднику
-        // выключили: живая связь остаётся до конца разговора, новая не открывается; телефон об этом узнаёт
+        // выключили: телефон об этом узнаёт, связь рвётся, новая не открывается
         far(false);
         assert_eq!(json(&mut l).flag("on"), Some(false));
+        assert!(l.rx.next(T).is_none());
         assert!(until(|| call(&p.1, &p.0, Mode::Link, &p.1).err() == Some(404)));
         // отвязали: связь рвётся и через посредника
         far(true);
         assert!(until(|| call(&p.1, &p.0, Mode::Link, &p.1).is_ok()));
-        assert_eq!(json(&mut l).flag("on"), Some(true));
+        let mut l = call(&p.1, &p.0, Mode::Link, &p.1).unwrap();
+        l.tx.json(&obj! { "op" => "hi" }).unwrap();
+        assert_eq!((json(&mut l).str("ev").to_string(), json(&mut l).str("ev").to_string()), ("hi".into(), "files".into()));
         hub.order(&list(&[other]));
         assert_eq!(json(&mut l).str("ev"), "unlinked");
         assert!(l.rx.next(T).is_none());

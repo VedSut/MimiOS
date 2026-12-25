@@ -30,8 +30,8 @@ const FILES: usize = 4;
 /// неудачных попыток с одного адреса, после которых он минуту не обслуживается
 const FAILS: u32 = 20;
 const JAIL: Duration = Duration::from_secs(60);
-/// «адрес» всех, кто пришёл через посредника: их неудачи не мешают домашней сети
-const FAR: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+/// «адрес» телефона, который пришёл через посредника: неудачи считаются на каждый телефон и не мешают домашней сети
+fn far_ip(id: &Id) -> IpAddr { IpAddr::V6((*id).into()) }
 /// телефон напоминает о себе каждые четыре минуты; уснувший — реже
 const QUIET: Duration = Duration::from_secs(25 * 60);
 const CLIP_MAX: usize = 200_000;
@@ -43,14 +43,14 @@ const FORWARD: [&str; 11] = ["watch", "vol", "mute", "media", "cover", "power", 
 #[derive(Clone)]
 struct Phone { id: Id, name: String, key: Key }
 
-struct Talk { phone: Id, no: u64, q: SyncSender<J>, files: Arc<AtomicUsize>, sock: std::net::TcpStream }
+struct Talk { phone: Id, /** через посредника */ far: bool, no: u64, q: SyncSender<J>, files: Arc<AtomicUsize>, sock: std::net::TcpStream }
 
 struct Code { id: Id, key: Key, until: Instant, tries: u32 }
 
 #[derive(Default)]
 struct State { phones: Vec<Phone>, talks: Vec<Talk>, code: Option<Code>, /** ждут решения человека */ waits: HashMap<u64, SyncSender<Option<J>>>, offers: Vec<(u64, PathBuf)>, fails: HashMap<IpAddr, (u32, Instant)> }
 
-pub struct Hub { /** проверка: пускать и с этого же компьютера */ own: bool, st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, dir: PathBuf, pc: String,
+pub struct Hub { /** проверка: пускать и с этого же компьютера */ own: bool, st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, /** непредставившиеся через посредника: домашним местам не мешают */ fresh_far: AtomicUsize, dir: PathBuf, pc: String,
     /** посредник; пусто — настоящий */ relay: String, /** связь вне дома включена */ far: AtomicBool, /** номер списка телефонов: сменился — прежние линии к посреднику закрываются */ lines: AtomicU64 }
 
 /// счётчик, который уменьшится сам, чем бы дело ни кончилось
@@ -72,7 +72,7 @@ fn cut(s: &str, n: usize) -> String { s.chars().filter(|c| !c.is_control()).take
 
 impl Hub {
     pub fn new(own: bool, dir: PathBuf, pc: String, relay: String, say: Box<dyn Fn(J) + Send + Sync>) -> Arc<Hub> {
-        Arc::new(Hub { own, st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), dir, pc, relay, far: AtomicBool::new(false), lines: AtomicU64::new(0) })
+        Arc::new(Hub { own, st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), fresh_far: AtomicUsize::new(0), dir, pc, relay, far: AtomicBool::new(false), lines: AtomicU64::new(0) })
     }
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -92,7 +92,11 @@ impl Hub {
             }
             "far" => {
                 let on = o.flag("on") == Some(true);
-                if self.far.swap(on, Ordering::SeqCst) != on { self.reach_out(); self.send(None, &obj! { "ev" => "far", "on" => on }); }
+                if self.far.swap(on, Ordering::SeqCst) == on { return; }
+                self.reach_out();
+                self.send(None, &obj! { "ev" => "far", "on" => on });
+                // выключили — и уже идущие разговоры через посредника заканчиваются: телефон мог быть в чужих руках
+                if !on { self.st().talks.retain(|t| { if t.far && t.q.try_send(J::Null).is_err() { let _ = t.sock.shutdown(std::net::Shutdown::Both); } !t.far }); self.online(); }
             }
             "code" => {
                 let (Some(id), Some(s)) = (id_of(o.str("id")), crypt::unb64n::<16>(o.str("secret"))) else { return };
@@ -166,20 +170,20 @@ impl Hub {
     }
     /// соединение через посредника: только для того телефона, чья это линия, и никогда для подключения нового
     pub fn client_far(self: &Arc<Self>, c: std::net::TcpStream, id: Id) {
-        if self.jailed(FAR) { return; }
-        self.client(c, FAR, Some(id));
+        if self.jailed(far_ip(&id)) { return; }
+        self.client(c, far_ip(&id), Some(id));
     }
 
     fn client(self: &Arc<Self>, c: std::net::TcpStream, ip: IpAddr, only: Option<Id>) {
         let Some(_seat) = Seat::take(&self.all, CONNS) else { return };
         let g = {
-            let Some(_fresh) = Seat::take(&self.fresh, FRESH) else { return };
+            let Some(_fresh) = Seat::take(if only.is_some() { &self.fresh_far } else { &self.fresh }, FRESH) else { return };
             match wire::accept(c, |m, i| if only.is_some_and(|o| m != Mode::Link || o != *i) { None } else { self.find(m, i) }) { Ok(g) => g, Err(_) => { self.failed(ip); return } }
         };
         match g.mode {
             // код одноразовый: второй раз по нему не войти, даже если первый телефон отклонят
             Mode::Pair => { let used = { let mut st = self.st(); let ok = st.code.as_ref().is_some_and(|c| c.id == g.id); st.code = None; ok }; if used { self.pair(g.link, g.code); } }
-            Mode::Link => { self.st().fails.remove(&ip); self.linked(g.link, g.id); }
+            Mode::Link => { self.st().fails.remove(&ip); self.linked(g.link, g.id, only.is_some()); }
         }
     }
 
@@ -212,10 +216,10 @@ impl Hub {
         tx.close();
     }
 
-    fn linked(self: &Arc<Self>, mut l: Link, id: Id) {
+    fn linked(self: &Arc<Self>, mut l: Link, id: Id, far: bool) {
         let Some(Msg::Json(j)) = l.rx.next(Duration::from_secs(10)) else { return };
         match j.str("op") {
-            "hi" => self.talk(l, id),
+            "hi" => self.talk(l, id, far),
             "put" | "get" => {
                 // файлы идут отдельным соединением, но только при живой связи и не больше четырёх сразу
                 let Some(files) = self.st().talks.iter().find(|t| t.phone == id).map(|t| t.files.clone()) else { let _ = l.tx.json(&obj! { "err" => "Связь ещё не установлена" }); return };
@@ -230,7 +234,7 @@ impl Hub {
     fn known(&self, id: &Id) -> bool { self.st().phones.iter().any(|p| p.id == *id) }
     fn name(&self, id: &Id) -> String { self.st().phones.iter().find(|p| p.id == *id).map(|p| p.name.clone()).unwrap_or_default() }
 
-    fn talk(self: &Arc<Self>, l: Link, id: Id) {
+    fn talk(self: &Arc<Self>, l: Link, id: Id, far: bool) {
         let Link { mut rx, mut tx } = l;
         let Some(sock) = tx.socket() else { return };
         let (q, out) = sync_channel::<J>(64);
@@ -239,11 +243,11 @@ impl Hub {
         let _ = q.try_send(self.files());
         {
             let mut st = self.st();
-            // пока здоровались, телефон могли отвязать
-            if !st.phones.iter().any(|p| p.id == id) { return; }
+            // пока здоровались, телефон могли отвязать, а связь вне дома — выключить
+            if !st.phones.iter().any(|p| p.id == id) || far && !self.far.load(Ordering::SeqCst) { return; }
             // прежняя связь этого же телефона осталась от другой сети
             st.talks.retain(|t| { if t.phone == id { let _ = t.sock.shutdown(std::net::Shutdown::Both); } t.phone != id });
-            st.talks.push(Talk { phone: id, no, q: q.clone(), files: Arc::default(), sock });
+            st.talks.push(Talk { phone: id, far, no, q: q.clone(), files: Arc::default(), sock });
         }
         let w = std::thread::Builder::new().stack_size(256 << 10).spawn(move || { while let Ok(m) = out.recv() { if m == J::Null || tx.json(&m).is_none() { break; } } tx.close(); });
         if w.is_ok() {
