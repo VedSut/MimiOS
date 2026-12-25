@@ -50,7 +50,10 @@ pub fn asked() {
 pub fn tidy() { if is_admin() && keep::left() && !busy() { std::thread::spawn(|| { keep::home_desk(); keep::wipe(); }); } }
 
 const ONE: &str = r"Local\MimiOS.Room";
-fn busy() -> bool { unsafe { let m = OpenMutexW(0x0010_0000, 0, wide(ONE).as_ptr()); if m.is_null() { GetLastError() == ERROR_ACCESS_DENIED } else { CloseHandle(m); true } } }
+pub fn busy() -> bool { unsafe { let m = OpenMutexW(0x0010_0000, 0, wide(ONE).as_ptr()); if m.is_null() { GetLastError() == ERROR_ACCESS_DENIED } else { CloseHandle(m); true } } }
+
+/// процесс живёт в комнате или трогает её файлы
+pub fn inside_room(pid: u32, path: &str) -> bool { busy() && (path.to_lowercase().contains(r"\users\mimiroom") || keep::sid_of(keep::USER).is_some_and(|s| keep::owned(pid, &s))) }
 
 // ------------------------------------------------------------------ ход дела
 

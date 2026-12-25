@@ -274,19 +274,25 @@ pub fn wipe() -> bool {
     for (r, can) in disks() { if can { disk(&r, &sid, false); } }
     station(&sid, false);
     let text = sid_text(&sid);
-    let mut gone = false;
+    for p in ["SeBackupPrivilege", "SeRestorePrivilege"] { crate::settings::features::enable_privilege(p); }
+    let mut why = 0;
     // куст реестра и файлы освобождаются не сразу после закрытия программ
-    for _ in 0..20 {
+    for i in 0..20 {
         unsafe {
-            if windows_sys::Win32::UI::Shell::DeleteProfileW(wide(&text).as_ptr(), std::ptr::null(), std::ptr::null()) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND { gone = true; break; }
+            if windows_sys::Win32::UI::Shell::DeleteProfileW(wide(&text).as_ptr(), std::ptr::null(), std::ptr::null()) != 0 { why = 0; break; }
+            why = GetLastError();
+            if why == ERROR_FILE_NOT_FOUND { why = 0; break; }
+            // комнату оборвали на полуслове: выгрузить куст некому, кроме нас
+            if i > 2 { for k in [format!("{text}_Classes"), text.clone()] { windows_sys::Win32::System::Registry::RegUnLoadKeyW(HKEY_USERS, wide(&k).as_ptr()); } }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    if !gone { log(&last("room: profile stays")); }
+    // пользователя оставляем вместе с папкой: по нему оболочка вспомнит об уборке после перезагрузки
+    if why != 0 { log(&format!("room: profile stays, {why}")); return false; }
     let r = unsafe { NetUserDel(std::ptr::null(), wide(USER).as_ptr()) };
     if r != 0 { log(&format!("room: user stays, {r}")); return false; }
     reg_delete_value(HKLM, HIDE, USER);
-    gone
+    true
 }
 /// осталось ли что-то после сбоя
 pub fn left() -> bool { sid_of(USER).is_some() }

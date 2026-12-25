@@ -1131,6 +1131,8 @@ fn on_file(gen: u64, id: u32, at: u64, path: &str) {
     if !live(gen) { return; }
     let Some(l) = loot(path) else { return };
     let Some(exe) = super::procs::exe_path(id) else { return };
+    // в комнате Mimi свой надзор и приманки, а вопрос Guard остался бы на другом столе, которого человек не видит
+    if crate::room::inside_room(id, path) { return; }
     let odd = hollow(id, &exe);
     if id == std::process::id() || !odd && !may_freeze(id, &exe) { return; }
     let Some(p) = pid(id) else { return };
@@ -1153,6 +1155,18 @@ fn on_file(gen: u64, id: u32, at: u64, path: &str) {
 /// base — принятые записи: что было до Guard и что одобрено. Записи, о которых спрашиваем, туда не попадают, поэтому прежнее значение не теряется
 fn on_starts(gen: u64, base: &mut Starts) {
     if !live(gen) { return; }
+    // что прописала себе программа из комнаты, исчезнет вместе с комнатой: посмотрим после неё
+    if crate::room::busy() {
+        static LATER: AtomicBool = AtomicBool::new(false);
+        if !LATER.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                while crate::room::busy() { std::thread::sleep(std::time::Duration::from_secs(2)); }
+                LATER.store(false, Ordering::SeqCst);
+                if let Ok(g) = SINK.lock() { if let Some(s) = g.as_ref() { let _ = s.send(Ev::Starts); } }
+            });
+        }
+        return;
+    }
     // обход служб и заданий долгий, спешить с ним незачем
     let slow = Prio::set(THREAD_PRIORITY_NORMAL);
     let new = starts(base);

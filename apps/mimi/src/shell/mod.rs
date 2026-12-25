@@ -378,10 +378,25 @@ fn rise() {
 type Fault = unsafe extern "system" fn(*const *const i32) -> i32;
 #[link(name = "kernel32")] extern "system" { fn SetUnhandledExceptionFilter(f: Option<Fault>) -> Option<Fault>; }
 
+/// Откуда пришли к ошибке: адреса внутри Mimi.exe, найденные на стеке. По ним и файлу .pdb видно место в коде
+unsafe fn trail(ctx: *const u8) -> String {
+    use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleW, Memory::*};
+    if ctx.is_null() { return String::new(); }
+    // CONTEXT для x64: Rsp лежит на 0x98, Rip на 0xF8
+    let (sp, ip) = (*(ctx.add(0x98) as *const usize), *(ctx.add(0xF8) as *const usize));
+    let base = GetModuleHandleW(std::ptr::null()) as usize;
+    let size = *((base + *((base + 0x3C) as *const u32) as usize + 0x50) as *const u32) as usize;
+    let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(sp as _, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT { return String::new(); }
+    let end = m.BaseAddress as usize + m.RegionSize;
+    let on_stack = (sp & !7..end).step_by(8).take(400).map(|a| *(a as *const usize));
+    std::iter::once(ip).chain(on_stack).filter(|a| (base + 0x1000..base + size).contains(a)).take(14).map(|a| format!(" {:x}", a - base)).collect()
+}
+
 /// первое поле EXCEPTION_POINTERS — запись об ошибке, она начинается с кода
 unsafe extern "system" fn fault(e: *const *const i32) -> i32 {
     let code = **e;
-    log(&format!("fault: {code:08x}"));
+    log(&format!("fault: {code:08x}{}", trail(*(e as *const *const u8).add(1))));
     restore_taskbar();
     rise();
     0
