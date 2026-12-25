@@ -99,6 +99,7 @@ fn capture() -> Option<(Pixmap, (i32, i32))> {
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
         if w <= 0 || h <= 0 { return None; }
+        let mut pm = Pixmap::new(w as u32, h as u32)?;
         let sdc = GetDC(std::ptr::null_mut());
         let mdc = CreateCompatibleDC(sdc);
         let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -109,9 +110,9 @@ fn capture() -> Option<(Pixmap, (i32, i32))> {
         bi.bmiHeader.biBitCount = 32;
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bits.is_null() { DeleteDC(mdc); ReleaseDC(std::ptr::null_mut(), sdc); return None; }
         let old = SelectObject(mdc, bmp);
         BitBlt(mdc, 0, 0, w, h, sdc, x, y, SRCCOPY | CAPTUREBLT);
-        let mut pm = Pixmap::new(w as u32, h as u32)?;
         let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
         let dst = pm.data_mut();
         for i in (0..src.len()).step_by(4) {
@@ -250,6 +251,7 @@ fn copy_image(pm: &Pixmap) -> bool {
             let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
             if g.is_null() { return; }
             let p = GlobalLock(g) as *mut u8;
+            if p.is_null() { return; }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             GlobalUnlock(g);
             SetClipboardData(fmt, g as _);

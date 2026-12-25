@@ -237,7 +237,7 @@ pub struct Canvas {
     pub s: f32,
     clip: Option<(f32, f32, f32, f32)>,
     mask: Option<Mask>,
-    clip_stack: Vec<Option<(f32, f32, f32, f32)>>,
+    clip_stack: Vec<(Option<(f32, f32, f32, f32)>, Option<Mask>)>,
 }
 
 fn paint(c: Rgba) -> Paint<'static> {
@@ -283,7 +283,7 @@ impl Canvas {
 
     /// ограничить рисование прямоугольником (вложенно: пересечение с текущим)
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.clip_stack.push(self.clip);
+        self.clip_stack.push((self.clip, self.mask.take()));
         let r = match self.clip {
             Some((cx, cy, cw, ch)) => {
                 let x0 = x.max(cx);
@@ -301,8 +301,7 @@ impl Canvas {
     pub fn clip_mask(&self) -> Option<Mask> { self.mask.clone() }
 
     pub fn pop_clip(&mut self) {
-        let c = self.clip_stack.pop().flatten();
-        self.set_clip(c);
+        (self.clip, self.mask) = self.clip_stack.pop().unwrap_or_default();
     }
 
     fn set_clip(&mut self, c: Option<(f32, f32, f32, f32)>) {
@@ -662,4 +661,26 @@ pub fn caret_positions(f: F, size: f32, text: &str) -> Vec<f32> {
         prev = Some(id);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_clip_comes_back() {
+        let c = Rgba::rgb(255, 0, 0);
+        let px = |c: &Canvas, x: usize, y: usize| c.pm.data()[(y * 40 + x) * 4 + 3];
+        let mut a = Canvas::new(40, 40, 1.0);
+        a.push_clip(0.0, 0.0, 20.0, 20.0);
+        a.push_clip(10.0, 10.0, 30.0, 30.0);
+        a.rect(0.0, 0.0, 40.0, 40.0, c);
+        assert_eq!((px(&a, 5, 5), px(&a, 15, 15), px(&a, 25, 25)), (0, 255, 0));
+        a.pop_clip();
+        a.rect(0.0, 0.0, 40.0, 40.0, c);
+        assert_eq!((px(&a, 5, 5), px(&a, 25, 25)), (255, 0));
+        a.pop_clip();
+        a.rect(0.0, 0.0, 40.0, 40.0, c);
+        assert_eq!(px(&a, 25, 25), 255);
+    }
 }

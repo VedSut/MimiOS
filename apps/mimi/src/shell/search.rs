@@ -5,6 +5,7 @@ use crate::util::*;
 use crate::widgets::Ic;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Care(&'static str) }
@@ -116,7 +117,10 @@ impl Engine {
         let f2 = files.clone();
         std::thread::spawn(move || loop {
             let idx = build_index();
-            if let Ok(mut f) = f2.lock() { *f = idx; }
+            // прежний список освобождаем уже без замка: поиск в это время не остался бы без файлов
+            drop(f2.lock().map(|mut f| std::mem::replace(&mut *f, idx)));
+            // первый список нужен скоро, а обновления раз в 10 минут не должны отбирать диск у игры
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
             std::thread::sleep(std::time::Duration::from_secs(600));
         });
         Engine { files, cmds: cmd_list() }

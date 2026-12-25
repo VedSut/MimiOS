@@ -273,7 +273,8 @@ pub fn redraw(hwnd: HWND) {
 
 pub fn redraw_all() {
     let hs: Vec<isize> = WINS.with(|w| w.borrow().keys().copied().collect());
-    for h in hs { redraw(h as HWND); }
+    // спрятанное окно нарисует себя заново при показе, а до тех пор кадр только занял бы память
+    for h in hs { if visible(h as HWND) { redraw(h as HWND); } }
 }
 
 pub fn set_timer(hwnd: HWND, id: usize, ms: u32) { unsafe { SetTimer(hwnd, id, ms, None); } }
@@ -556,6 +557,8 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
     let s = g.scale;
     let need_new = g.canvas.as_ref().map(|c| c.pw() != w as u32 || c.ph() != h as u32 || c.s != s).unwrap_or(true);
     if need_new { g.solid = false; g.canvas = Some(Canvas::new(w as u32, h as u32, s)); }
+    // кадр спрятанному окну (overview готовит фон заранее): без таймера память осталась бы занятой до следующего показа
+    if need_new && g.kind == Kind::Layered && !visible(hwnd) { set_timer(hwnd, FREE, 20_000); }
     let p = pal();
     let maximized = unsafe { IsZoomed(hwnd) } != 0;
     let t = now();
@@ -665,6 +668,8 @@ fn present(hwnd: HWND, g: &mut WinState) {
                     bi.bmiHeader.biBitCount = 32;
                     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
                     let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                    // не хватило памяти: пропускаем кадр, иначе запись по нулевому адресу уронит оболочку
+                    if bits.is_null() { DeleteDC(dc); ReleaseDC(std::ptr::null_mut(), screen); return; }
                     SelectObject(dc, bmp);
                     g.dib = Some((dc, bmp, bits as *mut u8, w, h));
                 }
@@ -897,7 +902,7 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
         if msg == WM_APP_TICK { want_tick(hwnd, Instant::now() + Duration::from_millis(16)); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    if msg == WM_DISPLAYCHANGE || msg == WM_DWMCOMPOSITIONCHANGED { g.solid = false; g.scale = dpi_scale(hwnd); redraw(hwnd); }
+    if msg == WM_DISPLAYCHANGE || msg == WM_DWMCOMPOSITIONCHANGED { g.solid = false; g.scale = dpi_scale(hwnd); if visible(hwnd) { redraw(hwnd); } }
     // Win+Tab, снимок экрана и рамка раскладок — картинки во весь экран: спрятанными держать их в памяти незачем
     if msg == WM_SHOWWINDOW && g.kind == Kind::Layered { if wp == 0 { SetTimer(hwnd, FREE, 20_000, None); } else { KillTimer(hwnd, FREE); } }
     if msg == WM_TIMER && wp == FREE {

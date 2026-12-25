@@ -126,7 +126,7 @@ fn fetch(h: HWND) {
         }
         let fail = { let mut g = slot.lock().unwrap(); g.1 = false; g.0.is_none() };
         // без интернета при входе — ещё раз через минуту, а не через полчаса
-        if fail { std::thread::sleep(std::time::Duration::from_secs(60)); unsafe { PostMessageW(hw as HWND, MSG_REFETCH, 0, 0); } }
+        if fail { unsafe { PostMessageW(hw as HWND, MSG_REFETCH, 0, 0); } }
         host::redraw(hw as HWND);
     });
 }
@@ -349,12 +349,14 @@ impl View for Widgets {
             }
             return false;
         }
-        if id == 2 { host::later(move || fetch(hwnd)); }
+        if id == 4 { host::kill_timer(hwnd, 4); }
+        if id == 2 || id == 4 { host::later(move || fetch(hwnd)); }
         true
     }
 
     fn message(&mut self, _hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        if msg == MSG_REFETCH { host::later(move || fetch(_hwnd)); return Some(0); }
+        // таймер один на все неудачи: иначе без сети каждые полчаса добавлялась бы ещё одна вечная цепочка запросов
+        if msg == MSG_REFETCH { host::set_timer(_hwnd, 4, 60_000); return Some(0); }
         if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) { host::later(move || place(_hwnd)); return None; }
         // всегда под окнами: при щелчке система поднимает окно — опускаем обратно
         if msg == WM_WINDOWPOSCHANGING {

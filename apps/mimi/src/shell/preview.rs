@@ -109,7 +109,10 @@ pub fn hover(t: Option<Target>) {
 
 pub fn hide() {
     let h = card();
-    if h.is_null() || !host::visible(h) { return; }
+    if h.is_null() { return; }
+    // щелчок или перенос раньше, чем превью открылось: уже не открывать
+    host::kill_timer(h, 1);
+    if !host::visible(h) { return; }
     host::kill_timer(h, 2);
     let holder = with_p(|p| {
         for t in p.thumbs.drain(..) { unsafe { DwmUnregisterThumbnail(t.th); } }
@@ -138,7 +141,7 @@ fn show(t: Target) {
     let ch = 8.0 + HEAD + BOX_H + 10.0 + 8.0;
     let (ww, wh) = (((cw + PAD * 2.0) * s) as i32, ((ch + PAD * 2.0) * s) as i32);
     let m = primary_monitor();
-    let x = (t.ax - ww / 2).clamp(m.left + 4, m.right - ww - 4);
+    let x = (t.ax - ww / 2).min(m.right - ww - 4).max(m.left + 4); // не clamp: пять превью бывают шире экрана
     let y = t.ay - wh + (PAD * s) as i32 - (8.0 * s) as i32;
     with_p(|p| {
         for th in p.thumbs.drain(..) { unsafe { DwmUnregisterThumbnail(th.th); } }

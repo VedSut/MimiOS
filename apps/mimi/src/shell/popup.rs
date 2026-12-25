@@ -125,12 +125,12 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
     let s = host::dpi_scale(h);
     let (pw, ph) = (((w + PAD * 2.0) * s) as i32, ((hh + PAD * 2.0) * s) as i32);
     let m = primary_monitor();
-    let x = (ax - pw / 2).clamp(m.left + 4, m.right - pw - 4);
+    let x = (ax - pw / 2).min(m.right - pw - 4).max(m.left + 4);
     let y = ay - ph + (PAD * s) as i32 - (6.0 * s) as i32;
     unsafe { SetWindowPos(h, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE); }
     host::show(h, true);
     super::force_foreground(h);
-    if matches!(kind, Kind::Net) { host::set_timer(h, 7, 2500); }
+    if matches!(kind, Kind::Net) { host::set_timer(h, 7, 2500); } else { host::kill_timer(h, 7); }
 }
 
 /// открыть посередине над доком (из поиска, экскурсии)
@@ -500,7 +500,8 @@ impl Popup {
             if icon_button(ui, x + w - 48.0, cy + 7.0, 32.0, Ic::Close, p.muted) { let id = rm.id; host::later(move || super::remind::cancel(id)); }
             cy += 52.0;
         }
-        ui.animate();
+        // на экране только секунды: чаще двух раз в секунду рисовать нечего
+        ui.animate_slow();
     }
 
     /// заряд мыши, клавиатуры, наушников: выбранное крупно, остальные строками ниже

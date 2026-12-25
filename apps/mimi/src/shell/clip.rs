@@ -158,9 +158,11 @@ fn put(c: &Clip) {
             EmptyClipboard();
             let g = GlobalAlloc(GMEM_MOVEABLE, dib.len());
             let p = GlobalLock(g) as *mut u8;
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
-            GlobalUnlock(g);
-            SetClipboardData(CF_DIB, g as _);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
+                GlobalUnlock(g);
+                SetClipboardData(CF_DIB, g as _);
+            }
             CloseClipboard();
         },
     }
@@ -202,7 +204,7 @@ pub fn toggle() {
     let s = host::dpi_scale(h);
     let (pw, ph) = (((W + PAD * 2.0) * s) as i32, ((H + PAD * 2.0) * s) as i32);
     let (wa, _) = work_area();
-    let x = (ax - (PAD * s) as i32).clamp(wa.0, wa.2 - pw);
+    let x = (ax - (PAD * s) as i32).min(wa.2 - pw).max(wa.0);
     let y = if ay + ph > wa.3 { (ay - ph - (30.0 * s) as i32).max(wa.1) } else { ay - (PAD * s) as i32 };
     unsafe { SetWindowPos(h, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE); }
     host::show(h, true);
@@ -272,8 +274,16 @@ impl View for ClipView {
         let mut cy = ly + 2.0 - off;
         let top0 = cy;
         let mut pin: Option<u64> = None;
+        // щелчок по шапке не должен доставаться строкам, уехавшим под неё
+        if ui.inp.released && !ui.inside(lx, ly, lw, lh) { ui.inp.used = true; }
         for (i, c) in clips.iter().enumerate() {
             let ch = card_h(c);
+            // строк вне списка не видно, а перенос длинного текста по словам дорог
+            if cy + ch < ly || cy > ly + lh {
+                if i == self.sel && kb { self.sc.reveal(cy - top0, cy - top0 + ch); }
+                cy += ch + 8.0;
+                continue;
+            }
             let on = i == self.sel;
             let hov = ui.hover(lx + 4.0, cy, lw - 8.0, ch);
             if hov { ui.cursor(Cursor::Hand); }
@@ -283,7 +293,8 @@ impl View for ClipView {
             let tw = lw - 36.0 - 60.0;
             match &c.data {
                 Data::Text(t) => {
-                    let flat: String = t.replace(['\r', '\t'], " ");
+                    // видно три строки: тысячи знаков им хватает с запасом
+                    let flat: String = t.chars().take(1000).map(|c| if c == '\r' || c == '\t' { ' ' } else { c }).collect();
                     let mut lines: Vec<String> = Vec::new();
                     for para in flat.split('\n') {
                         for l in ui.c.wrap(F::Medium, 13.5, para.trim_end(), tw) { lines.push(l); }
