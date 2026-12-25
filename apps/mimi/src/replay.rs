@@ -56,7 +56,18 @@ pub fn cfg() -> Cfg {
 impl Cfg {
     /// сколько места займёт один откат, байт
     pub fn size(&self) -> u64 { self.secs as u64 * (self.mbps as u64 * 125_000 + if self.sound || self.mic { 24_000 } else { 0 }) }
-    fn sign(&self) -> String { format!("{self:?}") }
+    /// подпись окна записи: настройки, а за ними сборка Mimi.exe
+    fn sign(&self) -> String { format!("{self:?} {}", build()) }
+}
+
+/// Какой Mimi.exe запущен: версия и время файла. После обновления процесс записи остаётся прежним,
+/// пока его не сменить, и по этой строке его видно. Читается один раз: потом под тем же именем лежит уже другой файл
+fn build() -> &'static str {
+    static B: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        let t = std::fs::metadata(mimi_exe()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        format!("{} {t}", crate::sys::update::VERSION)
+    })
 }
 
 // ------------------------------------------------------------------ со стороны оболочки
@@ -66,10 +77,37 @@ pub enum State { Off, Starting, On, Waiting, Failed }
 
 fn window() -> windows_sys::Win32::Foundation::HWND { unsafe { wm::FindWindowW(wide(CLASS).as_ptr(), std::ptr::null()) } }
 
+/// чем уже идущая запись отличается от нужной
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fit { Same, OldBuild, Other }
+
+fn fit(title: &str, c: &Cfg) -> Fit {
+    // в 1.6.0 и раньше в подписи были одни настройки
+    if title == c.sign() { Fit::Same } else if title.starts_with(&format!("{c:?}")) { Fit::OldBuild } else { Fit::Other }
+}
+
+/// запись ведёт прежняя версия Mimi: сменить её, когда не идёт игра
+static STALE: AtomicBool = AtomicBool::new(false);
+
+/// раз в минуту: перейти на новую версию. Смена обрывает накопленное, поэтому посреди игры ждём её конца
+pub fn tick(game: bool) {
+    // сразу после запуска оболочка ещё не знает, что открыта игра
+    static CALM: AtomicU32 = AtomicU32::new(0);
+    if !STALE.load(Ordering::Relaxed) { return; }
+    if game || game_in_front() { CALM.store(0, Ordering::Relaxed); return; }
+    if CALM.fetch_add(1, Ordering::Relaxed) == 0 { return; }
+    CALM.store(0, Ordering::Relaxed);
+    apply(true);
+}
+
 /// привести запись в соответствие с настройками
-pub fn sync() {
+pub fn sync() { apply(false) }
+
+/// fresh — заменить и прежнюю версию
+fn apply(fresh: bool) {
     let want = flag("Replay", false);
-    let sign = cfg().sign();
+    let cfg = cfg();
+    let mut stale = false;
     let mut kept = false;
     let mut all = Vec::new();
     let mut h = std::ptr::null_mut();
@@ -81,9 +119,16 @@ pub fn sync() {
     for h in all {
         let mut b = [0u16; 1024];
         let n = unsafe { wm::GetWindowTextW(h, b.as_mut_ptr(), 1024) };
-        if want && !kept && String::from_utf16_lossy(&b[..n.max(0) as usize]) == sign { kept = true; continue; }
+        if want && !kept {
+            match fit(&String::from_utf16_lossy(&b[..n.max(0) as usize]), &cfg) {
+                Fit::Same => { kept = true; continue; }
+                Fit::OldBuild if !fresh => { (kept, stale) = (true, true); continue; }
+                _ => {}
+            }
+        }
         unsafe { wm::PostMessageW(h, wm::WM_CLOSE, 0, 0); }
     }
+    STALE.store(stale, Ordering::Relaxed);
     if want && !kept { spawn_mimi(&["--replay"]); }
 }
 
@@ -121,9 +166,7 @@ impl Store {
         if fresh {
             if !key { return Ok(()); }
             self.n += 1;
-            // временный и удаляется при закрытии: после сбоя ничего не остаётся
-            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).share_mode(7)
-                .attributes(0x100).custom_flags(0x0400_0000).open(self.dir.join(format!("{}-{}.tmp", std::process::id(), self.n)))?;
+            let file = temp(&self.dir.join(format!("{}-{}.tmp", std::process::id(), self.n)))?;
             self.segs.push_back(Arc::new(Mutex::new(Seg { file, pkts: Vec::new(), size: 0 })));
             // первый кусок не нужен, когда следующий уже покрывает всё время
             while self.segs.len() > 1 && self.segs[1].lock().unwrap().pkts.first().is_some_and(|p| t - p.t > self.keep) { self.segs.pop_front(); }
@@ -159,27 +202,95 @@ impl Clock {
     }
 }
 
-/// звук без сжатия, с привязкой к времени записи
-struct Pcm { base: i64, data: VecDeque<[i16; 2]>, keep: usize }
+/// секунда звука: тишина места не занимает, у микрофона каналы одинаковые и хранится один
+enum Part { Silent, Mono, Stereo, Mem(Vec<[i16; 2]>) }
+
+const PART: usize = RATE as usize;
+
+/// Звук без сжатия, с привязкой к времени записи. Лежит во временном файле, как и видео:
+/// в памяти пять минут двух дорожек занимали четверть гигабайта
+struct Pcm { base: i64, parts: VecDeque<Part>, cur: Vec<[i16; 2]>, keep: usize, file: Option<File>, seen: Option<(i64, Vec<[i16; 2]>)> }
 
 impl Pcm {
-    fn new(secs: u32) -> Self { Pcm { base: 0, data: VecDeque::new(), keep: (secs as usize + 8) * RATE as usize } }
+    fn new(dir: &Path, name: &str, secs: u32) -> Self {
+        let _ = std::fs::create_dir_all(dir);
+        let file = temp(&dir.join(format!("{}-{name}.tmp", std::process::id()))).map_err(|e| log(&format!("replay sound: {e}"))).ok();
+        Pcm { base: 0, parts: VecDeque::new(), cur: Vec::with_capacity(PART), keep: secs as usize + 8, file, seen: None }
+    }
+
+    /// место секунды в файле: они ложатся по кругу
+    fn at(&self, start: i64) -> u64 { (start / PART as i64) as u64 % (self.keep as u64 + 1) * PART as u64 * 4 }
+
+    fn have(&self) -> i64 { self.base + (self.parts.len() * PART + self.cur.len()) as i64 }
 
     /// кусок, который закончился в момент `end` (в отсчётах)
     fn push(&mut self, end: i64, s: &[[i16; 2]]) {
         let start = end - s.len() as i64;
-        let have = self.base + self.data.len() as i64;
+        let have = self.have();
         let slack = RATE as i64 / 20;
         if start > have + slack {
             // тишина: Windows в это время ничего не присылает
-            let gap = (start - have) as usize;
-            if gap >= self.keep { self.data.clear(); self.base = start; } else { self.data.extend(std::iter::repeat([0; 2]).take(gap)); }
+            if (start - have) as usize >= self.keep * PART {
+                self.parts.clear();
+                self.cur.clear();
+                // секунды начинаются на ровных отсчётах: по ним считается место в файле
+                self.base = start / PART as i64 * PART as i64;
+            }
+            let mut gap = (start - self.have()) as usize;
+            while gap > 0 { let n = gap.min(PART - self.cur.len()); self.cur.resize(self.cur.len() + n, [0; 2]); gap -= n; self.flush(); }
         } else if have > end + slack { return; }
-        self.data.extend(s);
-        while self.data.len() > self.keep { self.data.pop_front(); self.base += 1; }
+        let mut s = s;
+        while !s.is_empty() { let (a, b) = s.split_at(s.len().min(PART - self.cur.len())); self.cur.extend_from_slice(a); s = b; self.flush(); }
     }
 
-    fn get(&self, i: i64) -> [i16; 2] { if i < self.base { [0; 2] } else { self.data.get((i - self.base) as usize).copied().unwrap_or([0; 2]) } }
+    /// секунда набралась: убрать её в файл
+    fn flush(&mut self) {
+        if self.cur.len() < PART { return; }
+        let at = self.at(self.base + (self.parts.len() * PART) as i64);
+        let put = |b: Vec<u8>| -> bool {
+            let Some(f) = &self.file else { return false };
+            let mut n = 0;
+            while n < b.len() { match f.seek_write(&b[n..], at + n as u64) { Ok(k) if k > 0 => n += k, _ => return false } }
+            true
+        };
+        let c = &self.cur;
+        let part = if c.iter().all(|v| *v == [0; 2]) { Part::Silent }
+            else if c.iter().all(|v| v[0] == v[1]) && put(c.iter().flat_map(|v| v[0].to_le_bytes()).collect()) { Part::Mono }
+            else if put(c.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()) { Part::Stereo }
+            // на диске нет места — остаётся память
+            else { Part::Mem(c.clone()) };
+        self.parts.push_back(part);
+        self.cur.clear();
+        while self.parts.len() > self.keep { self.parts.pop_front(); self.base += PART as i64; }
+    }
+
+    /// звук с отсчёта from; чего нет — тишина
+    fn read(&mut self, from: i64, out: &mut [[i16; 2]]) {
+        for (k, o) in out.iter_mut().enumerate() {
+            let i = from + k as i64;
+            *o = [0; 2];
+            if i < self.base { continue; }
+            let (n, x) = (((i - self.base) / PART as i64) as usize, ((i - self.base) % PART as i64) as usize);
+            if n >= self.parts.len() { if let Some(v) = self.cur.get((i - self.base) as usize - self.parts.len() * PART) { *o = *v; } continue; }
+            let start = i - x as i64;
+            if self.seen.as_ref().is_none_or(|s| s.0 != start) { self.seen = Some((start, self.load(n, start))); }
+            *o = self.seen.as_ref().and_then(|s| s.1.get(x).copied()).unwrap_or([0; 2]);
+        }
+    }
+
+    fn load(&self, n: usize, start: i64) -> Vec<[i16; 2]> {
+        let size = match &self.parts[n] { Part::Silent => return Vec::new(), Part::Mem(v) => return v.clone(), Part::Mono => PART * 2, Part::Stereo => PART * 4 };
+        let (mut b, mut n) = (vec![0u8; size], 0);
+        let Some(f) = &self.file else { return Vec::new() };
+        while n < size { match f.seek_read(&mut b[n..], self.at(start) + n as u64) { Ok(k) if k > 0 => n += k, _ => return Vec::new() } }
+        let v = |i: usize| i16::from_le_bytes([b[i], b[i + 1]]);
+        (0..PART).map(|i| if size == PART * 2 { [v(i * 2); 2] } else { [v(i * 4), v(i * 4 + 2)] }).collect()
+    }
+}
+
+/// временный файл: исчезает вместе с процессом, после сбоя ничего не остаётся
+fn temp(p: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).share_mode(7).attributes(0x100).custom_flags(0x0400_0000).open(p)
 }
 
 struct Shared { cfg: Cfg, clock: Mutex<Clock>, store: Mutex<Store>, kind: Mutex<Option<Kind>>, sound: Option<Mutex<Pcm>>, mic: Option<Mutex<Pcm>> }
@@ -191,6 +302,8 @@ unsafe impl Send for Kind {}
 
 static STATE: AtomicU32 = AtomicU32::new(0);
 static SAVING: AtomicBool = AtomicBool::new(false);
+/// экран погашен: писать нечего, а открытый микрофон не дал бы компьютеру уснуть
+static DARK: AtomicBool = AtomicBool::new(false);
 
 // ------------------------------------------------------------------ процесс записи
 
@@ -214,6 +327,11 @@ unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg: u32
             0
         }
         MSG_STATE => STATE.load(Ordering::SeqCst) as isize,
+        // PBT_POWERSETTINGCHANGE: подписаны только на экран, 0 — погашен
+        wm::WM_POWERBROADCAST if w == 0x8013 && l != 0 => {
+            DARK.store((*(l as *const windows_sys::Win32::System::Power::POWERBROADCAST_SETTING)).Data[0] == 0, Ordering::SeqCst);
+            1
+        }
         // дописать файл, если он сохраняется прямо сейчас
         wm::WM_CLOSE | wm::WM_ENDSESSION if msg == wm::WM_CLOSE || w != 0 => {
             wm::DestroyWindow(h);
@@ -239,7 +357,6 @@ pub fn run() {
     let cfg = unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        windows_sys::Win32::Media::timeBeginPeriod(1);
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) { log(&format!("replay: {e}")); shell_cmd("replay:broken:"); return; }
         let class = wide(CLASS);
         let mut wc: wm::WNDCLASSW = std::mem::zeroed();
@@ -251,12 +368,14 @@ pub fn run() {
         if !flag("Replay", false) { return; }
         let cfg = cfg();
         wm::SetWindowTextW(h, wide(&cfg.sign()).as_ptr());
+        windows_sys::Win32::System::Power::RegisterPowerSettingNotification(h, &crate::pet::DISPLAY, 0);
         cfg
     };
     let tmp = PathBuf::from(env("LOCALAPPDATA")).join("MimiOS").join("replay");
     let s = Arc::new(Shared {
-        clock: Mutex::default(), store: Mutex::new(Store::new(tmp, cfg.secs)), kind: Mutex::new(None),
-        sound: cfg.sound.then(|| Mutex::new(Pcm::new(cfg.secs))), mic: cfg.mic.then(|| Mutex::new(Pcm::new(cfg.secs))), cfg,
+        clock: Mutex::default(), kind: Mutex::new(None),
+        sound: cfg.sound.then(|| Mutex::new(Pcm::new(&tmp, "sound", cfg.secs))), mic: cfg.mic.then(|| Mutex::new(Pcm::new(&tmp, "mic", cfg.secs))),
+        store: Mutex::new(Store::new(tmp, cfg.secs)), cfg,
     });
     *SHARED.lock().unwrap() = Some(s.clone());
     for mic in [false, true] { let s = s.clone(); if (if mic { &s.mic } else { &s.sound }).is_some() { std::thread::spawn(move || listen(&s, mic)); } }
@@ -293,27 +412,35 @@ unsafe fn listen_device(s: &Shared, mic: bool) -> Result<()> {
     let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let f = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | if mic { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
-    c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SEC / 5, 0, &f, None)?;
+    c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SEC / 2, 0, &f, None)?;
     let cap: IAudioCaptureClient = c.GetService()?;
     c.Start()?;
     let ring = if mic { &s.mic } else { &s.sound }.as_ref().unwrap();
     let mut check = Instant::now();
+    let mut got: Vec<[i16; 2]> = Vec::new();
     loop {
-        std::thread::sleep(Duration::from_millis(10));
+        // буфер на полсекунды: забирать его 20 раз в секунду хватает с запасом
+        std::thread::sleep(Duration::from_millis(50));
+        // запись на паузе — микрофон и звук закрыты
+        if s.clock.lock().unwrap().since.is_none() {
+            c.Stop()?;
+            while s.clock.lock().unwrap().since.is_none() { std::thread::sleep(Duration::from_millis(250)); }
+            c.Reset()?;
+            c.Start()?;
+        }
+        // всё, что накопилось, складывается вместе: конец последнего куска — это «сейчас»
+        got.clear();
         loop {
             let mut n = cap.GetNextPacketSize()?;
             if n == 0 { break; }
             let (mut p, mut fl) = (std::ptr::null_mut(), 0u32);
             cap.GetBuffer(&mut p, &mut n, &mut fl, None, None)?;
-            let (t, on) = { let c = s.clock.lock().unwrap(); (c.now(), c.since.is_some()) };
-            if on && n > 0 {
-                let end = t * RATE as i64 / SEC;
-                let silent = fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                if silent { ring.lock().unwrap().push(end, &vec![[0; 2]; n as usize]); }
-                else { ring.lock().unwrap().push(end, std::slice::from_raw_parts(p as *const [i16; 2], n as usize)); }
-            }
+            if fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 { got.resize(got.len() + n as usize, [0; 2]); }
+            else if n > 0 { got.extend_from_slice(std::slice::from_raw_parts(p as *const [i16; 2], n as usize)); }
             cap.ReleaseBuffer(n)?;
         }
+        let (t, on) = { let k = s.clock.lock().unwrap(); (k.now(), k.since.is_some()) };
+        if on && !got.is_empty() { ring.lock().unwrap().push(t * RATE as i64 / SEC, &got); }
         if check.elapsed() > Duration::from_secs(2) {
             check = Instant::now();
             if default_id(&en, flow)?.1 != id { let _ = c.Stop(); return Ok(()); }
@@ -539,7 +666,7 @@ unsafe fn session(s: &Shared) -> Result<()> {
         // игра то открывается, то сворачивается: проверяем дважды в секунду
         if checked.elapsed() > Duration::from_millis(500) {
             checked = Instant::now();
-            on = !c.games || game_in_front();
+            on = !DARK.load(Ordering::SeqCst) && (!c.games || game_in_front());
             let mut ck = s.clock.lock().unwrap();
             let was = ck.since.is_some();
             ck.run(on);
@@ -556,7 +683,12 @@ unsafe fn session(s: &Shared) -> Result<()> {
         }
         if !on { std::thread::sleep(Duration::from_millis(100)); continue; }
         let now = s.clock.lock().unwrap().now();
-        if now < next { std::thread::sleep(Duration::from_micros((((next - now) / 10) as u64).clamp(200, 4000))); continue; }
+        if now < next {
+            // видеокарта ждёт кадр — будить её незачем; занята прошлым — спрашивать чаще, иначе следующий пропустим
+            let most = if needs > 0 { (step / 20) as u64 } else { 4000 };
+            std::thread::sleep(Duration::from_micros((((next - now) / 10) as u64).clamp(200, most.max(4000))));
+            continue;
+        }
         // сильно отстали (компьютер спал) — не догоняем
         if now - next > SEC / 2 { next = now; }
         let t = next;
@@ -735,9 +867,10 @@ unsafe fn write(s: &Shared, pk: &[(Arc<Mutex<Seg>>, Pkt)], kind: &IMFMediaType, 
             let t = pos * SEC / RATE as i64;
             if t >= end { break; }
             let mut mix = vec![[0i32; 2]; chunk as usize];
+            let mut one = vec![[0i16; 2]; chunk as usize];
             for r in [&s.sound, &s.mic].into_iter().flatten() {
-                let r = r.lock().unwrap();
-                for (k, m) in mix.iter_mut().enumerate() { let v = r.get(first + pos + k as i64); m[0] += v[0] as i32; m[1] += v[1] as i32; }
+                r.lock().unwrap().read(first + pos, &mut one);
+                for (m, v) in mix.iter_mut().zip(&one) { m[0] += v[0] as i32; m[1] += v[1] as i32; }
             }
             let b: Vec<u8> = mix.iter().flatten().flat_map(|v| (*v).clamp(-32768, 32767).to_le_bytes()[..2].to_vec()).collect();
             sw.WriteSample(au, &sample(&b, t, chunk * SEC / RATE as i64)?)?;
@@ -781,15 +914,44 @@ mod tests {
 
     #[test]
     fn sound_stays_in_time() {
-        let mut p = Pcm::new(5);
+        let dir = std::env::temp_dir().join(format!("mimi_replay_sound_{}", std::process::id()));
+        let mut p = Pcm::new(&dir, "t", 5);
+        let get = |p: &mut Pcm, i: i64| { let mut v = [[9; 2]]; p.read(i, &mut v); v[0] };
         p.push(480, &[[1; 2]; 480]);
         // секунда тишины, потом снова звук
         p.push(48960, &[[2; 2]; 480]);
-        assert_eq!((p.get(0), p.get(20000), p.get(48480), p.get(48959), p.get(90000)), ([1; 2], [0; 2], [2; 2], [2; 2], [0; 2]));
-        // помнит не больше положенного
-        for i in 0..2000 { p.push(48960 + (i + 1) * 480, &[[3; 2]; 480]); }
-        assert!(p.data.len() <= p.keep);
-        assert_eq!(p.get(48960 + 2000 * 480 - 1), [3; 2]);
+        assert_eq!([0, 20000, 48479, 48480, 48959, 90000].map(|i| get(&mut p, i)), [[1; 2], [0; 2], [0; 2], [2; 2], [2; 2], [0; 2]]);
+        // помнит не больше положенного, и прочитанное из файла — то же самое: каналы разные, одинаковые и тишина
+        let v = |i: i64| match i / 96_000 % 3 { 0 => [(i % 30_000) as i16, -(i % 777) as i16], 1 => [(i % 30_000) as i16; 2], _ => [0; 2] };
+        for i in 0..2000 { let s = 48960 + i * 480; p.push(s + 480, &(s..s + 480).map(v).collect::<Vec<_>>()); }
+        let end = 48960 + 2000 * 480;
+        assert!(p.parts.len() <= p.keep && !p.parts.iter().any(|x| matches!(x, Part::Mem(_))));
+        assert!(p.parts.iter().any(|x| matches!(x, Part::Mono)) && p.parts.iter().any(|x| matches!(x, Part::Stereo)) && p.parts.iter().any(|x| matches!(x, Part::Silent)));
+        let mut out = vec![[0; 2]; 5 * PART];
+        p.read(end - 5 * PART as i64, &mut out);
+        assert!(out.iter().enumerate().all(|(k, o)| *o == v(end - 5 * PART as i64 + k as i64)));
+        assert_eq!((get(&mut p, 100), get(&mut p, end)), ([0; 2], [0; 2]));
+        // час паузы: старого уже нет, новое на месте
+        p.push(end + 3600 * 48000, &[[5, 6]; 480]);
+        assert_eq!((get(&mut p, end - 1), get(&mut p, end + 3600 * 48000 - 480), get(&mut p, end + 3600 * 48000 - 481)), ([0; 2], [5, 6], [0; 2]));
+        // диск не дался — звук остаётся в памяти
+        p.file = None;
+        for i in 0..200 { p.push(end + 3600 * 48000 + (i + 1) * 480, &[[7, 8]; 480]); }
+        assert_eq!(get(&mut p, end + 3600 * 48000 + 60_000), [7, 8]);
+        drop(p);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// прежнюю версию узнаём и отличаем от смены настроек
+    #[test]
+    fn knows_the_old_build() {
+        let c = Cfg { secs: 60, height: 0, fps: 60, mbps: 30, hevc: false, dir: "C:/x".into(), sound: true, mic: false, games: false };
+        assert_eq!(fit(&c.sign(), &c), Fit::Same);
+        assert_eq!(fit(&format!("{c:?}"), &c), Fit::OldBuild);
+        assert_eq!(fit(&format!("{c:?} 1.6.0 1"), &c), Fit::OldBuild);
+        assert_eq!(fit(&Cfg { secs: 30, ..c.clone() }.sign(), &c), Fit::Other);
+        assert_eq!(fit("", &c), Fit::Other);
     }
 
     #[test]

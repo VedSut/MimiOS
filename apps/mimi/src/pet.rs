@@ -276,8 +276,8 @@ pub fn create() -> HWND {
     h
 }
 
-/// GUID_SESSION_DISPLAY_STATUS
-const DISPLAY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
+/// GUID_SESSION_DISPLAY_STATUS: горит ли экран
+pub const DISPLAY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
 fn place(h: HWND) {
     host::with_view(h, |v| {
