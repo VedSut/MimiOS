@@ -35,7 +35,7 @@ fn token() -> String { (0..4).map(|_| format!("{:08x}", rand_u32())).collect::<S
 pub fn folder() -> PathBuf { home().join(r"Downloads\С телефона") }
 
 /// адрес компьютера в домашней сети: адаптер с выходом в интернет
-fn lan() -> Option<String> {
+pub fn lan() -> Option<String> {
     let v = crate::sys::net::adapters();
     let ok = |a: &&crate::sys::net::Adapter| a.up && a.gateway && !a.ipv4.is_empty() && !a.ipv4.starts_with("169.254");
     v.iter().filter(ok).find(|a| a.wifi || !a.desc.to_lowercase().contains("virtual")).or_else(|| v.iter().find(ok)).map(|a| a.ipv4.clone())
@@ -90,7 +90,7 @@ fn escape(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() ||
 fn json(s: &str) -> String { let mut o = String::from("\""); for c in s.chars() { match c { '"' | '\\' => { o.push('\\'); o.push(c); } c if (c as u32) < 32 || c == '<' => o.push_str(&format!("\\u{:04x}", c as u32)), c => o.push(c) } } o.push('"'); o }
 
 /// имя файла от телефона: без папок и без того, что Windows не принимает
-fn clean(n: &str) -> String {
+pub fn clean(n: &str) -> String {
     let n: String = n.chars().map(|c| if (c as u32) < 32 || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(120).collect();
     let n = n.trim_matches([' ', '.']).to_string();
     let stem = n.split('.').next().unwrap_or("").trim().to_uppercase();
@@ -99,7 +99,7 @@ fn clean(n: &str) -> String {
 }
 
 /// свободное имя: «фото.jpg», «фото (2).jpg»…
-fn free(dir: &Path, n: &str) -> PathBuf {
+pub fn free(dir: &Path, n: &str) -> PathBuf {
     let (a, b) = n.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((n.to_string(), String::new()));
     (1..).map(|i| dir.join(if i == 1 { n.to_string() } else { format!("{a} ({i}){b}") })).find(|p| !p.exists()).unwrap()
 }

@@ -3,6 +3,8 @@
 
 mod gfx;
 mod host;
+#[macro_use]
+mod link;
 mod icons;
 mod look;
 mod util;
@@ -49,6 +51,7 @@ fn main() {
         "--terminal" => term::run(&args[1..]),
         "--virustotal" => sys::virustotal::run(&args[1..]),
         "--care" => care::run(&args[1..]),
+        "--phone-link" => std::process::exit(link::server::run()),
         "--store" => store::run(&args[1..]),
         "--room" => room::run(&args[1..]),
         "--room-ui" => room::run_panel(&args[1..]),

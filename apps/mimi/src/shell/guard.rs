@@ -25,7 +25,7 @@ pub fn create() {
 }
 
 /// из любого потока: список вопросов изменился
-fn poke() { unsafe { PostMessageW(WND.load(Ordering::SeqCst) as HWND, MSG, 0, 0); } }
+pub fn poke() { unsafe { PostMessageW(WND.load(Ordering::SeqCst) as HWND, MSG, 0, 0); } }
 
 /// читать настройку и включить или выключить наблюдение
 pub fn sync() { g::sync(poke); }
@@ -35,6 +35,7 @@ fn height(c: &Case) -> f32 { if c.autostart() { 296.0 } else { 276.0 } }
 fn refresh() {
     let h = WND.load(Ordering::SeqCst) as HWND;
     let list = g::cases();
+    super::phone::guard_changed();
     let errs = ERRORS.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
     for e in errs { super::notify::push("Mimi Guard", &e, "settings:guard", None); }
     let Some(first) = list.first().cloned() else { host::with_view(h, |v| { let a = unsafe { &mut *(v as *mut dyn View as *mut Ask) }; a.cases.clear(); a.busy = false; }); host::hide(h); return };

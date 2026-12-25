@@ -78,6 +78,7 @@ pub fn push(title: &str, body: &str, action: &str, image: Option<&str>) {
     UNREAD.with(|u| u.set(u.get() + 1));
     let dock = super::try_with(|s| s.dock).unwrap_or(std::ptr::null_mut());
     if !dock.is_null() { host::redraw(dock); }
+    super::phone::note(title, body);
     if quiet() { return; }
     if flag("Voice", true) && flag("NoteSound", true) { crate::sounds::play("notify"); }
     let now = host::now();

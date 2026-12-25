@@ -59,7 +59,7 @@ pub fn remove(id: &str) {
     reg_set_multi(HKCU, MIMI_KEY, LIST, &v);
 }
 
-fn general() -> Level { if !flag("Focus", false) { Level::Off } else if flag("FocusHard", false) { Level::Hard } else { Level::Soft } }
+pub fn general() -> Level { if !flag("Focus", false) { Level::Off } else if flag("FocusHard", false) { Level::Hard } else { Level::Soft } }
 pub fn set_general(l: Level) { set_flag("Focus", l != Level::Off); if l != Level::Off { set_flag("FocusHard", l == Level::Hard); } }
 
 /// Профиль, каким он будет в этой игре: своё поверх общего

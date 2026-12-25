@@ -3,7 +3,7 @@
 //! Снимок касается диска с Windows: программы, драйверы, реестр. Документы, фото и другие диски не меняются.
 
 use crate::util::*;
-use windows::core::{Interface, BSTR, PCWSTR, VARIANT};
+use windows::core::{BSTR, PCWSTR, VARIANT};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Wmi::*;
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE as HKLM;

@@ -24,6 +24,13 @@ pub enum Cmd { Toggle, Next, Prev, Update }
 struct Shared { app: String, title: String, artist: String, playing: bool, can_next: bool, can_prev: bool, cover: Option<Raw>, fresh: bool }
 
 static NOW: Mutex<Option<Shared>> = Mutex::new(None);
+/// что играет, для телефона
+pub struct Plain { pub title: String, pub artist: String, pub playing: bool, pub next: bool, pub prev: bool }
+pub fn plain() -> Option<Plain> { NOW.lock().ok()?.as_ref().map(|n| Plain { title: n.title.clone(), artist: n.artist.clone(), playing: n.playing, next: n.can_next, prev: n.can_prev }) }
+/// обложка текущей песни для телефона: метка песни и PNG
+static ART: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+pub fn art() -> Option<(String, Vec<u8>)> { ART.lock().ok()?.clone() }
+pub fn png(r: &Raw) -> Option<Vec<u8>> { tiny_skia::Pixmap::from_vec(r.rgba.clone(), tiny_skia::IntSize::from_wh(r.w, r.h)?)?.encode_png().ok() }
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 
 pub fn send(c: Cmd) { if let Ok(g) = TX.lock() { if let Some(t) = g.as_ref() { let _ = t.send(c); } } }
@@ -63,7 +70,9 @@ fn cover_of(p: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> win
     let st = p.Thumbnail()?.OpenReadAsync()?.get()?;
     let dec = BitmapDecoder::CreateAsync(&st)?.get()?;
     let (w, h) = (dec.PixelWidth()?.max(1), dec.PixelHeight()?.max(1));
-    let k = (128.0 / w.min(h) as f32).min(1.0);
+    // телефон показывает обложку крупно, но в одно сообщение для него она должна влезть и вытянутая
+    let (a, b) = (w.min(h) as f32, w.max(h) as f32);
+    let k = (if crate::link::store::on() { (240.0 / a).min(320.0 / b).max(128.0 / a) } else { 128.0 / a }).min(1.0);
     let (sw, sh) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
     let t = BitmapTransform::new()?;
     t.SetScaledWidth(sw)?;
@@ -121,6 +130,9 @@ fn watch(rx: Receiver<Cmd>, tx: Sender<Cmd>, dock: usize) -> windows::core::Resu
                 fresh: cover.is_some(), cover,
             })
         });
+        if let Ok(mut a) = ART.lock() {
+            match &next { Some(n) => { let key = format!("{}|{}", n.title, n.artist); if let Some(p) = n.cover.as_ref().and_then(png) { *a = Some((key, p)); } else if a.as_ref().is_some_and(|a| a.0 != key) { *a = None; } } None => *a = None }
+        }
         if let Ok(mut g) = NOW.lock() {
             // оболочка могла не успеть забрать прошлую обложку этой же песни
             let mut next = next;

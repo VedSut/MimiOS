@@ -16,6 +16,7 @@ pub mod media;
 pub mod notify;
 pub mod osd;
 pub mod overview;
+pub mod phone;
 pub mod popup;
 pub mod preview;
 pub mod remind;
@@ -283,6 +284,7 @@ pub fn on_settings_changed() {
     crate::replay::sync();
     crate::pet::dress();
     guard::sync();
+    phone::sync();
     deskwidgets::sync();
     let pet = with(|s| s.pet);
     let want = flag("Pet", true);
@@ -362,6 +364,8 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
         "quick" => popup::open_over_dock(popup::Kind::Quick),
         "phone-on" => { std::thread::spawn(|| crate::care::phone::firewall(true)); }
         "phone-off" => { std::thread::spawn(|| crate::care::phone::firewall(false)); }
+        "phone" => phone::open(),
+        c if c.starts_with("phone-give:") => phone::give(&c[11..]),
         "night" => crate::sys::quick::sync_night(true),
         c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),
         _ => {}
@@ -502,6 +506,7 @@ pub fn run() {
     osd::create();
     stats::create();
     guard::create();
+    phone::create();
     clip::create(dock);
     emoji::create();
     with(|s| { s.dock = dock; s.start = start; s.popup = popup; });
