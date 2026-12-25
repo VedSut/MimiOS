@@ -195,6 +195,7 @@ mod tests {
         let ask = get("ask");
         assert!(ask_ok(&k, &ask) && !ask_ok(&k32("shared"), &ask) && !ask_ok(&k, &ask[..60]));
         assert_eq!(here(&k, &ask[4..36], 47115).unwrap(), get("here"));
+        assert_eq!(super::super::far::room(&k).unwrap(), crypt::b64(&get("room")));
         // подпись разрешения
         let (open, data, sig) = (pt("sign_open"), get("sign_data"), get("sign"));
         assert!(crypt::signed(&open, &data, &sig));

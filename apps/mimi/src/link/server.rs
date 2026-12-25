@@ -1,4 +1,4 @@
-//! Сервер для телефона: принимает соединения из домашней сети. Живёт в отдельном процессе с обычными правами.
+//! Сервер для телефона: принимает соединения из домашней сети и, если разрешено, через посредника (`far`). Живёт в отдельном процессе с обычными правами.
 
 use super::crypt::{self, Key};
 use super::json::J;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ const FILES: usize = 4;
 /// неудачных попыток с одного адреса, после которых он минуту не обслуживается
 const FAILS: u32 = 20;
 const JAIL: Duration = Duration::from_secs(60);
+/// «адрес» всех, кто пришёл через посредника: их неудачи не мешают домашней сети
+const FAR: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 /// телефон напоминает о себе каждые четыре минуты; уснувший — реже
 const QUIET: Duration = Duration::from_secs(25 * 60);
 const CLIP_MAX: usize = 200_000;
@@ -48,7 +50,8 @@ struct Code { id: Id, key: Key, until: Instant, tries: u32 }
 #[derive(Default)]
 struct State { phones: Vec<Phone>, talks: Vec<Talk>, code: Option<Code>, /** ждут решения человека */ waits: HashMap<u64, SyncSender<Option<J>>>, offers: Vec<(u64, PathBuf)>, fails: HashMap<IpAddr, (u32, Instant)> }
 
-pub struct Hub { /** проверка: пускать и с этого же компьютера */ own: bool, st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, dir: PathBuf, pc: String }
+pub struct Hub { /** проверка: пускать и с этого же компьютера */ own: bool, st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, dir: PathBuf, pc: String,
+    /** посредник; пусто — настоящий */ relay: String, /** связь вне дома включена */ far: AtomicBool, /** номер списка телефонов: сменился — прежние линии к посреднику закрываются */ lines: AtomicU64 }
 
 /// счётчик, который уменьшится сам, чем бы дело ни кончилось
 struct Seat<'a>(&'a AtomicUsize);
@@ -68,13 +71,13 @@ fn ours(ip: IpAddr) -> bool { ip.is_loopback() || UdpSocket::bind((ip, 0)).is_ok
 fn cut(s: &str, n: usize) -> String { s.chars().filter(|c| !c.is_control()).take(n).collect::<String>().trim().to_string() }
 
 impl Hub {
-    pub fn new(own: bool, dir: PathBuf, pc: String, say: Box<dyn Fn(J) + Send + Sync>) -> Arc<Hub> {
-        Arc::new(Hub { own, st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), dir, pc })
+    pub fn new(own: bool, dir: PathBuf, pc: String, relay: String, say: Box<dyn Fn(J) + Send + Sync>) -> Arc<Hub> {
+        Arc::new(Hub { own, st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), dir, pc, relay, far: AtomicBool::new(false), lines: AtomicU64::new(0) })
     }
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// приказ оболочки
-    pub fn order(&self, o: &J) {
+    pub fn order(self: &Arc<Self>, o: &J) {
         match o.str("do") {
             "phones" => {
                 let v: Vec<Phone> = o.arr("list").iter().filter_map(|p| Some(Phone { id: id_of(p.str("id"))?, name: p.str("name").into(), key: crypt::unb64n(p.str("key"))? })).take(PHONES).collect();
@@ -85,6 +88,11 @@ impl Hub {
                 talks.retain(|t| { let keep = phones.iter().any(|p| p.id == t.phone); if !keep && (t.q.try_send(obj! { "ev" => "unlinked" }).is_err() || t.q.try_send(J::Null).is_err()) { let _ = t.sock.shutdown(std::net::Shutdown::Both); } keep });
                 drop(st);
                 self.online();
+                self.reach_out();
+            }
+            "far" => {
+                let on = o.flag("on") == Some(true);
+                if self.far.swap(on, Ordering::SeqCst) != on { self.reach_out(); self.send(None, &obj! { "ev" => "far", "on" => on }); }
             }
             "code" => {
                 let (Some(id), Some(s)) = (id_of(o.str("id")), crypt::unb64n::<16>(o.str("secret"))) else { return };
@@ -146,11 +154,27 @@ impl Hub {
         }
     }
 
-    fn client(self: &Arc<Self>, c: std::net::TcpStream, ip: IpAddr) {
+    /// связь вне дома: по линии к посреднику на каждый телефон
+    fn reach_out(self: &Arc<Self>) {
+        let no = self.lines.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.far.load(Ordering::SeqCst) { return; }
+        let base = if self.relay.is_empty() { super::far::RELAY } else { &self.relay };
+        for p in self.st().phones.clone() {
+            let (hub, base, me) = (self.clone(), base.to_string(), self.clone());
+            let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || super::far::attend(hub, base, p.id, p.key, move || me.lines.load(Ordering::SeqCst) == no));
+        }
+    }
+    /// соединение через посредника: только для того телефона, чья это линия, и никогда для подключения нового
+    pub fn client_far(self: &Arc<Self>, c: std::net::TcpStream, id: Id) {
+        if self.jailed(FAR) { return; }
+        self.client(c, FAR, Some(id));
+    }
+
+    fn client(self: &Arc<Self>, c: std::net::TcpStream, ip: IpAddr, only: Option<Id>) {
         let Some(_seat) = Seat::take(&self.all, CONNS) else { return };
         let g = {
             let Some(_fresh) = Seat::take(&self.fresh, FRESH) else { return };
-            match wire::accept(c, |m, i| self.find(m, i)) { Ok(g) => g, Err(_) => { self.failed(ip); return } }
+            match wire::accept(c, |m, i| if only.is_some_and(|o| m != Mode::Link || o != *i) { None } else { self.find(m, i) }) { Ok(g) => g, Err(_) => { self.failed(ip); return } }
         };
         match g.mode {
             // код одноразовый: второй раз по нему не войти, даже если первый телефон отклонят
@@ -211,7 +235,7 @@ impl Hub {
         let Some(sock) = tx.socket() else { return };
         let (q, out) = sync_channel::<J>(64);
         let no = self.next.fetch_add(1, Ordering::SeqCst);
-        let _ = q.try_send(obj! { "ev" => "hi", "pc" => &self.pc, "v" => wire::VERSION as u32 });
+        let _ = q.try_send(obj! { "ev" => "hi", "pc" => &self.pc, "v" => wire::VERSION as u32, "far" => self.far.load(Ordering::SeqCst) });
         let _ = q.try_send(self.files());
         {
             let mut st = self.st();
@@ -320,7 +344,7 @@ impl Hub {
             // программа на этом же компьютере телефоном притвориться не должна
             if !me.own && ours(a.ip()) { continue; }
             let m2 = me.clone();
-            let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || m2.client(c, a.ip()));
+            let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || m2.client(c, a.ip(), None));
         });
         Some(port)
     }
@@ -399,7 +423,7 @@ pub fn run() -> i32 {
     let ip = if cfg.str("bind").is_empty() { "0.0.0.0" } else { cfg.str("bind") };
     let at = cfg.u64("port").and_then(|p| u16::try_from(p).ok()).unwrap_or(PORT);
     let dir = if cfg.str("dir").is_empty() { crate::care::phone::folder() } else { cfg.str("dir").into() };
-    let hub = Hub::new(ip == "127.0.0.1", dir, cut(cfg.str("pc"), 40), Box::new(say));
+    let hub = Hub::new(ip == "127.0.0.1", dir, cut(cfg.str("pc"), 40), cfg.str("relay").into(), Box::new(say));
     let Some(port) = hub.listen_on(ip, at..at.saturating_add(PORTS)) else { say(obj! { "fail" => "Порты для телефона заняты другой программой" }); return 3 };
     let find = hub.answer_on(ip, at, port);
     say(obj! { "up" => port as u32, "find" => find.is_some(), "level" => spawn_level() });
@@ -422,7 +446,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
-        let hub = Hub::new(true, dir.clone(), "Проверка".into(), Box::new(move |j| { let _ = tx.lock().unwrap().send(j); }));
+        let hub = Hub::new(true, dir.clone(), "Проверка".into(), std::env::var("MIMI_RELAY").unwrap_or_default(), Box::new(move |j| { let _ = tx.lock().unwrap().send(j); }));
         let port = hub.listen_on("127.0.0.1", 0..1).unwrap();
         Rig { hub, at: ([127, 0, 0, 1], port).into(), rx, dir }
     }

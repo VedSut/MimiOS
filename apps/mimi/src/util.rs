@@ -726,22 +726,8 @@ pub fn is_admin() -> bool {
 
 pub fn file_exists(p: &str) -> bool { Path::new(p).exists() }
 
-/// простое псевдослучайное число (xorshift от счётчика тактов)
-pub fn rand_u32() -> u32 {
-    use std::cell::Cell;
-    thread_local! { static S: Cell<u64> = Cell::new(0); }
-    S.with(|s| {
-        let mut x = s.get();
-        if x == 0 {
-            let mut t: i64 = 0;
-            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t); }
-            x = (t as u64) | 1;
-        }
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        s.set(x);
-        (x >> 16) as u32
-    })
-}
+/// случайное число от Windows: из таких собраны и ключ страницы «Телефон рядом», и пароль комнаты
+pub fn rand_u32() -> u32 { u32::from_le_bytes(crate::link::crypt::random().expect("Windows не дала случайных чисел")) }
 
 /// вывод консольных программ: UTF-8 или OEM-кодировка (cp866)
 pub fn decode_console(b: &[u8]) -> String {

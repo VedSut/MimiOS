@@ -35,6 +35,7 @@ for (const i of [0, 1]) {
 const an = rep(120, 32), port = Buffer.from([47115 >> 8, 47115 & 255])
 out('ask', Buffer.concat([Buffer.from('MIM?'), an, mac(key, 'mimi find 1', an)]))
 out('here', Buffer.concat([Buffer.from('MIM!'), port, mac(key, 'mimi here 1', an, port)]))
+out('room', mac(key, 'mimi relay 1'))
 // подпись «Разрешить»: у ECDSA она каждый раз новая, поэтому сверяется проверкой, а не побайтно
 const sg = side(rep(55, 32)), pub = sg.getPublicKey()
 const b = v => Buffer.from(v).toString('base64url')
