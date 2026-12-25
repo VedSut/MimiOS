@@ -2,6 +2,7 @@
 //! Кадр считается одним проходом: для каждой точки холста ищется точка рисунка, из которой её взять.
 //! Все координаты частей — в единицах, где высота рисунка равна 500. Модуль общий с установщиком.
 
+use std::arch::x86_64::*;
 use tiny_skia::{Pixmap, Transform};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -164,6 +165,19 @@ pub struct Motion {
     pub arm: f32,
     /// шаг: фаза в радианах и размах
     pub step: (f32, f32),
+}
+
+impl Motion {
+    /// насколько (в единицах рисунка) сместилась самая заметная из частей с прошлого кадра
+    pub fn moved(&self, o: &Motion) -> f32 {
+        // угол в градусах умножен на длину части: столько проходит её край
+        let d = |a: f32, b: f32, k: f32| (a - b).abs() * k;
+        [
+            d(self.head, o.head, 1.8), d(self.nod.0, o.nod.0, 1.0), d(self.nod.1, o.nod.1, 1.0), d(self.look.0, o.look.0, 3.2), d(self.look.1, o.look.1, 3.2),
+            d(self.lids[0], o.lids[0], 26.0), d(self.lids[1], o.lids[1], 26.0), d(self.ears[0], o.ears[0], 0.7), d(self.ears[1], o.ears[1], 0.7),
+            d(self.hair.0, o.hair.0, 1.0), d(self.hair.1, o.hair.1, 1.0), d(self.tail, o.tail, 1.0), d(self.breath, o.breath, 2.0), d(self.talk, o.talk, 12.0), d(self.arm, o.arm, 0.9),
+        ].into_iter().fold(0.0, f32::max)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -545,34 +559,57 @@ impl Puppet {
     }
 
     fn tex_at(&self, x: f32, y: f32, k: f32) -> [f32; 4] {
+        let mut o = [0.0f32; 4];
+        // SSE2 есть у любого 64-битного процессора
+        unsafe { _mm_storeu_ps(o.as_mut_ptr(), self.tex4(x, y, k)); }
+        o
+    }
+
+    /// цвет рисунка в точке, все четыре канала сразу: это самая частая операция кадра
+    #[inline(always)]
+    fn tex4(&self, x: f32, y: f32, k: f32) -> __m128 {
         let (w, h) = (self.tex.width() as i32, self.tex.height() as i32);
-        let (fx, fy) = (x * k - 0.5, y * k - 0.5);
-        if fx < -1.0 || fy < -1.0 || fx > w as f32 || fy > h as f32 { return [0.0; 4]; }
-        let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
+        // сдвиг на 8 вместо floor: координаты не меньше -1, а приведение к целому просто отбрасывает дробь
+        let (fx, fy) = (x * k + 7.5, y * k + 7.5);
+        if !(fx >= 7.0 && fy >= 7.0 && fx <= w as f32 + 8.0 && fy <= h as f32 + 8.0) { return unsafe { _mm_setzero_ps() }; }
+        let (ix, iy) = (fx as i32, fy as i32);
         let (ax, ay) = (fx - ix as f32, fy - iy as f32);
+        let (ix, iy) = (ix - 8, iy - 8);
+        if ix < 0 || iy < 0 || ix + 1 >= w || iy + 1 >= h { return self.rim(ix, iy, ax, ay); }
+        let i = ((iy * w + ix) * 4) as usize;
+        let j = i + w as usize * 4;
+        let d = self.tex.data();
+        let (a, b): (&[u8; 8], &[u8; 8]) = (d[i..i + 8].try_into().unwrap(), d[j..j + 8].try_into().unwrap());
+        unsafe {
+            let z = _mm_setzero_si128();
+            let (a, b) = (_mm_loadl_epi64(a.as_ptr() as _), _mm_loadl_epi64(b.as_ptr() as _));
+            let (a, b) = (_mm_unpacklo_epi8(a, z), _mm_unpacklo_epi8(b, z));
+            let f = |v: __m128i, k: f32| _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(k));
+            _mm_add_ps(
+                _mm_add_ps(f(_mm_unpacklo_epi16(a, z), (1.0 - ax) * (1.0 - ay)), f(_mm_unpackhi_epi16(a, z), ax * (1.0 - ay))),
+                _mm_add_ps(f(_mm_unpacklo_epi16(b, z), (1.0 - ax) * ay), f(_mm_unpackhi_epi16(b, z), ax * ay)),
+            )
+        }
+    }
+
+    /// то же у края рисунка: часть соседних точек уже за ним
+    #[cold]
+    fn rim(&self, ix: i32, iy: i32, ax: f32, ay: f32) -> __m128 {
+        let (w, h) = (self.tex.width() as i32, self.tex.height() as i32);
         let d = self.tex.data();
         let mut o = [0.0f32; 4];
-        if ix >= 0 && iy >= 0 && ix + 1 < w && iy + 1 < h {
-            let i = ((iy * w + ix) * 4) as usize;
-            let j = i + w as usize * 4;
-            let (a, b) = (&d[i..i + 8], &d[j..j + 8]);
-            let (f0, f1, f2, f3) = ((1.0 - ax) * (1.0 - ay), ax * (1.0 - ay), (1.0 - ax) * ay, ax * ay);
-            for c in 0..4 { o[c] = a[c] as f32 * f0 + a[c + 4] as f32 * f1 + b[c] as f32 * f2 + b[c + 4] as f32 * f3; }
-            return o;
-        }
         for (dx, dy, f) in [(0, 0, (1.0 - ax) * (1.0 - ay)), (1, 0, ax * (1.0 - ay)), (0, 1, (1.0 - ax) * ay), (1, 1, ax * ay)] {
             let (xx, yy) = (ix + dx, iy + dy);
             if xx < 0 || yy < 0 || xx >= w || yy >= h { continue; }
             let i = ((yy * w + xx) * 4) as usize;
             for c in 0..4 { o[c] += d[i + c] as f32 * f; }
         }
-        o
+        unsafe { _mm_loadu_ps(o.as_ptr()) }
     }
 
     /// цвет точки рисунка с учётом век, зрачков и рта
     fn shade(&self, p: (f32, f32), m: &Motion, k: f32) -> [f32; 4] {
         let r = self.rig;
-        if (p.0 - r.face.c.0).abs() > r.face.r.0 * 1.1 || (p.1 - r.face.c.1).abs() > r.face.r.1 { return self.tex_at(p.0, p.1, k); }
         for (i, e) in r.eyes.iter().enumerate() {
             let (dx, dy) = (p.0 - e.c.0, p.1 - e.c.1);
             if dx.abs() > e.r.0 * 1.15 || dy.abs() > e.r.1 * 1.15 { continue; }
@@ -705,39 +742,52 @@ impl Puppet {
         let k = self.tex.height() as f32 / 500.0;
         let unit = (tf.sx * tf.sx + tf.ky * tf.ky).sqrt();
         // уменьшаем — два отсчёта на пиксель наискосок, иначе хватает одного
-        let taps: &[(f32, f32)] = if unit < k * 0.8 { &[(0.28, 0.3), (0.72, 0.7)] } else { &[(0.5, 0.5)] };
+        let tap = |x: f32, y: f32| (inv.sx * x + inv.kx * y, inv.ky * x + inv.sy * y);
+        let two = [tap(-0.22, -0.2), tap(0.22, 0.2)];
+        let taps: &[(f32, f32)] = if unit < k * 0.8 { &two } else { &[(0.0, 0.0)] };
         let legs = self.rig.legs.is_some() && m.step.1 > 0.0;
+        let face = &self.rig.face;
+        let f = opacity / taps.len() as f32;
         let stride = cw as usize * 4;
         let rows = &mut pm.data_mut()[y0 as usize * stride..y1 as usize * stride];
         let one = |y: i32, row: &mut [u8]| {
             for x in x0..x1 {
-                let mut a = [0.0f32; 4];
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let p = (inv.sx * fx + inv.kx * fy + inv.tx, inv.ky * fx + inv.sy * fy + inv.ty);
+                let (gx, gy) = ((p.0 + pad) / CELL, (p.1 + pad) / CELL);
+                if gx < 0.0 || gy < 0.0 { continue; }
+                let (ix, iy) = (gx as usize, gy as usize);
+                if ix + 1 >= gw || iy + 1 >= gh || !cells[iy * gw + ix] { continue; }
+                // между ногами сдвиг меняется скачком: там сетка не годится, и каждый отсчёт считается сам
+                let exact = legs && p.1 > self.rig.legs.unwrap().0 - 2.0 * CELL;
+                // в остальных местах сдвиг в пределах точки один и тот же
+                let mid = if exact { p } else {
+                    let (ax, ay) = (gx - ix as f32, gy - iy as f32);
+                    let (g0, g1, g2, g3) = (grid[iy * gw + ix], grid[iy * gw + ix + 1], grid[(iy + 1) * gw + ix], grid[(iy + 1) * gw + ix + 1]);
+                    let mix = |a: f32, b: f32, c: f32, d: f32| (a * (1.0 - ax) + b * ax) * (1.0 - ay) + (c * (1.0 - ax) + d * ax) * ay;
+                    (p.0 + mix(g0.0, g1.0, g2.0, g3.0), p.1 + mix(g0.1, g1.1, g2.1, g3.1))
+                };
+                let mut a = unsafe { _mm_setzero_ps() };
                 for t in taps {
-                    let (fx, fy) = (x as f32 + t.0, y as f32 + t.1);
-                    let p = (inv.sx * fx + inv.kx * fy + inv.tx, inv.ky * fx + inv.sy * fy + inv.ty);
-                    let (gx, gy) = ((p.0 + pad) / CELL, (p.1 + pad) / CELL);
-                    if gx < 0.0 || gy < 0.0 { continue; }
-                    let (ix, iy) = (gx as usize, gy as usize);
-                    if ix + 1 >= gw || iy + 1 >= gh || !cells[iy * gw + ix] { continue; }
-                    // между ногами сдвиг меняется скачком: там сетка не годится
-                    let q = if legs && p.1 > self.rig.legs.unwrap().0 - 2.0 * CELL { self.back(p, m) } else {
-                        let (ax, ay) = (gx - ix as f32, gy - iy as f32);
-                        let (g0, g1, g2, g3) = (grid[iy * gw + ix], grid[iy * gw + ix + 1], grid[(iy + 1) * gw + ix], grid[(iy + 1) * gw + ix + 1]);
-                        let mix = |a: f32, b: f32, c: f32, d: f32| (a * (1.0 - ax) + b * ax) * (1.0 - ay) + (c * (1.0 - ax) + d * ax) * ay;
-                        (p.0 + mix(g0.0, g1.0, g2.0, g3.0), p.1 + mix(g0.1, g1.1, g2.1, g3.1))
-                    };
-                    let o = self.shade(q, m, k);
-                    for n in 0..4 { a[n] += o[n]; }
+                    let q = (mid.0 + t.0, mid.1 + t.1);
+                    let q = if exact { self.back(q, m) } else { q };
+                    // глаза и рот есть только на лице, остальное — просто рисунок
+                    let o = if (q.0 - face.c.0).abs() > face.r.0 * 1.1 || (q.1 - face.c.1).abs() > face.r.1 { self.tex4(q.0, q.1, k) } else { let o = self.shade(q, m, k); unsafe { _mm_loadu_ps(o.as_ptr()) } };
+                    a = unsafe { _mm_add_ps(a, o) };
                 }
-                let f = opacity / taps.len() as f32;
-                let al = a[3] * f;
-                if al < 0.5 { continue; }
-                let i = x as usize * 4;
-                let rest = 1.0 - al / 255.0;
-                for n in 0..4 { row[i + n] = (a[n] * f + row[i + n] as f32 * rest + 0.5).min(255.0) as u8; }
-                // предумноженный цвет не может быть больше прозрачности
-                let ma = row[i + 3];
-                for n in 0..3 { if row[i + n] > ma { row[i + n] = ma; } }
+                let px: &mut [u8; 4] = (&mut row[x as usize * 4..][..4]).try_into().unwrap();
+                unsafe {
+                    let a = _mm_mul_ps(a, _mm_set1_ps(f));
+                    let al = _mm_cvtss_f32(_mm_shuffle_ps(a, a, 0xFF));
+                    if al < 0.5 { continue; }
+                    let z = _mm_setzero_si128();
+                    let under = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(i32::from_le_bytes(*px)), z), z));
+                    let sum = _mm_add_ps(_mm_add_ps(a, _mm_mul_ps(under, _mm_set1_ps(1.0 - al / 255.0))), _mm_set1_ps(0.5));
+                    // предумноженный цвет не может быть больше прозрачности
+                    let v = _mm_cvttps_epi32(_mm_min_ps(sum, _mm_min_ps(_mm_shuffle_ps(sum, sum, 0xFF), _mm_set1_ps(255.0))));
+                    let v = _mm_packs_epi32(v, v);
+                    *px = _mm_cvtsi128_si32(_mm_packus_epi16(v, v)).to_le_bytes();
+                }
             }
         };
         let area = (x1 - x0) as usize * (y1 - y0) as usize * taps.len();

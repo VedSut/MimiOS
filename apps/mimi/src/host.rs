@@ -4,9 +4,10 @@
 use crate::gfx::{Canvas, Pal};
 use crate::util::wide;
 use std::cell::RefCell;
+use std::arch::x86_64::*;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -22,6 +23,8 @@ pub const WM_APP_USER: u32 = WM_APP + 10;
 /// следующий кадр монитора: приходит, только если окно его просило
 const WM_APP_TICK: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// таймер: пора отдать память спрятанного окна
+const FREE: usize = 0xF4EE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind { App, Layered }
@@ -127,10 +130,12 @@ pub fn reduced_motion() -> bool {
 
 pub trait View {
     fn frame(&mut self, ui: &mut Ui);
-    /// таймер, заведённый через set_timer; true = перерисовать
+    /// таймер, заведённый через set_timer; true = перерисовать (и при paced тоже)
     fn timer(&mut self, _hwnd: HWND, _id: usize) -> bool { false }
     /// true — timer(1) и перерисовка на каждый кадр монитора, пока идёт движение
     fn paced(&self) -> bool { false }
+    /// сколько отдыхать между кадрами движения: медленному незачем 240 кадров в секунду
+    fn rest(&self) -> Duration { Duration::ZERO }
     /// окно само помнит прошлый кадр: холст перед новым не чистить
     fn keeps(&self) -> bool { false }
     /// шаг появления или растворения, 0…1
@@ -196,6 +201,7 @@ fn enter_step(hwnd: HWND, g: &mut WinState) -> bool {
     let pos = POINT { x: rc.left, y: rc.top - e.shift + shift };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
     unsafe { UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &pos, std::ptr::null(), std::ptr::null_mut(), std::ptr::null(), 0, &blend, ULW_ALPHA); }
+    g.solid = false;
     let t = e.t0.map(|t0| ((now() - t0) as f32 / e.dur).clamp(0.0, 1.0)).unwrap_or(0.0);
     g.view.entering(ease_out(t));
     if done {
@@ -223,6 +229,10 @@ struct WinState {
     anims: Anims,
     last_frame: f64,
     pending: bool,
+    /// на экране ровно то, что в buf или dib: можно обновлять только изменившееся
+    solid: bool,
+    /// углы кадра до скругления
+    corners: Vec<u8>,
     /// появление окна-слоя, пока оно идёт
     enter: Option<Enter>,
     /// первая половина суррогатной пары из WM_CHAR
@@ -273,24 +283,41 @@ pub fn kill_timer(hwnd: HWND, id: usize) { unsafe { KillTimer(hwnd, id); } }
 
 /// окна, которые ждут кадр, и время, раньше которого он им не нужен
 static WANT: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
-static WAKE: Condvar = Condvar::new();
+/// событие «в WANT прибавилось»
+static WAKE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// прислать окну один WM_APP_TICK в ближайший кадр монитора после at.
 /// Таймеры Windows для этого не годятся: они не чаще 60 раз в секунду и ждут, пока не кончится ввод.
 fn want_tick(hwnd: HWND, at: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| { std::thread::spawn(pacer); });
-    let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
-    if !w.iter().any(|x| x.0 == hwnd as isize) { w.push((hwnd as isize, at)); }
-    WAKE.notify_one();
+    ONCE.call_once(|| {
+        WAKE.store(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as isize, Relaxed);
+        std::thread::spawn(pacer);
+    });
+    {
+        let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
+        match w.iter_mut().find(|x| x.0 == hwnd as isize) { Some(x) => x.1 = x.1.min(at), None => w.push((hwnd as isize, at)) }
+    }
+    unsafe { SetEvent(WAKE.load(Relaxed) as HANDLE); }
 }
 
 fn pacer() {
+    use windows_sys::Win32::System::Threading::*;
     let mut short = 0;
+    let wake = WAKE.load(std::sync::atomic::Ordering::Relaxed) as HANDLE;
+    // точный таймер (Windows 10 1803 и новее): обычный округляет до 15,6 мс
+    let timer = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 2, 0x1F0003) };
     loop {
-        {
-            let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
-            while w.is_empty() { w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner()); }
+        let first = WANT.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| x.1).min();
+        let Some(first) = first else { unsafe { WaitForSingleObject(wake, INFINITE); } continue };
+        // до срока ещё не один кадр: спать, а не просыпаться на каждый
+        let left = first.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_micros(1500));
+        if left > Duration::from_millis(1) && !timer.is_null() {
+            let due = -(left.as_nanos() as i64 / 100);
+            let woken = unsafe { SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0 && WaitForMultipleObjects(2, [wake, timer].as_ptr(), 0, INFINITE) == WAIT_OBJECT_0 };
+            if woken { continue; }
         }
         let t = Instant::now();
         let ok = unsafe { DwmFlush() } == 0;
@@ -427,6 +454,8 @@ pub fn create(spec: Spec, view: Box<dyn View>) -> HWND {
             anims: Anims::default(),
             last_frame: 0.0,
             pending: false,
+            solid: false,
+            corners: Vec::new(),
             enter: None,
             high: 0,
         }));
@@ -526,7 +555,7 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
     if w <= 0 || h <= 0 { return; }
     let s = g.scale;
     let need_new = g.canvas.as_ref().map(|c| c.pw() != w as u32 || c.ph() != h as u32 || c.s != s).unwrap_or(true);
-    if need_new { g.canvas = Some(Canvas::new(w as u32, h as u32, s)); }
+    if need_new { g.solid = false; g.canvas = Some(Canvas::new(w as u32, h as u32, s)); }
     let p = pal();
     let maximized = unsafe { IsZoomed(hwnd) } != 0;
     let t = now();
@@ -557,7 +586,9 @@ fn frame_and_present(hwnd: HWND, g: &mut WinState) {
         g.pending = true;
         // тяжёлому кадру — передышка, чтобы ввод не ждал; невидимому окну частые кадры ни к чему
         let rest = if visible(hwnd) { began.elapsed().mul_f32(0.3) } else { Duration::from_millis(30) };
-        want_tick(hwnd, Instant::now() + rest);
+        let mut at = Instant::now() + rest;
+        if !g.out.animate { at = at.max(began + g.view.rest()); }
+        want_tick(hwnd, at);
     }
     apply_cursor(g.out.cursor, g.inp.inside);
 }
@@ -599,16 +630,22 @@ fn present(hwnd: HWND, g: &mut WinState) {
     unsafe {
         match g.kind {
             Kind::App => {
-                g.buf.resize(d.len(), 0);
-                for (o, i) in g.buf.chunks_exact_mut(4).zip(d.chunks_exact(4)) {
-                    o[0] = i[2];
-                    o[1] = i[1];
-                    o[2] = i[0];
-                    o[3] = 255;
-                }
-                if IsZoomed(hwnd) == 0 { round_corners(&mut g.buf, w as usize, h as usize, WIN_R * g.scale); }
+                if g.buf.len() != d.len() { g.buf.resize(d.len(), 0); g.solid = false; }
+                // сравнивать с прошлым кадром можно только до скругления: вернуть углы на место
+                let r = if IsZoomed(hwnd) == 0 { WIN_R * g.scale } else { 0.0 };
+                let n = (WIN_R * g.scale).ceil() as usize;
+                if !g.solid { g.corners.clear(); }
+                if !g.corners.is_empty() { corners(&mut g.buf, w as usize, h as usize, n, &mut g.corners, true); }
+                let had = !g.corners.is_empty();
+                let ch = to_bgra(&mut g.buf, d, w as usize, 0xFF00_0000);
+                g.corners.clear();
+                if r > 0.0 { corners(&mut g.buf, w as usize, h as usize, n, &mut g.corners, false); round_corners(&mut g.buf, w as usize, h as usize, r); }
+                // развернули или вернули размер: углы другие
+                let whole = !g.solid || had != !g.corners.is_empty();
+                g.solid = true;
+                let Some(rc) = (if whole { Some(RECT { left: 0, top: 0, right: w, bottom: h }) } else { ch }) else { return };
                 let hdc = GetDC(hwnd);
-                blit(hdc, &g.buf, w, h);
+                blit(hdc, &g.buf, w, &rc);
                 ReleaseDC(hwnd, hdc);
             }
             Kind::Layered => {
@@ -637,13 +674,14 @@ fn present(hwnd: HWND, g: &mut WinState) {
                     ReleaseDC(std::ptr::null_mut(), screen);
                     return;
                 }
-                let dst = std::slice::from_raw_parts_mut(bits, d.len());
-                for (o, i) in dst.chunks_exact_mut(4).zip(d.chunks_exact(4)) {
-                    o[0] = i[2];
-                    o[1] = i[1];
-                    o[2] = i[0];
-                    o[3] = i[3];
+                let ch = to_bgra(std::slice::from_raw_parts_mut(bits, d.len()), d, w as usize, 0);
+                // на экране уже прошлый кадр целиком: отправить только изменившееся, а если всё так же — ничего
+                if ok && g.solid && g.enter.is_none() {
+                    if let Some(rc) = ch { push_part(hwnd, dc, (w, h), &rc); }
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return;
                 }
+                g.solid = g.enter.is_none();
                 let rc = window_rect(hwnd);
                 let (shift, alpha) = match &mut g.enter {
                     Some(e) => { let (sh, a, _) = e.at(now(), g.scale); let d = sh - e.shift; e.shift = sh; (d, a) }
@@ -662,9 +700,6 @@ fn present(hwnd: HWND, g: &mut WinState) {
 
 /// обновить только изменившиеся места окна-слоя: на большом экране полный кадр стоит десятки миллисекунд
 unsafe fn present_parts(hwnd: HWND, dc: HDC, dst: &mut [u8], d: &[u8], (w, h): (i32, i32), rs: &[RECT]) {
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    let src = POINT { x: 0, y: 0 };
-    let size = SIZE { cx: w, cy: h };
     for (n, r) in rs.iter().enumerate() {
         // место внутри другого уже уйдёт вместе с ним
         let within = |o: &RECT| o.left <= r.left && o.top <= r.top && o.right >= r.right && o.bottom >= r.bottom;
@@ -680,16 +715,72 @@ unsafe fn present_parts(hwnd: HWND, dc: HDC, dst: &mut [u8], d: &[u8], (w, h): (
                 o[3] = i[3];
             }
         }
-        let mut u: UPDATELAYEREDWINDOWINFO = std::mem::zeroed();
-        u.cbSize = std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32;
-        u.psize = &size;
-        u.hdcSrc = dc;
-        u.pptSrc = &src;
-        u.pblend = &blend;
-        u.dwFlags = ULW_ALPHA;
-        u.prcDirty = &r;
-        UpdateLayeredWindowIndirect(hwnd, &u);
+        push_part(hwnd, dc, (w, h), &r);
     }
+}
+
+/// отправить на экран кусок готового кадра окна-слоя
+unsafe fn push_part(hwnd: HWND, dc: HDC, (w, h): (i32, i32), r: &RECT) {
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let (src, size) = (POINT { x: 0, y: 0 }, SIZE { cx: w, cy: h });
+    let mut u: UPDATELAYEREDWINDOWINFO = std::mem::zeroed();
+    u.cbSize = std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32;
+    u.psize = &size;
+    u.hdcSrc = dc;
+    u.pptSrc = &src;
+    u.pblend = &blend;
+    u.dwFlags = ULW_ALPHA;
+    u.prcDirty = r;
+    UpdateLayeredWindowIndirect(hwnd, &u);
+}
+
+/// Перевести холст (RGBA) в цвета Windows (BGRA) и заодно узнать, где кадр отличается от прошлого.
+/// Отправлять на экран одинаковое — самая дорогая часть кадра: его копируют Windows, DWM и видеокарта.
+fn to_bgra(dst: &mut [u8], src: &[u8], w: usize, alpha: u32) -> Option<RECT> {
+    const N: usize = 16;
+    let row = w * 4;
+    let mut r: Option<(usize, usize, usize, usize)> = None;
+    for (y, (o, i)) in dst.chunks_exact_mut(row).zip(src.chunks_exact(row)).enumerate() {
+        for (x, (o, i)) in o.chunks_mut(N * 4).zip(i.chunks(N * 4)).enumerate() {
+            let mut same = true;
+            if o.len() == N * 4 {
+                // по четыре точки сразу: окно во весь экран — это 15 МБ на кадр
+                unsafe {
+                    let (ag, b, al) = (_mm_set1_epi32(0xFF00_FF00u32 as i32), _mm_set1_epi32(0xFF), _mm_set1_epi32(alpha as i32));
+                    let mut d = _mm_setzero_si128();
+                    for k in 0..4 {
+                        let (p, q) = (o.as_mut_ptr().add(k * 16) as *mut __m128i, i.as_ptr().add(k * 16) as *const __m128i);
+                        let v = _mm_loadu_si128(q);
+                        let rb = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(v, 16), b), _mm_slli_epi32(_mm_and_si128(v, b), 16));
+                        let v = _mm_or_si128(_mm_or_si128(_mm_and_si128(v, ag), rb), al);
+                        d = _mm_or_si128(d, _mm_xor_si128(v, _mm_loadu_si128(p)));
+                        _mm_storeu_si128(p, v);
+                    }
+                    same = _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF;
+                }
+            } else {
+                for (o, i) in o.chunks_exact_mut(4).zip(i.chunks_exact(4)) {
+                    let v = [i[2], i[1], i[0], i[3] | (alpha >> 24) as u8];
+                    if o != v { same = false; o.copy_from_slice(&v); }
+                }
+            }
+            if !same {
+                let b = r.get_or_insert((x, y, x, y));
+                *b = (b.0.min(x), b.1, b.2.max(x), y);
+            }
+        }
+    }
+    r.map(|(a, b, c, d)| RECT { left: (a * N) as i32, top: b as i32, right: ((c + 1) * N).min(w) as i32, bottom: d as i32 + 1 })
+}
+
+/// запомнить углы кадра (n на n точек) или вернуть их на место
+fn corners(buf: &mut [u8], w: usize, h: usize, n: usize, keep: &mut Vec<u8>, back: bool) {
+    if w < n * 2 || h < n * 2 { return; }
+    let mut at = 0;
+    for y in (0..n).chain(h - n..h) { for x in [0, w - n] {
+        let p = &mut buf[(y * w + x) * 4..][..n * 4];
+        if back { if let Some(k) = keep.get(at..at + n * 4) { p.copy_from_slice(k); } at += n * 4; } else { keep.extend_from_slice(p); }
+    } }
 }
 
 /// радиус углов окон приложений
@@ -711,14 +802,16 @@ fn round_corners(buf: &mut [u8], w: usize, h: usize, r: f32) {
     }
 }
 
-unsafe fn blit(hdc: HDC, buf: &[u8], w: i32, h: i32) {
+/// вывести кусок r кадра шириной w
+unsafe fn blit(hdc: HDC, buf: &[u8], w: i32, r: &RECT) {
+    let h = r.bottom - r.top;
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = w;
     bi.bmiHeader.biHeight = -h;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
-    SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, buf.as_ptr() as _, &bi, DIB_RGB_COLORS);
+    SetDIBitsToDevice(hdc, r.left, r.top, (r.right - r.left) as u32, h as u32, r.left, 0, 0, h as u32, buf[(r.top * w * 4) as usize..].as_ptr() as _, &bi, DIB_RGB_COLORS);
 }
 
 /// переместить/изменить слоистое окно (физические пиксели) и перерисовать
@@ -804,7 +897,17 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
         if msg == WM_APP_TICK { want_tick(hwnd, Instant::now() + Duration::from_millis(16)); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    if msg == WM_DISPLAYCHANGE { g.scale = dpi_scale(hwnd); redraw(hwnd); }
+    if msg == WM_DISPLAYCHANGE || msg == WM_DWMCOMPOSITIONCHANGED { g.solid = false; g.scale = dpi_scale(hwnd); redraw(hwnd); }
+    // Win+Tab, снимок экрана и рамка раскладок — картинки во весь экран: спрятанными держать их в памяти незачем
+    if msg == WM_SHOWWINDOW && g.kind == Kind::Layered { if wp == 0 { SetTimer(hwnd, FREE, 20_000, None); } else { KillTimer(hwnd, FREE); } }
+    if msg == WM_TIMER && wp == FREE {
+        KillTimer(hwnd, FREE);
+        if !visible(hwnd) {
+            (g.canvas, g.solid) = (None, false);
+            if let Some((dc, bmp, _, _, _)) = g.dib.take() { DeleteDC(dc); DeleteObject(bmp); }
+        }
+        return 0;
+    }
     if let Some(r) = g.view.message(hwnd, msg, wp, lp) { return r; }
     let kind = g.kind;
     match msg {
@@ -905,7 +1008,7 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
                 if ok {
                     let c = g.canvas.as_ref().unwrap();
                     let (cw, ch) = (c.pw() as i32, c.ph() as i32);
-                    blit(hdc, &g.buf, cw, ch);
+                    blit(hdc, &g.buf, cw, &RECT { left: 0, top: 0, right: cw, bottom: ch });
                     EndPaint(hwnd, &ps);
                 } else {
                     EndPaint(hwnd, &ps);
@@ -936,7 +1039,12 @@ unsafe fn handle(hwnd: HWND, st: &Rc<RefCell<WinState>>, msg: u32, wp: WPARAM, l
             if enter_step(hwnd, &mut g) { return 0; }
             // спрятанному окну движение ни к чему: кадры возобновит show
             if g.view.paced() && !visible(hwnd) { g.pending = false; return 0; }
-            if g.view.paced() { g.view.timer(hwnd, 1); }
+            if g.view.paced() && !g.view.timer(hwnd, 1) {
+                // окно только подвинулось или стоит: рисовать нечего
+                g.pending = g.view.paced();
+                if g.pending { want_tick(hwnd, Instant::now()); }
+                return 0;
+            }
             frame_and_present(hwnd, &mut g);
             0
         }
@@ -1237,5 +1345,69 @@ pub fn snapshot(view: &mut dyn View, w_dp: f32, h_dp: f32, scale: f32, path: &st
     let _ = c.pm.save_png(path);
 }
 
+/// цена кадра в мс без окна: рисование вида, очистка холста, перевод в BGRA (для замеров при разработке)
+#[cfg(test)]
+pub fn cost(view: &mut dyn View, w_dp: f32, h_dp: f32, scale: f32, n: u32) -> (f64, f64, f64) {
+    let mut c = Canvas::new((w_dp * scale) as u32, (h_dp * scale) as u32, scale);
+    let mut dst = vec![0u8; c.pm.data().len()];
+    let (mut inp, mut out, mut anims) = (Input { mx: -1000.0, my: -1000.0, ..Default::default() }, Out::default(), Anims::default());
+    let mut t = [Duration::ZERO; 3];
+    for _ in 0..n {
+        let a = Instant::now();
+        c.clear(crate::gfx::Rgba(0, 0, 0, 0));
+        t[1] += a.elapsed();
+        let a = Instant::now();
+        anims.begin();
+        let (w, h) = (c.w(), c.h());
+        view.frame(&mut Ui { c: &mut c, p: pal(), hwnd: std::ptr::null_mut(), inp: &mut inp, out: &mut out, prev_overlays: &[], layer: 0, w, h, now: now(), maximized: false, active: true, anims: &mut anims, dt: 0.016 });
+        t[0] += a.elapsed();
+        let a = Instant::now();
+        let cw = c.pw() as usize;
+        std::hint::black_box(to_bgra(&mut dst, c.pm.data(), cw, 0));
+        t[2] += a.elapsed();
+        std::hint::black_box(&dst);
+    }
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n as f64;
+    (ms(t[0]), ms(t[1]), ms(t[2]))
+}
+
 /// кривая замедления к концу (появление)
 pub fn ease_out(t: f32) -> f32 { let u = 1.0 - t.clamp(0.0, 1.0); 1.0 - u * u * u }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// на экран уходит ровно изменившееся место, а одинаковый кадр — никуда
+    #[test]
+    fn only_changes() {
+        let (w, h) = (70usize, 9usize);
+        let mut src: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        let r = to_bgra(&mut dst, &src, w, 0).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 70, 9));
+        for (o, i) in dst.chunks(4).zip(src.chunks(4)) { assert_eq!(o, [i[2], i[1], i[0], i[3]]); }
+        assert!(to_bgra(&mut dst, &src, w, 0).is_none());
+        src[(4 * w + 20) * 4] ^= 1;
+        let r = to_bgra(&mut dst, &src, w, 0).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (16, 4, 32, 5));
+        src[(6 * w + 69) * 4 + 1] ^= 1;
+        let r = to_bgra(&mut dst, &src, w, 0).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (64, 6, 70, 7));
+        to_bgra(&mut dst, &src, w, 0xFF00_0000);
+        assert!(dst.chunks(4).all(|p| p[3] == 255));
+    }
+
+    /// скруглённые углы не мешают увидеть, что кадр прежний
+    #[test]
+    fn corners_come_back() {
+        let (w, h) = (80usize, 60usize);
+        let was: Vec<u8> = (0..w * h * 4).map(|i| (i % 253) as u8).collect();
+        let (mut b, mut keep) = (was.clone(), Vec::new());
+        corners(&mut b, w, h, 16, &mut keep, false);
+        round_corners(&mut b, w, h, 16.0);
+        assert_ne!(b, was);
+        corners(&mut b, w, h, 16, &mut keep, true);
+        assert_eq!(b, was);
+    }
+}

@@ -29,6 +29,21 @@ pub fn get() -> Option<(f32, bool)> {
     }
 }
 
+thread_local! { static KEPT: std::cell::RefCell<Option<(IAudioEndpointVolume, f64)>> = const { std::cell::RefCell::new(None) }; }
+
+/// то же для частых опросов: интерфейс живёт 10 секунд, а не создаётся каждый раз (это треть цены опроса дока)
+pub fn poll() -> Option<(f32, bool)> {
+    let now = crate::host::now();
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.as_ref().is_none_or(|x| now - x.1 > 10.0) { *k = endpoint().map(|e| (e, now)); }
+        let v = k.as_ref().and_then(|x| unsafe { Some((x.0.GetMasterVolumeLevelScalar().ok()?, x.0.GetMute().ok()?.as_bool())) });
+        // устройство вытащили: в следующий раз спросить заново
+        if v.is_none() { *k = None; }
+        v
+    })
+}
+
 pub fn set(v: f32) {
     unsafe {
         if let Some(ep) = endpoint() {

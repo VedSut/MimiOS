@@ -124,6 +124,21 @@ fn wifi_current(w: &Wlan) -> Option<(String, u32)> {
     None
 }
 
+/// менялось ли что-то в сети с прошлого вопроса: Windows сообщает сама, и опрашивать её каждые две секунды незачем
+pub fn changed() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static NEWS: AtomicBool = AtomicBool::new(true);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    unsafe extern "system" fn on_if(_: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) { NEWS.store(true, Relaxed); }
+    unsafe extern "system" fn on_route(_: *const core::ffi::c_void, _: *const MIB_IPFORWARD_ROW2, _: MIB_NOTIFICATION_TYPE) { NEWS.store(true, Relaxed); }
+    ONCE.call_once(|| unsafe {
+        let mut h: HANDLE = std::ptr::null_mut();
+        NotifyIpInterfaceChange(0, Some(on_if), std::ptr::null(), 0, &mut h);
+        NotifyRouteChange2(0, Some(on_route), std::ptr::null(), 0, &mut h);
+    });
+    NEWS.swap(false, Relaxed)
+}
+
 pub fn status() -> Status {
     let ads = adapters();
     if let Some(w) = Wlan::open() {

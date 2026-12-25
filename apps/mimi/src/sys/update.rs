@@ -424,6 +424,18 @@ fn restore(b: &Back, win: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Прежний Mimi.exe, отодвинутый при ручной замене: Mimi.old_ЧЧММСС.exe. Их никто не убирал, а каждый по 6 МБ.
+/// Других имён не трогаем: то, что нужно для «Вернуть прошлую версию», лежит в update\old
+fn leftover(name: &str) -> bool { name.strip_prefix("Mimi.old_").and_then(|n| n.strip_suffix(".exe")).is_some_and(|n| n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit())) }
+
+/// убрать их (от имени системы); запущенный файл Windows удалить не даст, он подождёт следующего раза
+pub fn sweep(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file()) && leftover(&e.file_name().to_string_lossy()) { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
 /// обновление из версий до 1.2: им отдаётся один Mimi.exe
 pub fn admin_replace(new: &str) -> i32 {
     let cur = windir().join(r"MimiOS\Mimi.exe");
@@ -457,6 +469,7 @@ pub fn hello() {
 
 /// раз в минуту: поставилась новая версия — перейти на неё, когда нет игры
 pub fn tick(game: bool) {
+    crate::replay::tick(game);
     if game { return; }
     let State::Done(v) = state() else { return };
     // один раз на версию: если новая не поднялась, не перезапускаться по кругу
@@ -483,6 +496,20 @@ mod tests {
     use super::*;
 
     fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("mimi_upd_{n}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    /// убираются только свои отодвинутые файлы
+    #[test]
+    fn sweeps_only_leftovers() {
+        let d = dir("sweep");
+        let gone = ["Mimi.old_141530.exe", "Mimi.old_000001.exe"];
+        let stay = ["Mimi.exe", "Mimi.old.exe", "Mimi_1.2.0_original.exe", "Mimi.old_14153.exe", "Mimi.old_1415300.exe", "Mimi.old_14a530.exe", "Mimi.old_141530.exe.txt", "update"];
+        for n in gone.iter().chain(&stay[..7]) { put(d.join(n), "x"); }
+        put(d.join(r"update\old\1\back.txt"), "x");
+        std::fs::create_dir_all(d.join("Mimi.old_222222.exe")).unwrap();
+        sweep(&d);
+        assert!(gone.iter().all(|n| !d.join(n).exists()));
+        assert!(stay.iter().all(|n| d.join(n).exists()) && d.join(r"update\old\1\back.txt").exists() && d.join("Mimi.old_222222.exe").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     fn put(p: PathBuf, t: &str) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
 
     #[test]

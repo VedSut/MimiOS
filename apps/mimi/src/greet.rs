@@ -80,6 +80,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
     STATUS.store(RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(control), std::ptr::null()) as isize, Ordering::Relaxed);
     report(SERVICE_RUNNING);
     std::thread::spawn(|| ensure(WTSGetActiveConsoleSessionId()));
+    // после перезагрузки прежние Mimi.exe уже никем не заняты; вход в систему уборкой не задерживаем
+    std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(180)); crate::sys::update::sweep(&windir().join("MimiOS")); });
 }
 
 pub fn service() {
