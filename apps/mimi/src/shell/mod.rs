@@ -479,3 +479,21 @@ pub fn run() {
     host::run();
     restore_taskbar();
 }
+
+#[cfg(test)]
+mod tests {
+    /// цена опросов дока: cargo test --release polls -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn polls() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let t = |n: &str, k: u32, f: &mut dyn FnMut()| { f(); let a = std::time::Instant::now(); for _ in 0..k { f(); } println!("{n}: {:.3} мс", a.elapsed().as_secs_f64() * 1000.0 / k as f64); };
+        t("настройка из реестра", 200, &mut || { crate::util::flag("PetDance", true); });
+        t("громкость", 50, &mut || { crate::sys::audio::get(); });
+        t("уровень звука", 50, &mut || { crate::sys::audio::peak(); });
+        t("сеть", 50, &mut || { crate::sys::net::status(); });
+        t("окна", 50, &mut || { super::wins::list(); });
+        t("трей", 50, &mut || { super::tray::any(); });
+        t("загрузка ЦП", 50, &mut || { crate::sys::procs::CpuTotal::new().sample(); });
+    }
+}

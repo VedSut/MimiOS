@@ -23,6 +23,11 @@ const CRAWL: f32 = 1.2;
 /// радиус, по которому Mimi переваливается через угол окна
 const BEND: f32 = 40.0;
 const PET_H: f32 = 150.0;
+/// в покое кадр рисуется раз в столько мс: чаще — пока моргает, говорит или виляет хвостом, реже — когда только дышит
+const CALM: (u32, u32) = (40, 75);
+/// Кадры движения: около 60 в секунду на любом мониторе. На 240 Гц Mimi рисовалась 240 раз в секунду,
+/// хотя за такой кадр сдвигается на долю точки
+const STEP: std::time::Duration = std::time::Duration::from_micros(12_800);
 const SIT_H: f32 = 118.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -170,6 +175,12 @@ pub struct Pet {
     perched_at_sleep: bool,
     worn: Option<crate::wear::Wear>,
     ev: Events,
+    /// экран погашен, сеанс заблокирован: Mimi никто не видит
+    dark: bool,
+    locked: bool,
+    /// через сколько мс в покое что-то сместится заметно глазу
+    calm_ms: u32,
+    last_motion: puppet::Motion,
 }
 
 /// что Mimi уже отметила: одно событие — одна реплика
@@ -224,6 +235,7 @@ fn blank(now: f64) -> Pet {
         sys_at: now + 5.0, last_ac: None, batt_warned: false, last_link: None, active_since: now, night_said: false, open_drive: None, was_away: false,
         perch_after_hop: false, perch_resume: false,
         music_since: None, quiet_since: None, music_at: 0.0, level: 0.0, danced_at: -1e9, perched_at_sleep: false, worn: None, ev: Events::default(),
+        dark: false, locked: false, calm_ms: CALM.0, last_motion: puppet::Motion::default(),
     }
 }
 
@@ -255,8 +267,17 @@ pub fn create() -> HWND {
     place(h);
     host::show(h, false);
     host::set_timer(h, 1, 80);
+    // узнавать, когда гаснет экран и блокируется сеанс
+    #[link(name = "wtsapi32")] extern "system" { fn WTSRegisterSessionNotification(h: HWND, flags: u32) -> i32; }
+    unsafe {
+        windows_sys::Win32::System::Power::RegisterPowerSettingNotification(h, &DISPLAY, 0);
+        WTSRegisterSessionNotification(h, 0);
+    }
     h
 }
+
+/// GUID_SESSION_DISPLAY_STATUS
+const DISPLAY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
 fn place(h: HWND) {
     host::with_view(h, |v| {
@@ -552,7 +573,7 @@ impl Pet {
     fn ride(&mut self, now: f64) {
         let Some((win, was)) = self.on else { return };
         if matches!(self.state, State::Drag { .. } | State::Fall { .. } | State::Climb { .. }) { return; }
-        let Some(r) = self.seat(win).filter(|_| flag("PetWindows", true)) else { self.leave_window(false); return };
+        let Some(r) = self.seat(win) else { self.leave_window(false); return };
         if (r.left, r.top, r.right) != (was.left, was.top, was.right) {
             // тянут за правый край — остаёмся на месте, двигают целиком — едем
             let dx = if r.right - r.left == was.right - was.left { r.left - was.left } else { 0 };
@@ -569,10 +590,13 @@ impl Pet {
             self.cover_at = now + 0.4;
             let at = unsafe { GetAncestor(WindowFromPoint(POINT { x: self.x as i32, y: r.top + (22.0 * self.scale) as i32 }), GA_ROOT) } as isize;
             self.covered = if at == win || at == self.hwnd as isize { 0 } else { self.covered + 1 };
-            if self.covered >= 3 { self.leave_window(false); return; }
+            if self.covered >= 3 || !flag("PetWindows", true) { self.leave_window(false); return; }
         }
         if now > self.on_until && self.calm() { self.leave_window(true); }
     }
+
+    /// её несут мышью, она падает или едет на окне: место меняется каждый кадр монитора
+    fn carried(&self) -> bool { host::now() - self.ride_at < 0.4 || matches!(self.state, State::Drag { .. } | State::Fall { .. }) }
 
     /// спокойные состояния, из которых Mimi может что-то затеять
     fn calm(&self) -> bool { matches!(self.state, State::Idle | State::Sit { .. } | State::Perch { .. }) }
@@ -966,12 +990,14 @@ impl Pet {
         if !matches!(self.state, State::Drag { .. } | State::Fall { .. } | State::Land { .. } | State::Climb { .. }) && (self.y - self.floor()).abs() > 0.5 { self.y = self.floor(); }
         // в покое 25 кадров/с, без человека за компьютером и во сне — реже
         let iv = match self.state {
+            // никто не видит: только считать время
+            _ if self.dark || self.locked => 1000,
             State::Sleep => 100,
-            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work | State::Play { .. } if self.bubble.is_none() => if idle_s > 60 { 90 } else { 40 },
+            State::Idle | State::Sit { .. } | State::Perch { .. } | State::Work | State::Play { .. } if self.bubble.is_none() => if idle_s > 60 { 90 } else { self.calm_ms },
             _ => 33,
         };
         // в движении кадры идут по частоте монитора, таймер только страхует
-        host::set_timer(self.hwnd, 1, if self.paced() { 250 } else { iv });
+        host::set_timer(self.hwnd, 1, if self.paced() { iv.max(250) } else { iv });
     }
 
     /// движения на этот кадр. head — где голова в окне (логические точки), unit — точек в единице рисунка
@@ -1019,7 +1045,12 @@ impl Pet {
             _ if far < 130.0 => i.joy = 0.7,
             _ => {}
         }
-        self.life.step(dt, &i)
+        let m = self.life.step(dt, &i);
+        // сколько точек экрана в секунду сейчас проходит самая быстрая часть: по ней и частота кадров в покое
+        let px = m.moved(&self.last_motion) / dt.max(0.001) * unit * s;
+        self.last_motion = m;
+        self.calm_ms = if i.talk { CALM.0 } else { ((800.0 / px.max(1.0)) as u32).clamp(CALM.0, CALM.1) };
+        m
     }
 
     /// слезть с дока: сойти за его ближний край
@@ -1112,6 +1143,35 @@ mod tests {
             if i % 2 == 1 { p.say("Чур, я тоже играю!", None); p.bubble.as_mut().unwrap().1 -= 1.0; }
             host::snapshot(&mut p, WIN_W, WIN_H, 1.5, &format!("{dir}/pet_{i}.png"), true, None);
         }
+    }
+
+    /// цена одного кадра: cargo test --release cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn cost() {
+        let now = host::now();
+        let all = [("стоит", State::Idle), ("сидит", State::Sit { until: 1e9 }), ("идёт", State::Walk { to: 1e9 }), ("книга", State::Play { what: Scene::Book, t0: now, until: 1e9 }), ("спит", State::Sleep)];
+        for (name, st) in all {
+            let mut p = blank(now);
+            p.rescale();
+            p.scale = 1.25;
+            for d in &mut p.dolls { d.prepare(if d.kind == Kind::Sit { SIT_H } else { PET_H } * 1.25); }
+            p.state = st;
+            let (a, b, c) = host::cost(&mut p, WIN_W, WIN_H, 1.25, 300);
+            println!("{name}: рисование {a:.3} мс, очистка {b:.3}, перевод {c:.3}");
+        }
+    }
+
+    /// чего никто не видит, то не рисуется; медленному движению хватает 60 кадров в секунду
+    #[test]
+    fn draws_when_seen() {
+        let mut p = blank(host::now());
+        p.state = State::Walk { to: 1e9 };
+        assert!(p.paced() && p.rest() == STEP);
+        p.state = State::Fall { vx: 0.0, vy: 0.0 };
+        assert!(p.paced() && p.rest().is_zero());
+        p.locked = true;
+        assert!(!p.paced());
     }
 
     #[test]
@@ -1443,13 +1503,17 @@ impl View for Pet {
         }
     }
 
+    fn rest(&self) -> std::time::Duration { if self.carried() { std::time::Duration::ZERO } else { STEP } }
+
     fn paced(&self) -> bool {
+        if self.dark || self.locked { return false; }
         host::now() - self.ride_at < 0.4 || matches!(self.state, State::Climb { .. } | State::Drag { .. } | State::Fall { .. } | State::Land { .. } | State::Walk { .. } | State::Chase { .. } | State::Hop { .. } | State::Wave { .. } | State::Stretch { .. } | State::Pat { .. })
     }
 
     fn timer(&mut self, hwnd: HWND, id: usize) -> bool {
         if id != 1 { return false; }
-        if !host::visible(hwnd) { return false; }
+        // спрятана (игра на весь экран): вернётся — таймер снова пойдёт чаще
+        if !host::visible(hwnd) { host::set_timer(hwnd, 1, 1000); return false; }
         // на время меню и при перетаскивании — без перемещения окна по своей воле
         self.tick();
         let (w, hh) = self.win_px();
@@ -1461,7 +1525,9 @@ impl View for Pet {
             self.last_pos = (x, y);
             unsafe { SetWindowPos(hwnd, crate::shell::tour::window().unwrap_or(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE); }
         }
-        true
+        if self.dark || self.locked { return false; }
+        // за мышью и окном Mimi едет в каждом кадре монитора, а рисуется реже
+        !self.carried() || host::now() - self.drawn_at > STEP.as_secs_f64()
     }
 
     fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -1471,6 +1537,14 @@ impl View for Pet {
                 place(hwnd);
             });
         }
+        if msg == WM_SHOWWINDOW && wp != 0 { host::set_timer(hwnd, 1, 33); }
+        // WM_POWERBROADCAST с PBT_POWERSETTINGCHANGE: 0 — экран погашен, 1 — горит, 2 — притушен
+        if msg == 0x0218 && wp == 0x8013 && lp != 0 {
+            let p = unsafe { &*(lp as *const windows_sys::Win32::System::Power::POWERBROADCAST_SETTING) };
+            if p.PowerSetting.data1 == DISPLAY.data1 { self.dark = p.Data[0] == 0; host::set_timer(hwnd, 1, 33); }
+        }
+        // WM_WTSSESSION_CHANGE: заблокировали и вернулись
+        if msg == 0x02B1 && (wp == 7 || wp == 8) { self.locked = wp == 7; host::set_timer(hwnd, 1, 33); }
         // вставили флешку или диск: DBT_DEVICEARRIVAL с томом
         if msg == WM_DEVICECHANGE && wp == 0x8000 && lp != 0 && flag("PetReact", true) {
             #[repr(C)] struct Hdr { size: u32, kind: u32, _r: u32, mask: u32, _f: u16 }
