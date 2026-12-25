@@ -38,13 +38,13 @@ class AllowActivity : ComponentActivity() {
             Theme {
                 val list by Pc.quests.collectAsState()
                 // показываем и подписываем одни и те же слова: вопрос запомнен при открытии окна
-                val q = remember(key) { list.find { it.ask == key } }
+                val alive = list.any { it.ask == key }
+                val q = remember(key, alive) { list.find { it.ask == key } }
                 val a = q?.acts?.find { it.v == verdict && it.sign }
                 var open by remember { mutableStateOf(false) }
                 LaunchedEffect(Unit) { open = true }
-                val gone = q == null || a == null || list.none { it.ask == key }
                 BottomSheet(open, { open = false; finish() }) {
-                    if (gone || q == null || a == null) { T("Уже решено", 21.sp, X); T("На этот вопрос ответили, или он изменился.", 14.5.sp, M, pal.muted); Button("Понятно", Modifier.fillMaxWidth()) { finish() } }
+                    if (q == null || a == null) { T("Уже решено", 21.sp, X); T("На этот вопрос ответили, или он изменился.", 14.5.sp, M, pal.muted); Button("Понятно", Modifier.fillMaxWidth()) { finish() } }
                     else {
                         T(if (a.v == "allow") "Разрешить ${q.name}?" else "Отпустить ${q.name} без автозапуска?", 21.sp, X)
                         T(q.text, 15.sp, S)

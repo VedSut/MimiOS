@@ -36,6 +36,8 @@ android {
     }
     buildTypes {
         release {
+            // номер коммита внутрь APK не кладём
+            vcsInfo.include = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

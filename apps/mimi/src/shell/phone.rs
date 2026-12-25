@@ -38,7 +38,7 @@ struct Pair { wait: u64, name: String, code: String, sign: Option<crypt::Point>,
 
 #[derive(Default)]
 struct Shared {
-    on: bool, tx: Option<SyncSender<J>>, stop: Option<spawn::Stop>, port: Option<u16>, fail: Option<String>,
+    on: bool, /** правило брандмауэра не добавилось */ walled: bool, tx: Option<SyncSender<J>>, stop: Option<spawn::Stop>, port: Option<u16>, fail: Option<String>,
     phones: Vec<store::Phone>, online: Vec<String>,
     /// код на экране: точки и время, до которого он действует
     code: Option<(Vec<bool>, Instant)>, pair: Option<Pair>, /** ключ выдан, телефон его ещё не подтвердил */ fresh: Option<(u64, String)>,
@@ -53,7 +53,7 @@ fn sh<R>(f: impl FnOnce(&mut Shared) -> R) -> R { let mut l: MutexGuard<Option<S
 fn poke() { let h = WND.load(Ordering::SeqCst); if h != 0 { unsafe { PostMessageW(h as HWND, MSG, 0, 0); } } }
 
 /// строка серверу. Он не успевает читать — строка пропадает, оболочка из-за него не ждёт
-fn tell(j: J) { sh(|s| if let Some(t) = &s.tx { let _ = t.try_send(j); }); }
+fn tell(j: J) -> bool { sh(|s| s.tx.as_ref().is_some_and(|t| t.try_send(j).is_ok())) }
 fn send(to: &str, m: J) { tell(obj! { "do" => "send", "to" => to, "msg" => m }); }
 
 // ------------------------------------------------------------------ включение и сам процесс
@@ -62,6 +62,8 @@ pub fn create() {
     let mut sp = Spec::layered("MimiPhone");
     sp.noactivate = false;
     WND.store(host::create(sp, Box::new(Win::default())) as isize, Ordering::SeqCst);
+    // в прошлый раз правило могло не убраться; у остальных это ничего не запускает
+    if !store::on() { std::thread::spawn(|| { let _one = FIREWALL.lock(); if !store::on() { store::firewall(false); } }); }
     sync();
 }
 
@@ -83,16 +85,14 @@ fn live(gen: u64) -> bool { GEN.load(Ordering::SeqCst) == gen }
 
 /// держать сервер запущенным: упал — поднять, падает подряд — поднимать всё реже
 fn supervise(gen: u64) {
-    { let _one = FIREWALL.lock(); if !live(gen) { return; } store::firewall(true); }
+    { let _one = FIREWALL.lock(); if !live(gen) { return; } let ok = store::firewall(true); sh(|s| if live(gen) { s.walled = !ok; }); }
     let phones = store::load();
-    if !live(gen) { return; }
-    sh(|s| s.phones = phones);
+    sh(|s| if live(gen) { s.phones = phones; });
     let mut bad = 0u32;
     while live(gen) {
         let t = Instant::now();
         let e = match spawn::start(&mimi_exe()) { Ok(c) => attend(gen, c), Err(e) => { log(&format!("phone-link: {e}")); Some("Не получилось запустить связь".to_string()) } };
-        if !live(gen) { return; }
-        sh(|s| { s.tx = None; s.stop = None; s.port = None; s.online.clear(); s.code = None; s.pair = None; s.fresh = None; s.fail = e; });
+        sh(|s| if live(gen) { s.tx = None; s.stop = None; s.port = None; s.online.clear(); s.code = None; s.pair = None; s.fresh = None; s.fail = e; });
         poke();
         bad = if t.elapsed() > Duration::from_secs(600) { 0 } else { (bad + 1).min(4) };
         std::thread::sleep(Duration::from_secs([1, 5, 30, 120, 300][bad as usize]));
@@ -136,7 +136,8 @@ fn heard(j: J) {
     else if let Some(n) = j.u64("pair") {
         let short = |k: &str, n: usize| j.str(k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
         let p = Pair { wait: n, name: short("name", 40), code: short("code", 7), sign: crypt::unb64n(j.str("sign")).filter(crypt::point_ok), born: Instant::now() };
-        sh(|s| { s.code = None; s.pair = Some(p); });
+        // спрашиваем, только если человек сам показал код; иначе сразу отказ
+        if !sh(|s| { let asked = s.code.take().is_some(); if asked { s.pair = Some(p); } asked }) { tell(obj! { "do" => "paired", "wait" => n }); }
     }
     else if let Some(n) = j.u64("pairgone") {
         // ключ до телефона не дошёл: такой телефон в списке не нужен
@@ -167,9 +168,9 @@ fn new_code() {
 }
 fn drop_code() { let had = sh(|s| { let h = s.code.take().is_some() | s.pair.take().is_some(); h }); if had { tell(obj! { "do" => "uncode" }); } }
 
-/// человек сверил числа и согласился
-fn accept() -> Result<(), String> {
-    let Some(p) = sh(|s| s.pair.take()) else { return Ok(()) };
+/// человек сверил числа и согласился: именно на тот телефон, который был на экране
+fn accept(wait: u64) -> Result<(), String> {
+    let Some(p) = sh(|s| s.pair.take_if(|p| p.wait == wait)) else { return Ok(()) };
     let (Some(id), Some(key)) = (crypt::random::<16>(), crypt::random::<32>()) else { return Err("Windows не дала случайных чисел".into()) };
     let t = local_time();
     let new = store::Phone { id: crypt::b64(&id), name: p.name, key, sign: p.sign, since: format!("{:02}.{:02}.{}", t.wDay, t.wMonth, t.wYear) };
@@ -185,7 +186,7 @@ fn accept() -> Result<(), String> {
 fn unlink(id: &str) {
     let all = sh(|s| { s.phones.retain(|p| p.id != id); s.sent.remove(id); s.phones.clone() });
     // сначала оборвать связь, потом стереть ключ
-    tell(list(&all));
+    if !tell(list(&all)) { sh(|s| if let Some(p) = &s.stop { p.now(); }); } // не услышал — перезапустится уже с новым списком
     if !store::save(&all) { sh(|s| s.fail = Some("Не получилось стереть ключ телефона".into())); }
 }
 
@@ -232,6 +233,8 @@ fn work(j: Job) {
                 d.watch.retain(|_, t| t.elapsed() < Duration::from_secs(30));
                 let j = if d.watch.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout((at + Duration::from_secs(2)).saturating_duration_since(Instant::now())) };
                 match j {
+                    // телефон могли отвязать, пока просьба шла
+                    Ok(Job::Ask(from, _) | Job::New(from)) if !sh(|s| s.phones.iter().any(|p| p.id == from)) => { d.watch.remove(&from); }
                     Ok(Job::Ask(from, a)) => if let Some(mut r) = d.answer(&from, &a) { r.set("re", a.get("n").clone()); send(&from, r); },
                     Ok(Job::New(id)) => {
                         let m = d.questions();
@@ -294,7 +297,7 @@ impl Desk {
             "vol" => match a.f64("v").filter(|v| (0.0..=100.0).contains(v)) { Some(v) => { audio::set(v as f32 / 100.0); yes() } None => no("Не понимаю") },
             "mute" => match a.flag("on") { Some(m) => { audio::set_mute(m); yes() } None => no("Не понимаю") },
             "media" => { media::send(match a.str("do") { "toggle" => media::Cmd::Toggle, "next" => media::Cmd::Next, "prev" => media::Cmd::Prev, _ => return Some(no("Не понимаю")) }); yes() }
-            "cover" => match media::art().filter(|(k, _)| k == a.str("key")) { Some((k, png)) => obj! { "ok" => true, "key" => k, "png" => crypt::b64(&png) }, None => no("Обложки нет") },
+            "cover" => match media::art().filter(|(k, png)| k == a.str("key") && png.len() < 190_000) { Some((k, png)) => obj! { "ok" => true, "key" => k, "png" => crypt::b64(&png) }, None => no("Обложки нет") },
             "power" => {
                 let f: fn() = match a.str("do") { "lock" => power::lock, "sleep" => power::sleep, "off" => power::shutdown, "restart" => power::restart, _ => return Some(no("Не понимаю")) };
                 // ответ успевает уйти, пока связь ещё есть
@@ -525,7 +528,7 @@ const ROW: f32 = 64.0;
 
 /// view — то, что рисуется: снимок общего состояния
 #[derive(Default)]
-struct Win { on: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, no_admin: bool }
+struct Win { on: bool, walled: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(u64, String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, no_admin: bool }
 
 fn with_w<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> { host::with_view(WND.load(Ordering::SeqCst) as HWND, |v| f(unsafe { &mut *(v as *mut dyn View as *mut Win) })) }
 
@@ -570,7 +573,8 @@ impl Win {
             self.fail = s.fail.clone();
             self.phones = s.phones.iter().map(|p| (p.id.clone(), p.name.clone(), p.since.clone(), s.online.contains(&p.id))).collect();
             self.code = s.code.clone();
-            self.pair = s.pair.as_ref().map(|p| (p.name.clone(), p.code.clone(), p.born));
+            self.pair = s.pair.as_ref().map(|p| (p.wait, p.name.clone(), p.code.clone(), p.born));
+            self.walled = s.walled;
         });
         self.notes = store::wants("Notes");
         self.guard = store::wants("Guard");
@@ -616,7 +620,7 @@ impl View for Win {
         let (ix, iw) = (x + 24.0, W - 48.0);
 
         // новый телефон просит подключиться
-        if let Some((name, code, born)) = self.pair.clone() {
+        if let Some((wait, name, code, born)) = self.pair.clone() {
             ui.c.text_fit(F::Extra, 22.0, ix, y + 48.0, iw - 50.0, p.ink, &format!("Подключить «{name}»?"));
             for (i, l) in ui.c.wrap(F::Medium, 14.5, "Телефон сможет управлять громкостью, питанием и программами, забирать текст из буфера обмена и отвечать на вопросы Guard. Подключай только свой.", iw).iter().take(3).enumerate() { ui.c.text(F::Medium, 14.5, ix, y + 80.0 + i as f32 * 21.0, p.muted, l); }
             group(ui, ix, y + 136.0, iw, 96.0);
@@ -629,7 +633,7 @@ impl View for Win {
             let ready = born.elapsed() > Duration::from_millis(700);
             let bw = (iw - 12.0) / 2.0;
             if button(ui, ix, y + h - 66.0, bw, 42.0, "Числа совпали, подключить", Btn::Primary) && ready {
-                std::thread::spawn(|| { if let Err(e) = accept() { sh(|s| s.fail = Some(e)); } poke(); });
+                std::thread::spawn(move || { if let Err(e) = accept(wait) { sh(|s| s.fail = Some(e)); } poke(); });
                 self.pair = None;
             }
             if button(ui, ix + bw + 12.0, y + h - 66.0, bw, 42.0, "Отмена", Btn::Soft) { drop_code(); host::later(refresh); }
@@ -641,7 +645,7 @@ impl View for Win {
         ui.c.text_fit(F::Medium, 14.0, ix, y + 66.0, iw - 60.0, p.muted, "Работает дома, по твоей сети, без чужих серверов.");
         let mut ty = y + 88.0;
         group(ui, ix, ty, iw, ROW);
-        let state = match (&self.fail, self.on, self.ready) { (_, false, _) if self.no_admin => "Нужны права администратора: войди под своей учётной записью", (Some(e), ..) => e.as_str(), (_, false, _) => "Сейчас выключена: компьютер телефонам не отвечает", (_, _, false) => "Включаю…", _ => "Включена" };
+        let state = match (&self.fail, self.on, self.ready) { (_, false, _) if self.no_admin => "Нужны права администратора: войди под своей учётной записью", (Some(e), ..) => e.as_str(), (_, false, _) => "Сейчас выключена: компьютер телефонам не отвечает", (_, _, false) => "Включаю…", _ if self.walled => "Включена, но брандмауэр может не пустить телефон", _ => "Включена" };
         row_text(ui, ix, ty, iw, ROW, "Связь с телефоном", state, 90.0);
         if toggle(ui, ix + iw - 72.0, ty + 18.0, self.on) {
             let v = !self.on;
@@ -787,7 +791,7 @@ mod tests {
             ("phone_code", Win { code: Some((code.clone(), Instant::now() + Duration::from_secs(95))), phones: vec![ph("Galaxy S25+", true)], ..base() }),
             ("phone_old", Win { code: Some((code, Instant::now())), phones: vec![ph("Galaxy S25+", true), ph("Старый телефон", false)], sure: Some("Старый телефон".into()), ..base() }),
             ("phone_app", Win { store: qr::make(SITE), ..base() }),
-            ("phone_ask", Win { pair: Some(("Galaxy S25+".into(), "482 913".into(), Instant::now())), ..base() }),
+            ("phone_ask", Win { pair: Some((1, "Galaxy S25+".into(), "482 913".into(), Instant::now())), ..base() }),
         ] {
             assert!(w.code.is_some() || !n.ends_with("code"));
             let h = w.height();

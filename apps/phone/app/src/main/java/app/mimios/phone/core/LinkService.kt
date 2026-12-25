@@ -171,7 +171,11 @@ class LinkService : Service() {
             while (true) {
                 // раз в четыре минуты и при каждом включении экрана: оборванную связь иначе не заметить
                 withTimeoutOrNull(240_000) { kick.receive() }
-                if (Pc.status.value == Status.Online && Pc.ask("ping").isFailure) l.close()
+                if (Pc.status.value != Status.Online) continue
+                // отправка в мёртвую сеть может висеть минутами и сама не прервётся: закрыть её снаружи
+                val dog = launch { delay(15_000); l.close() }
+                if (Pc.ask("ping").isFailure) l.close()
+                dog.cancel()
             }
         }
         val awake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mimi:link")

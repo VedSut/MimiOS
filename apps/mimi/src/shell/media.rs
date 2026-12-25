@@ -70,8 +70,9 @@ fn cover_of(p: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> win
     let st = p.Thumbnail()?.OpenReadAsync()?.get()?;
     let dec = BitmapDecoder::CreateAsync(&st)?.get()?;
     let (w, h) = (dec.PixelWidth()?.max(1), dec.PixelHeight()?.max(1));
-    // телефон показывает обложку крупно
-    let k = (if crate::link::store::on() { 240.0 } else { 128.0 } / w.min(h) as f32).min(1.0);
+    // телефон показывает обложку крупно, но в одно сообщение для него она должна влезть и вытянутая
+    let (a, b) = (w.min(h) as f32, w.max(h) as f32);
+    let k = (if crate::link::store::on() { (240.0 / a).min(320.0 / b).max(128.0 / a) } else { 128.0 / a }).min(1.0);
     let (sw, sh) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
     let t = BitmapTransform::new()?;
     t.SetScaledWidth(sw)?;

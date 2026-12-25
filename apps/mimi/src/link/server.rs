@@ -62,6 +62,9 @@ fn near(ip: IpAddr) -> bool {
     match ip { IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64, IpAddr::V6(_) => false }
 }
 
+/// адрес этого компьютера, на любом из его адаптеров: только свой адрес Windows даёт занять
+fn ours(ip: IpAddr) -> bool { ip.is_loopback() || UdpSocket::bind((ip, 0)).is_ok() }
+
 fn cut(s: &str, n: usize) -> String { s.chars().filter(|c| !c.is_control()).take(n).collect::<String>().trim().to_string() }
 
 impl Hub {
@@ -79,7 +82,7 @@ impl Hub {
                 st.phones = v;
                 let State { phones, talks, .. } = &mut *st;
                 // отвязанный телефон узнаёт об этом и сразу теряет связь
-                talks.retain(|t| { let keep = phones.iter().any(|p| p.id == t.phone); if !keep { let _ = t.q.try_send(obj! { "ev" => "unlinked" }); let _ = t.q.try_send(J::Null); } keep });
+                talks.retain(|t| { let keep = phones.iter().any(|p| p.id == t.phone); if !keep && (t.q.try_send(obj! { "ev" => "unlinked" }).is_err() || t.q.try_send(J::Null).is_err()) { let _ = t.sock.shutdown(std::net::Shutdown::Both); } keep });
                 drop(st);
                 self.online();
             }
@@ -199,6 +202,8 @@ impl Hub {
         }
     }
 
+    /// телефон всё ещё в списке: отвязать могли посреди разговора
+    fn known(&self, id: &Id) -> bool { self.st().phones.iter().any(|p| p.id == *id) }
     fn name(&self, id: &Id) -> String { self.st().phones.iter().find(|p| p.id == *id).map(|p| p.name.clone()).unwrap_or_default() }
 
     fn talk(self: &Arc<Self>, l: Link, id: Id) {
@@ -233,7 +238,7 @@ impl Hub {
             // не больше двадцати просьб в секунду в среднем
             left = (left + at.elapsed().as_secs_f64() * 20.0).min(60.0) - 1.0;
             at = Instant::now();
-            if left < 0.0 { return; }
+            if left < 0.0 || !self.known(id) { return; }
             let op = j.str("op");
             let n = j.get("n").clone();
             let ans = match op {
@@ -265,7 +270,7 @@ impl Hub {
             while done < size {
                 let Msg::Data(d) = l.rx.next(Duration::from_secs(30))? else { return None };
                 done += d.len() as u64;
-                if d.is_empty() || done > size { return None; }
+                if d.is_empty() || done > size || !self.known(id) { return None; }
                 f.write_all(&d).ok()?;
             }
             f.flush().ok()
@@ -292,6 +297,7 @@ impl Hub {
             while left > 0 {
                 let want = (CHUNK as u64).min(left) as usize;
                 let n = f.read(&mut b[..want]).ok().filter(|n| *n > 0)?;
+                if !self.known(id) { return None; }
                 l.tx.data(&b[..n])?;
                 left -= n as u64;
             }
@@ -308,11 +314,11 @@ impl Hub {
         let me = self.clone();
         std::thread::spawn(move || loop {
             let Ok((c, a)) = l.accept() else { std::thread::sleep(Duration::from_millis(100)); continue };
-            // программа на этом же компьютере телефоном притвориться не должна
-            let here = a.ip().is_loopback() || c.local_addr().map_or(true, |l| l.ip() == a.ip());
-            if !near(a.ip()) || here && !me.own || me.jailed(a.ip()) { continue; }
+            if !near(a.ip()) || me.jailed(a.ip()) { continue; }
             // переполнены — закрываем сразу, не заводя поток
             if me.fresh.load(Ordering::SeqCst) >= FRESH || me.all.load(Ordering::SeqCst) >= CONNS { continue; }
+            // программа на этом же компьютере телефоном притвориться не должна
+            if !me.own && ours(a.ip()) { continue; }
             let m2 = me.clone();
             let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || m2.client(c, a.ip()));
         });
@@ -664,5 +670,26 @@ mod tests {
     #[test]
     fn local_only() {
         for (a, ok) in [("192.168.1.5", true), ("10.0.0.2", true), ("172.20.1.1", true), ("169.254.1.1", true), ("100.80.1.1", true), ("8.8.8.8", false), ("100.128.0.1", false), ("172.32.0.1", false), ("::1", false)] { assert_eq!(near(a.parse().unwrap()), ok, "{a}"); }
+        for (a, ok) in [("127.0.0.1", true), ("127.8.8.8", true), ("192.0.2.77", false)] { assert_eq!(ours(a.parse().unwrap()), ok, "{a}"); }
+    }
+
+    /// отвязали посреди передачи: файл обрывается, а просьбы больше не доходят
+    #[test]
+    fn unlinking_stops_everything() {
+        let (r, p) = (rig("cut"), phone());
+        r.phones(&[p]);
+        let mut t = r.talk(&p);
+        let mut l = r.link(&p);
+        l.tx.json(&obj! { "op" => "put", "name" => "долгий.bin", "size" => 1000u64 }).unwrap();
+        assert_eq!(json(&mut l).flag("ok"), Some(true));
+        l.tx.data(&[1; 100]).unwrap();
+        r.phones(&[]);
+        let _ = l.tx.data(&[1; 100]);
+        assert!(!json(&mut l).str("err").is_empty());
+        let _ = t.tx.json(&obj! { "op" => "power", "do" => "off", "n" => 1u64 });
+        assert!(dead(&mut t));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.rx.try_iter().all(|j| *j.get("ask") == J::Null && *j.get("got") == J::Null));
+        assert_eq!(std::fs::read_dir(&r.dir).unwrap().count(), 0);
     }
 }
