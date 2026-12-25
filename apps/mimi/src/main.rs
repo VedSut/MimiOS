@@ -16,6 +16,7 @@ mod monitor;
 mod settings;
 mod pet;
 mod puppet;
+mod room;
 mod crawl;
 mod scene;
 mod replay;
@@ -49,6 +50,9 @@ fn main() {
         "--virustotal" => sys::virustotal::run(&args[1..]),
         "--care" => care::run(&args[1..]),
         "--store" => store::run(&args[1..]),
+        "--room" => room::run(&args[1..]),
+        "--room-ui" => room::run_panel(&args[1..]),
+        "--room-run" => std::process::exit(args.get(1).map_or(2, |f| room::keep::run_inside(f))),
         "--undo" => std::process::exit(sys::undo::run(&args[1..])),
         "--update-run" => std::process::exit(sys::update::run_task()),
         "--restart-shell" => settings::restart_shell(),

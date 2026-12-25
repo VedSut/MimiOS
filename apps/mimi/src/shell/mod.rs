@@ -230,6 +230,7 @@ pub fn reload_apps() {
 
 /// Mimi Settings что-то поменяла: закрепления, питомец
 pub fn on_settings_changed() {
+    crate::room::asked();
     reload_apps();
     crate::sys::quick::sync_night(false);
     start::reload_avatar();
@@ -468,6 +469,7 @@ pub fn run() {
     std::thread::spawn(crate::sys::virustotal::register);
     crate::sys::update::hello();
     crate::sys::undo::hello();
+    crate::room::tidy();
     crate::sys::update::background_check();
     deskwidgets::sync();
     // программы, которые не встали при первом входе (не было интернета)
