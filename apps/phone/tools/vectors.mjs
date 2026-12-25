@@ -39,7 +39,9 @@ out('here', Buffer.concat([Buffer.from('MIM!'), port, mac(key, 'mimi here 1', an
 const sg = side(rep(55, 32)), pub = sg.getPublicKey()
 const b = v => Buffer.from(v).toString('base64url')
 const jwk = { kty: 'EC', crv: 'P-256', x: b(pub.subarray(1, 33)), y: b(pub.subarray(33)), d: b(rep(55, 32)) }
-const data = Buffer.concat([Buffer.from('mimi allow 1'), rep(5, 32)])
+const face = 'setup_free.exe\nПробовала прочитать пароли браузера.\nC:\\Downloads\\setup_free.exe'
+out('allow_ask', rep(5, 32)); out('allow_face', face)
+const data = Buffer.concat([Buffer.from('mimi allow 1'), rep(5, 32), sha('allow\n', face)])
 const pk = createPrivateKey({ key: jwk, format: 'jwk' })
 const sig = sign('sha256', data, { key: pk, dsaEncoding: 'ieee-p1363' }), der = sign('sha256', data, pk)
 if (!verify('sha256', data, { key: createPublicKey(pk), dsaEncoding: 'ieee-p1363' }, sig)) throw new Error('подпись')

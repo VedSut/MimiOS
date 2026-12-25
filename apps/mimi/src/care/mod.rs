@@ -303,11 +303,33 @@ impl Care {
         if let Phone::On(s, _) = &self.phone { if let Ok(mut g) = s.sh.lock() { for p in v { if p.is_file() && !g.give.contains(&p) { g.give.push(p); } } } }
     }
 
+    /// Приложение Mimi. Включают и подключают его в окне оболочки: этому окну, как любой обычной программе, доверить такое нельзя
+    fn phone_app(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) -> f32 {
+        use crate::link::store;
+        let (on, n) = (store::on(), store::count());
+        let y = group_title(ui, x, y, "Приложение Mimi");
+        let give = on && n > 0;
+        group(ui, x, y, w, if give { ROW * 2.0 } else { ROW });
+        let d = if !on { "Пульт, буфер обмена, файлы и вопросы Guard на телефоне".to_string() } else if n == 0 { "Включено, телефон ещё не подключён".to_string() } else { format!("Подключено: {}", plural(n, "телефон", "телефона", "телефонов")) };
+        row_text(ui, x, y, w, ROW, "Mimi на телефоне", &d, 150.0);
+        if button(ui, x + w - 144.0, y + 13.0, 124.0, 38.0, if give { "Настроить" } else { "Подключить" }, if give { Btn::Soft } else { Btn::Primary }) && !shell_cmd("phone") { self.say("Оболочка Mimi сейчас не запущена."); }
+        if !give { return y + ROW + 28.0; }
+        hairline(ui, x, y + ROW, w);
+        row_text(ui, x, y + ROW, w, ROW, "Отправить файл", "Появится в приложении, во вкладке «Обмен»", 150.0);
+        if button(ui, x + w - 144.0, y + ROW + 13.0, 124.0, 38.0, "Выбрать…", Btn::Primary) {
+            let hw = self.hwnd;
+            host::later(move || if let Some(f) = crate::dialogs::pick_file(hw, "Файл для телефона", "Все файлы", "*.*") { let ok = shell_cmd(&format!("phone-give:{}", f.to_string_lossy())); host::with_view(hw, |v| unsafe { &mut *(v as *mut dyn View as *mut Care) }.say(if ok { "Файл ждёт в приложении." } else { "Оболочка Mimi сейчас не запущена." })); host::redraw(hw); });
+        }
+        y + ROW * 2.0 + 28.0
+    }
+
     fn page_phone(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         ui.c.text(F::Extra, 26.0, x, y + 30.0, p.ink, "Телефон рядом");
         ui.c.text(F::Semi, 14.5, x, y + 56.0, p.muted, "Фото и файлы по Wi-Fi, без кабеля и облака.");
         y += 80.0;
+        y = self.phone_app(ui, x, y, w);
+        y = group_title(ui, x, y, "Любой телефон, без приложения");
         let (url, code, give, got, now, seen) = match &self.phone {
             Phone::On(s, q) => { let Ok(g) = s.sh.lock() else { return y }; (s.url.clone(), q.clone(), g.give.clone(), g.got.clone(), g.now.clone(), g.visits > 0) }
             Phone::Failed(e) => {

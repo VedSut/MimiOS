@@ -46,6 +46,7 @@ impl From<&str> for J { fn from(s: &str) -> J { J::Str(s.into()) } }
 impl From<&String> for J { fn from(s: &String) -> J { J::Str(s.clone()) } }
 impl From<String> for J { fn from(s: String) -> J { J::Str(s) } }
 impl From<bool> for J { fn from(b: bool) -> J { J::Bool(b) } }
+impl From<f32> for J { fn from(v: f32) -> J { J::Num(v as f64) } }
 impl From<f64> for J { fn from(n: f64) -> J { J::Num(n) } }
 impl From<u64> for J { fn from(n: u64) -> J { J::Num(n as f64) } }
 impl From<u32> for J { fn from(n: u32) -> J { J::Num(n as f64) } }

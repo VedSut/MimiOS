@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// порт поиска и первый из портов связи
 pub const PORT: u16 = 47115;
 pub const PORTS: u16 = 5;
-pub const PHONES: usize = 8;
+pub const PHONES: usize = 4;
 /// код с экрана живёт две минуты
 pub const PAIR_LIFE: Duration = Duration::from_secs(120);
 const PAIR_TRIES: u32 = 5;
@@ -48,7 +48,7 @@ struct Code { id: Id, key: Key, until: Instant, tries: u32 }
 #[derive(Default)]
 struct State { phones: Vec<Phone>, talks: Vec<Talk>, code: Option<Code>, /** ждут решения человека */ waits: HashMap<u64, SyncSender<Option<J>>>, offers: Vec<(u64, PathBuf)>, fails: HashMap<IpAddr, (u32, Instant)> }
 
-pub struct Hub { st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, dir: PathBuf, pc: String }
+pub struct Hub { /** проверка: пускать и с этого же компьютера */ own: bool, st: Mutex<State>, say: Box<dyn Fn(J) + Send + Sync>, next: AtomicU64, all: AtomicUsize, fresh: AtomicUsize, dir: PathBuf, pc: String }
 
 /// счётчик, который уменьшится сам, чем бы дело ни кончилось
 struct Seat<'a>(&'a AtomicUsize);
@@ -65,8 +65,8 @@ fn near(ip: IpAddr) -> bool {
 fn cut(s: &str, n: usize) -> String { s.chars().filter(|c| !c.is_control()).take(n).collect::<String>().trim().to_string() }
 
 impl Hub {
-    pub fn new(dir: PathBuf, pc: String, say: Box<dyn Fn(J) + Send + Sync>) -> Arc<Hub> {
-        Arc::new(Hub { st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), dir, pc })
+    pub fn new(own: bool, dir: PathBuf, pc: String, say: Box<dyn Fn(J) + Send + Sync>) -> Arc<Hub> {
+        Arc::new(Hub { own, st: Mutex::default(), say, next: AtomicU64::new(1), all: AtomicUsize::new(0), fresh: AtomicUsize::new(0), dir, pc })
     }
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -308,7 +308,9 @@ impl Hub {
         let me = self.clone();
         std::thread::spawn(move || loop {
             let Ok((c, a)) = l.accept() else { std::thread::sleep(Duration::from_millis(100)); continue };
-            if !near(a.ip()) || me.jailed(a.ip()) { continue; }
+            // программа на этом же компьютере телефоном притвориться не должна
+            let here = a.ip().is_loopback() || c.local_addr().map_or(true, |l| l.ip() == a.ip());
+            if !near(a.ip()) || here && !me.own || me.jailed(a.ip()) { continue; }
             // переполнены — закрываем сразу, не заводя поток
             if me.fresh.load(Ordering::SeqCst) >= FRESH || me.all.load(Ordering::SeqCst) >= CONNS { continue; }
             let m2 = me.clone();
@@ -391,7 +393,7 @@ pub fn run() -> i32 {
     let ip = if cfg.str("bind").is_empty() { "0.0.0.0" } else { cfg.str("bind") };
     let at = cfg.u64("port").and_then(|p| u16::try_from(p).ok()).unwrap_or(PORT);
     let dir = if cfg.str("dir").is_empty() { crate::care::phone::folder() } else { cfg.str("dir").into() };
-    let hub = Hub::new(dir, cut(cfg.str("pc"), 40), Box::new(say));
+    let hub = Hub::new(ip == "127.0.0.1", dir, cut(cfg.str("pc"), 40), Box::new(say));
     let Some(port) = hub.listen_on(ip, at..at.saturating_add(PORTS)) else { say(obj! { "fail" => "Порты для телефона заняты другой программой" }); return 3 };
     let find = hub.answer_on(ip, at, port);
     say(obj! { "up" => port as u32, "find" => find.is_some(), "level" => spawn_level() });
@@ -414,7 +416,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
-        let hub = Hub::new(dir.clone(), "Проверка".into(), Box::new(move |j| { let _ = tx.lock().unwrap().send(j); }));
+        let hub = Hub::new(true, dir.clone(), "Проверка".into(), Box::new(move |j| { let _ = tx.lock().unwrap().send(j); }));
         let port = hub.listen_on("127.0.0.1", 0..1).unwrap();
         Rig { hub, at: ([127, 0, 0, 1], port).into(), rx, dir }
     }

@@ -38,13 +38,26 @@ fn info(t: &H, what: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
 }
 fn own_token(access: TOKEN_ACCESS_MASK) -> Option<H> { let mut t = std::ptr::null_mut(); (unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut t) } != 0).then(|| H(t)) }
 
-/// уровень целостности этого процесса: 0x2000 — обычный, 0x3000 — высокий
-pub fn level() -> u32 {
-    let Some(b) = own_token(TOKEN_QUERY).and_then(|t| info(&t, TokenIntegrityLevel)) else { return 0 };
+fn level_of(t: &H) -> Option<u32> {
+    let b = info(t, TokenIntegrityLevel)?;
     unsafe {
         let sid = (*(b.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
         let n = *GetSidSubAuthorityCount(sid);
-        if n == 0 { 0 } else { *GetSidSubAuthority(sid, n as u32 - 1) }
+        (n > 0).then(|| *GetSidSubAuthority(sid, n as u32 - 1))
+    }
+}
+/// уровень целостности этого процесса: 0x2000 — обычный, 0x3000 — высокий
+pub fn level() -> u32 { own_token(TOKEN_QUERY).and_then(|t| level_of(&t)).unwrap_or(0) }
+
+/// хозяин процесса и уровень его прав
+pub fn who(process: HANDLE) -> Option<(Vec<u8>, u32)> {
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut t) == 0 { return None; }
+        let t = H(t);
+        let b = info(&t, TokenUser)?;
+        let sid = (*(b.as_ptr() as *const TOKEN_USER)).User.Sid;
+        Some((std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec(), level_of(&t)?))
     }
 }
 
