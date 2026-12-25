@@ -267,7 +267,7 @@ pub(crate) fn installed() -> Vec<Installed> {
             let un = reg_str(root, &kp, "UninstallString").unwrap_or_default();
             if un.is_empty() { continue; }
             if v.iter().any(|x| x.name == name) { continue; }
-            let date = reg_str(root, &kp, "InstallDate").filter(|d| d.len() == 8).map(|d| format!("{}.{}.{}", &d[6..8], &d[4..6], &d[0..4])).unwrap_or_default();
+            let date = reg_str(root, &kp, "InstallDate").filter(|d| d.len() == 8 && d.is_ascii()).map(|d| format!("{}.{}.{}", &d[6..8], &d[4..6], &d[0..4])).unwrap_or_default();
             let icon = reg_str(root, &kp, "DisplayIcon").map(|s| s.split(',').next().unwrap_or("").trim_matches('"').to_string()).unwrap_or_default();
             v.push(Installed {
                 name, publisher: reg_str(root, &kp, "Publisher").unwrap_or_default(), version: reg_str(root, &kp, "DisplayVersion").unwrap_or_default(),
@@ -284,7 +284,7 @@ fn run_uninstall(s: &str) {
     let (exe, args) = if let Some(r) = s.strip_prefix('"') {
         let mut it = r.splitn(2, '"');
         (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").trim().to_string())
-    } else if let Some(i) = s.to_lowercase().find(".exe") {
+    } else if let Some(i) = s.to_ascii_lowercase().find(".exe") {
         (s[..i + 4].to_string(), s[i + 4..].trim().to_string())
     } else { (s.to_string(), String::new()) };
     let args = if exe.to_lowercase().ends_with("msiexec.exe") { args.replace("/I{", "/X{").replace("/i{", "/X{") } else { args };

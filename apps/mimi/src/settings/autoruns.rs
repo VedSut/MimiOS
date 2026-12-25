@@ -7,7 +7,7 @@ const TALL: f32 = 86.0;
 const CATS: [(&str, Option<Cat>); 6] = [("Всё", None), ("Вход", Some(Cat::Logon)), ("Службы", Some(Cat::Service)), ("Драйверы", Some(Cat::Driver)), ("Задания", Some(Cat::Task)), ("Прочее", Some(Cat::Other))];
 
 #[derive(Default)]
-pub(super) struct Data { list: Option<Vec<Entry>>, cat: usize, windows: bool, q: TextEdit }
+pub(super) struct Data { list: Option<std::sync::Arc<Vec<Entry>>>, cat: usize, windows: bool, q: TextEdit }
 
 impl Settings {
     pub(super) fn open_autoruns(&mut self) {
@@ -21,7 +21,7 @@ impl Settings {
             let ok = autoruns::set(&e, !e.on);
             let (l, st) = (autoruns::list(), startup::list());
             Box::new(move |s| {
-                s.auto.list = Some(l);
+                s.auto.list = Some(l.into());
                 s.starts = st;
                 s.toast(if !ok { format!("Не получилось: {}. Возможно, запись защищена.", e.name) } else if e.on { format!("Выключено: {}.", e.name) } else { format!("Снова включено: {}.", e.name) });
             })
@@ -38,7 +38,7 @@ impl Settings {
         y += 56.0;
         let Some(all) = self.auto.list.clone() else {
             group(ui, x, y, w, ROW);
-            if !self.busy { self.aside(|| { let l = autoruns::list(); Box::new(move |s| s.auto.list = Some(l)) }); }
+            if !self.busy { self.aside(|| { let l = autoruns::list(); Box::new(move |s| s.auto.list = Some(l.into())) }); }
             row_text(ui, x, y, w, ROW, "Проверяю подписи…", "Это займёт несколько секунд", 0.0);
             return y + ROW + 24.0;
         };
@@ -132,7 +132,7 @@ mod tests {
             s.shown_at = -10.0;
             s.ready.push(Page::Startup);
             s.sub = Sub::Autoruns;
-            s.auto.list = Some(list.clone());
+            s.auto.list = Some(list.clone().into());
             let t = if dark { "dark" } else { "light" };
             host::snapshot(&mut s, 1100.0, 800.0, 1.0, &format!("{dir}/autoruns_{t}.png"), false, None);
             host::snapshot(&mut s, 860.0, 700.0, 1.0, &format!("{dir}/autoruns_small_{t}.png"), false, None);

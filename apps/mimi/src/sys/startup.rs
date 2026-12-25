@@ -28,7 +28,8 @@ impl Src {
 pub fn exe_of(cmd: &str) -> String {
     let c = expand_env(cmd.trim());
     if let Some(r) = c.strip_prefix('"') { return r.split('"').next().unwrap_or("").to_string(); }
-    let low = c.to_lowercase();
+    // не to_lowercase: у «İ» он меняет длину, и место в строке съезжает
+    let low = c.to_ascii_lowercase();
     if let Some(i) = low.find(".exe") { return c[..i + 4].to_string(); }
     c.split(' ').next().unwrap_or("").to_string()
 }
@@ -36,6 +37,13 @@ pub fn exe_of(cmd: &str) -> String {
 fn enabled(machine: bool, sub: &str, name: &str) -> bool {
     let root = if machine { HKLM } else { HKCU };
     match reg_bin(root, &format!(r"{APPROVED}\{sub}"), name) { Some(b) if !b.is_empty() => b[0] & 1 == 0, _ => true }
+}
+
+/// папки «Автозагрузка»: своя и общая. Переменные среды может подменить обычная программа, поэтому спрашиваем Windows
+pub fn folders() -> [PathBuf; 2] {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_Startup};
+    let t = r"Microsoft\Windows\Start Menu\Programs\Startup";
+    [known_folder(&FOLDERID_Startup).unwrap_or_else(|| PathBuf::from(env("APPDATA")).join(t)), known_folder(&FOLDERID_CommonStartup).unwrap_or_else(|| PathBuf::from(env("ProgramData")).join(t))]
 }
 
 pub fn list() -> Vec<Item> {
@@ -50,11 +58,7 @@ pub fn list() -> Vec<Item> {
             v.push(Item { enabled: enabled(src.machine(), src.approved_sub(), &n), exe: exe_of(&c), name: n, cmd: c, src, file: None });
         }
     }
-    let folders = [
-        (PathBuf::from(env("APPDATA")).join(r"Microsoft\Windows\Start Menu\Programs\Startup"), Src::UserFolder),
-        (PathBuf::from(env("ProgramData")).join(r"Microsoft\Windows\Start Menu\Programs\Startup"), Src::CommonFolder),
-    ];
-    for (dir, src) in folders {
+    for (dir, src) in folders().into_iter().zip([Src::UserFolder, Src::CommonFolder]) {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().to_string();
@@ -87,7 +91,7 @@ pub fn approved_bytes(on: bool) -> Vec<u8> {
 pub fn set_enabled(it: &Item, on: bool) -> bool {
     let name = value_name(it);
     if it.src.machine() {
-        let args = format!("--admin approve {} \"{}\" {}", it.src.id(), name, if on { "on" } else { "off" });
+        let args = format!("--admin approve {} {} {}", it.src.id(), quote_arg(&name), if on { "on" } else { "off" });
         return run_elevated_wait(&mimi_exe().to_string_lossy(), &args) == Some(0);
     }
     reg_set_bin(HKCU, &format!(r"{APPROVED}\{}", it.src.approved_sub()), &name, &approved_bytes(on))
@@ -96,4 +100,24 @@ pub fn set_enabled(it: &Item, on: bool) -> bool {
 /// вызывается в помощнике администратора
 pub fn admin_approve(src: Src, name: &str, on: bool) -> bool {
     reg_set_bin(HKLM, &format!(r"{APPROVED}\{}", src.approved_sub()), name, &approved_bytes(on))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_from_command() {
+        // строчная «İ» длиннее заглавной: место съезжало внутрь русской буквы, и оболочка падала
+        assert_eq!(exe_of(r"C:\İ\я.exeя -x"), r"C:\İ\я.exe");
+        assert_eq!(exe_of(r"C:\İ\App.EXE -min"), r"C:\İ\App.EXE");
+        assert_eq!(exe_of(r#""C:\Program Files\a.exe" -x"#), r"C:\Program Files\a.exe");
+    }
+
+    #[test]
+    fn startup_folders_stay_the_same() {
+        // пути лежат в сохранённом списке Guard: другой вид того же пути выглядел бы как новая запись
+        let t = r"Microsoft\Windows\Start Menu\Programs\Startup";
+        assert_eq!(folders(), [PathBuf::from(env("APPDATA")).join(t), PathBuf::from(env("ProgramData")).join(t)]);
+    }
 }

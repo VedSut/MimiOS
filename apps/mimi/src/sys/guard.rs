@@ -15,6 +15,7 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::Etw::*;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
 
 #[cfg(not(test))]
 const REG: &str = r"SOFTWARE\MimiOS\Guard";
@@ -625,10 +626,10 @@ impl Place {
 
 type Starts = BTreeMap<(Place, String), String>;
 
-fn folders() -> [PathBuf; 2] {
-    let t = r"Microsoft\Windows\Start Menu\Programs\Startup";
-    [PathBuf::from(env("APPDATA")).join(t), PathBuf::from(env("ProgramData")).join(t)]
-}
+use super::startup::folders;
+
+/// системная папка, какой её знает Windows: переменную среды обычная программа может подменить
+fn system_dir(id: &GUID, var: &str) -> String { known_folder(id).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| env(var)) }
 
 pub(super) fn tasks_dir() -> PathBuf { windir().join(r"System32\Tasks") }
 
@@ -640,7 +641,7 @@ pub(super) fn task_text(b: &[u8]) -> String {
 pub(super) fn task_files() -> Vec<PathBuf> {
     let (mut todo, mut v) = (vec![tasks_dir()], Vec::new());
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { todo.push(p); } else { v.push(p); } }
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if e.file_type().is_ok_and(|t| t.is_dir()) { todo.push(p); } else { v.push(p); } }
     }
     v
 }
@@ -758,7 +759,7 @@ fn undo(k: &(Place, String), was: Option<&String>) -> bool {
 
 // ------------------------------------------------------------------ карантин
 
-fn vault() -> PathBuf { PathBuf::from(env("ProgramData")).join(if cfg!(test) { r"MimiOS\QuarantineTest" } else { r"MimiOS\Quarantine" }) }
+fn vault() -> PathBuf { PathBuf::from(system_dir(&FOLDERID_ProgramData, "ProgramData")).join(if cfg!(test) { r"MimiOS\QuarantineTest" } else { r"MimiOS\Quarantine" }) }
 
 /// в карантине: имя файла, откуда взят
 pub fn jailed() -> Vec<(String, String)> {
@@ -779,7 +780,7 @@ fn real(p: &Path) -> Option<String> { std::fs::canonicalize(p).ok().map(|p| p.to
 fn straight(p: &Path) -> bool {
     let Some(r) = real(p) else { return false };
     let (r, a) = (r.to_lowercase(), p.to_string_lossy().to_lowercase());
-    [windir().to_string_lossy().into_owned(), env("ProgramFiles"), env("ProgramFiles(x86)"), env("ProgramData")].iter().filter(|d| !d.is_empty()).all(|d| { let d = format!(r"{}\", d.to_lowercase()); !format!(r"{r}\").starts_with(&d) || a.starts_with(&d) && r == a })
+    [windir().to_string_lossy().into_owned(), system_dir(&FOLDERID_ProgramFiles, "ProgramFiles"), system_dir(&FOLDERID_ProgramFilesX86, "ProgramFiles(x86)"), system_dir(&FOLDERID_ProgramData, "ProgramData")].iter().filter(|d| !d.is_empty()).all(|d| { let d = format!(r"{}\", d.to_lowercase()); !format!(r"{r}\").starts_with(&d) || a.starts_with(&d) && r == a })
 }
 
 /// папка карантина, куда пишет только администратор

@@ -33,6 +33,8 @@ fn through_vpn() -> bool {
 pub fn apply() -> Result<(), String> {
     if through_vpn() { return Err("Включён VPN: место определится неверно.".into()); }
     let id = crate::sys::http::get_text("https://wttr.in/?format=%Z", None).ok().and_then(|s| windows_id(&s)).ok_or("Не получилось узнать место. Проверьте интернет.")?;
+    // пока шёл ответ, человек мог выбрать пояс сам
+    if !flag(FLAG, true) { return Ok(()); }
     let was = current_zone();
     if was == id { return Ok(()); }
     let ok = set_zone(&id);
