@@ -102,17 +102,44 @@ pub fn disks() -> Vec<(String, bool)> {
     }).collect()
 }
 
+/// Пропустить пользователя к объектам сеанса или убрать его запись. Каталог сеанса открыт на проход только тому, кто вошёл,
+/// остальных спасает право «проходить мимо закрытых папок», а его у комнаты нет: без записи не создаётся ни одно окно (0xC0000142)
+fn session(sid: &[u8], on: bool) -> bool {
+    #[repr(C)] struct Name { len: u16, max: u16, buf: *const u16 }
+    #[repr(C)] struct Attr { len: u32, root: HANDLE, name: *const Name, flags: u32, sd: *const u8, qos: *const u8 }
+    #[link(name = "ntdll")] extern "system" { fn NtOpenDirectoryObject(h: *mut HANDLE, access: u32, a: *const Attr) -> i32; }
+    unsafe {
+        let mut n = 0u32;
+        if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut n) == 0 { return false; }
+        let w: Vec<u16> = format!(r"\Sessions\{n}").encode_utf16().collect();
+        let name = Name { len: (w.len() * 2) as u16, max: (w.len() * 2) as u16, buf: w.as_ptr() };
+        let a = Attr { len: std::mem::size_of::<Attr>() as u32, root: std::ptr::null_mut(), name: &name, flags: 0x40, sd: std::ptr::null(), qos: std::ptr::null() };
+        let mut h: HANDLE = std::ptr::null_mut();
+        // читать и менять список доступа
+        if NtOpenDirectoryObject(&mut h, 0x0002_0000 | 0x0004_0000, &a) < 0 { return false; }
+        // 2 — только проход: ни перечислить, ни создать
+        let ok = allow(h, SE_KERNEL_OBJECT, sid, on.then_some((false, 2)));
+        CloseHandle(h);
+        ok
+    }
+}
+
+/// поправить список доступа открытого объекта
+unsafe fn allow(h: HANDLE, kind: SE_OBJECT_TYPE, sid: &[u8], add: Option<(bool, u32)>) -> bool {
+    let (mut acl, mut sd) = (std::ptr::null_mut(), std::ptr::null_mut());
+    if GetSecurityInfo(h, kind, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut acl, std::ptr::null_mut(), &mut sd) != 0 { return false; }
+    let ok = rebuild(acl, sid, add).is_some_and(|new| SetSecurityInfo(h, kind, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), new.as_ptr() as _, std::ptr::null()) == 0);
+    LocalFree(sd as _);
+    ok
+}
+
 /// пустить пользователя к экрану или убрать его запись
 fn station(sid: &[u8], on: bool) -> bool {
-    // читать свойства, пользоваться общими словами; без буфера обмена, снимков чужих столов и выключения компьютера
-    const MASK: u32 = 0x0002 | 0x0020 | 0x0002_0000;
+    // читать свойства и пользоваться общими словами; без буфера обмена, снимков и чужих столов.
+    // 0x40 (завершать сеанс) пришлось оставить: без него первая же программа виснет при запуске. Выключить компьютер она всё равно не может: права на это отобраны
+    const MASK: u32 = 0x0002 | 0x0020 | 0x0040 | 0x0002_0000;
     unsafe {
-        let h = GetProcessWindowStation() as HANDLE;
-        let (mut acl, mut sd) = (std::ptr::null_mut(), std::ptr::null_mut());
-        if GetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut acl, std::ptr::null_mut(), &mut sd) != 0 { return false; }
-        let ok = rebuild(acl, sid, on.then_some((false, MASK))).is_some_and(|new| SetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), new.as_ptr() as _, std::ptr::null()) == 0);
-        LocalFree(sd as _);
-        ok
+        allow(GetProcessWindowStation() as HANDLE, SE_WINDOW_OBJECT, sid, on.then_some((false, MASK)))
     }
 }
 
@@ -272,6 +299,7 @@ pub fn wipe() -> bool {
     let Some(sid) = sid_of(USER) else { reg_delete_value(HKLM, HIDE, USER); return true };
     kill_all(&sid);
     for (r, can) in disks() { if can { disk(&r, &sid, false); } }
+    session(&sid, false);
     station(&sid, false);
     let text = sid_text(&sid);
     for p in ["SeBackupPrivilege", "SeRestorePrivilege"] { crate::settings::features::enable_privilege(p); }
@@ -345,7 +373,7 @@ impl Keep {
             let mut net = Net::new(&sid_text(&sid)).ok_or("Не получилось закрыть сеть")?;
             if !net.set(false) { return Err("Не получилось закрыть сеть".into()); }
 
-            if !station(&sid, true) { return Err(last("Не получилось пустить к экрану")); }
+            if !session(&sid, true) || !station(&sid, true) { return Err(last("Не получилось пустить к экрану")); }
             // рисовать и создавать окна можно, переключать столы и подслушивать ввод через журнал — нет
             let sd = descriptor(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x200CF;;;{})", sid_text(&sid))).ok_or("Не получилось описать рабочий стол")?;
             let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
@@ -379,7 +407,8 @@ impl Keep {
             while *p.add(n) != 0 || *p.add(n + 1) != 0 { n += 1; }
             e.extend_from_slice(std::slice::from_raw_parts(p, n + 2));
             windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(env);
-            let exe = mimi_exe().to_string_lossy().to_string();
+            #[cfg(not(test))] let exe = mimi_exe().to_string_lossy().to_string();
+            #[cfg(test)] let exe = windir().join(r"MimiOS\Mimi.exe").to_string_lossy().to_string();
             let mut line = wide(&format!("{} --room-run {}", quote_arg(&exe), quote_arg(&file.to_string_lossy())));
             let mut desk = wide(&format!(r"WinSta0\{DESK}"));
             let mut si: STARTUPINFOW = std::mem::zeroed();
@@ -441,6 +470,17 @@ pub fn run_inside(file: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// С правами администратора, в виртуалке: программа внутри запускается и доходит до конца, комната убирается без следа
+    #[test] #[ignore]
+    fn starts_inside() {
+        let k = Keep::build().unwrap();
+        let h = k.launch(Path::new(r"C:\Windows\System32\whoami.exe")).unwrap();
+        let mut c = 0u32;
+        unsafe { WaitForSingleObject(h, 8000); GetExitCodeProcess(h, &mut c); CloseHandle(h); }
+        assert!(k.close() && !left());
+        assert_eq!(c, 0, "{c:#x}");
+    }
 
     #[test]
     fn passwords_differ() { let (a, b) = (password(), password()); assert!(a != b && a.len() == 36); }
