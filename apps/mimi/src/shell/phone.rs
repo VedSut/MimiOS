@@ -558,7 +558,7 @@ pub fn open() {
 }
 fn close() { let h = WND.load(Ordering::SeqCst) as HWND; host::kill_timer(h, 1); host::hide(h); drop_code(); }
 
-/// подогнать высоту под содержимое; верх окна остаётся на месте
+/// подогнать высоту под содержимое; окно сдвигается вверх, только если низ не помещается на экран
 fn place(first: bool) {
     let h = WND.load(Ordering::SeqCst) as HWND;
     let Some(dp) = with_w(|w| w.height()) else { return };
@@ -567,7 +567,7 @@ fn place(first: bool) {
     let (w, hh) = (((W + PAD * 2.0) * s) as i32, ((dp + PAD * 2.0) * s) as i32);
     let mut r: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(h, &mut r); }
-    if first { host::place_entering(h, m.left + (m.right - m.left - w) / 2, m.top + ((m.bottom - m.top - hh) / 3).max(0), w, hh); } else if r.bottom - r.top != hh { unsafe { SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, w, hh, SWP_NOACTIVATE | SWP_NOZORDER); } }
+    if first { host::place_entering(h, m.left + (m.right - m.left - w) / 2, m.top + ((m.bottom - m.top - hh) / 3).max(0), w, hh); } else if r.bottom - r.top != hh { unsafe { SetWindowPos(h, std::ptr::null_mut(), r.left, r.top.min(m.bottom - hh).max(m.top - (PAD * s) as i32), w, hh, SWP_NOACTIVATE | SWP_NOZORDER); } }
     host::redraw(h);
 }
 
@@ -597,9 +597,11 @@ impl Win {
     fn height(&self) -> f32 {
         if self.pair.is_some() { return 330.0; }
         if !self.on { return 360.0; }
-        let list = if self.phones.is_empty() { 0.0 } else { 32.0 + ROW * self.phones.len() as f32 + 20.0 };
-        96.0 + ROW + 20.0 + 252.0 + 20.0 + list + LOW * 3.0 + 24.0
+        let top = if self.wide() { 252.0 } else { ROW + 20.0 + 32.0 + ROW * self.phones.len() as f32 };
+        96.0 + ROW + 20.0 + top + 20.0 + LOW * 3.0 + 24.0
     }
+    /// большая карточка с кодом; когда телефон уже есть, вместо неё строка и список: вместе они не помещаются на невысокий экран
+    fn wide(&self) -> bool { self.phones.is_empty() || self.store.is_some() || self.code.as_ref().is_some_and(|c| c.1 > Instant::now()) }
 }
 
 /// код всегда чёрный на белом: иначе часть камер его не читает
@@ -617,6 +619,7 @@ fn draw_code(ui: &mut Ui, code: &[bool], x: f32, y: f32, q: f32) {
 
 impl View for Win {
     fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
+    fn activated(&mut self, _hwnd: HWND, active: bool) { if active { host::later(super::guard::raise); } }
     fn timer(&mut self, _hwnd: HWND, _id: usize) -> bool { host::later(refresh); false }
     fn message(&mut self, _hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
         if msg != MSG { return None; }
@@ -679,6 +682,7 @@ impl View for Win {
             return;
         }
 
+        if self.wide() {
         // код: приложение или подключение
         group(ui, ix, ty, iw, 252.0);
         let (q, tx, tw) = (212.0, ix + 256.0, iw - 276.0);
@@ -697,15 +701,19 @@ impl View for Win {
             else { ("Подключи телефон", "Телефон должен быть в той же сети, что и компьютер. После подключения связь можно включить и вне дома: переключатель внизу.") };
         ui.c.text_fit(F::Extra, 17.0, tx, ty + 44.0, tw, p.ink, t);
         for (i, l) in ui.c.wrap(F::Medium, 13.5, d, tw).iter().take(6).enumerate() { ui.c.text(F::Medium, 13.5, tx, ty + 70.0 + i as f32 * 19.5, p.muted, l); }
-        if button(ui, tx, ty + 150.0 + 36.0, tw, 38.0, if show_app { "Назад" } else { "Где взять приложение" }, Btn::Soft) { self.store = if show_app { None } else { qr::make(SITE) }; }
+        if button(ui, tx, ty + 150.0 + 36.0, tw, 38.0, if show_app { "Назад" } else { "Где взять приложение" }, Btn::Soft) { self.store = if show_app { None } else { qr::make(SITE) }; host::later(refresh); }
         if !show_app && live.is_none() && self.ready && self.phones.len() < server::PHONES && button(ui, tx, ty + 142.0 + 36.0 - 38.0, tw, 38.0, if self.code.is_some() { "Новый код" } else { "Показать код" }, Btn::Primary) { new_code(); host::later(refresh); }
         if let Some((_, end)) = live.filter(|_| !show_app) {
             let left = end.saturating_duration_since(Instant::now()).as_secs();
             ui.c.text(F::Semi, 14.0, tx, ty + 168.0, p.muted, &format!("Осталось {}:{:02}", left / 60, left % 60));
         }
         ty += 272.0;
-
-        if !self.phones.is_empty() {
+        } else {
+            group(ui, ix, ty, iw, ROW);
+            row_text(ui, ix, ty, iw, ROW, "Ещё телефон", "Подключается по коду с экрана", 300.0);
+            if button(ui, ix + iw - 300.0, ty + 13.0, 134.0, 38.0, "Приложение", Btn::Soft) { self.store = qr::make(SITE); host::later(refresh); }
+            if self.ready && self.phones.len() < server::PHONES && button(ui, ix + iw - 154.0, ty + 13.0, 134.0, 38.0, "Показать код", Btn::Primary) { new_code(); host::later(refresh); }
+            ty += ROW + 20.0;
             ty = group_title(ui, ix, ty, "Подключённые телефоны");
             group(ui, ix, ty, iw, ROW * self.phones.len() as f32);
             for (i, (id, name, since, on)) in self.phones.clone().iter().enumerate() {

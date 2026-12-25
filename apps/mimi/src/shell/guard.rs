@@ -27,6 +27,12 @@ pub fn create() {
 /// из любого потока: список вопросов изменился
 pub fn poke() { unsafe { PostMessageW(WND.load(Ordering::SeqCst) as HWND, MSG, 0, 0); } }
 
+/// вопрос важнее других окон Mimi: окно телефона, получив фокус, закрыло бы его собой
+pub fn raise() {
+    let h = WND.load(Ordering::SeqCst) as HWND;
+    if host::visible(h) { unsafe { SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+}
+
 /// читать настройку и включить или выключить наблюдение
 pub fn sync() { g::sync(poke); }
 

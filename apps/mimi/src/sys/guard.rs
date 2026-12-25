@@ -659,7 +659,8 @@ fn starts(prev: &Starts) -> Starts {
     let mut m = Starts::new();
     for pl in [Place::UserRun, Place::UserOnce, Place::Run, Place::Run32, Place::Once, Place::UserPolicy, Place::Policy] {
         let (root, path) = pl.key().unwrap();
-        for (n, c) in reg_values(root, path) { m.insert((pl, n), c); }
+        // пустая запись ничего не запускает
+        for (n, c) in reg_values(root, path) { if !c.trim().is_empty() { m.insert((pl, n), c); } }
     }
     for (i, v) in values().iter().enumerate() {
         if let Some(c) = reg_text(v.0, v.1, v.2).filter(|c| !c.trim().is_empty()) { m.insert((Place::Value, value_id(i)), c); }
@@ -753,7 +754,7 @@ fn undo(k: &(Place, String), was: Option<&String>) -> bool {
             let (root, path) = match path.strip_prefix(r"HKLM\") { Some(p) => (HKLM, p), None => (HKCU, path.trim_start_matches(r"HKCU\")) };
             match was { Some(c) => reg_set_str(root, path, name, c), None => reg_delete_value(root, path, name) }
         }
-        p => { let (root, path) = p.key().unwrap(); match was { Some(c) => reg_set_text(root, path, &k.1, c, c.contains('%')), None => reg_delete_value(root, path, &k.1) } }
+        p => { let (root, path) = p.key().unwrap(); match was { Some(c) => reg_set_text(root, path, &k.1, c, c.contains('%')), /* записи уже нет — тоже готово */ None => reg_delete_value(root, path, &k.1) || !reg_values(root, path).iter().any(|v| v.0 == k.1) } }
     }
 }
 
