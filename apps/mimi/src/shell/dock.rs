@@ -654,6 +654,7 @@ impl View for Dock {
                     let full = with(|s| s.fullscreen);
                     // и свёрнутую игру не прерываем: закрытое ради неё после перезапуска само не вернулось бы
                     crate::sys::update::tick(full || super::focus::playing());
+                    crate::sys::undo::tick(full || super::focus::playing());
                     host::later(move || crate::sys::diary::tick(full));
                     true
                 } else { secs }

@@ -49,6 +49,7 @@ fn main() {
         "--virustotal" => sys::virustotal::run(&args[1..]),
         "--care" => care::run(&args[1..]),
         "--store" => store::run(&args[1..]),
+        "--undo" => std::process::exit(sys::undo::run(&args[1..])),
         "--update-run" => std::process::exit(sys::update::run_task()),
         "--restart-shell" => settings::restart_shell(),
         "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""), low.iter().any(|a| a == "--first"))),

@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, PartialEq, Debug)]
-enum Job { Idle, Resolving, Downloading(u64, Option<u64>), Waiting, Installing, Done, Failed(String) }
+enum Job { Idle, Resolving, Downloading(u64, Option<u64>), Waiting, /** снимок системы перед установкой */ Saving, Installing, Done, Failed(String) }
 
 struct Shared { jobs: Vec<Job>, cancel: Vec<Arc<AtomicBool>> }
 
@@ -165,7 +165,7 @@ fn node_lts(json: &str) -> Option<String> {
 static TURN: Mutex<()> = Mutex::new(());
 
 /// скачать и поставить; progress получает этапы для карточки
-fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Result<(), String> {
+fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool, first: bool) -> Result<(), String> {
     progress(Job::Resolving);
     let (url, file) = resolve(&e.source)?;
     let dir = std::env::temp_dir().join("MimiStore");
@@ -182,6 +182,13 @@ fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool) -> Resu
         Some(TURN.lock().unwrap_or_else(|e| e.into_inner()))
     };
     if cancel.load(Ordering::Relaxed) { let _ = std::fs::remove_file(&path); return Err("Отменено".into()); }
+    // первый вход: снимать ещё нечего, а человек ждёт
+    if !first && crate::sys::undo::auto() && is_admin() {
+        static ONE: Mutex<()> = Mutex::new(());
+        progress(Job::Saving);
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::sys::undo::before(&format!("Перед установкой: {}", e.name));
+    }
     progress(Job::Installing);
     let p = path.to_string_lossy().to_string();
     let code = match e.kind {
@@ -217,7 +224,7 @@ fn install_thread(i: usize, sh: Arc<Mutex<Shared>>, hwnd: isize) {
     let set = |j: Job| { if let Ok(mut s) = sh.lock() { s.jobs[i] = j; } host::redraw(hwnd as HWND); };
     let cancel = sh.lock().map(|s| s.cancel[i].clone()).unwrap();
     cancel.store(false, Ordering::Relaxed);
-    match install_entry(e, &set, &cancel) {
+    match install_entry(e, &set, &cancel, false) {
         // свой мастер установки могли закрыть, а Visual Studio продолжает ставиться уже без нас
         Ok(()) if detect(e, &crate::settings::installed()).is_none() => set(if matches!(e.kind, Kind::Exe("", _)) { Job::Idle } else { Job::Failed("Установщик закончил, а программы нет".into()) }),
         Ok(()) => {
@@ -250,7 +257,7 @@ pub fn install_cli(name: &str, first: bool) -> i32 {
         return 0;
     }
     let stop = AtomicBool::new(false);
-    match install_entry(e, &|_| {}, &stop) {
+    match install_entry(e, &|_| {}, &stop, first) {
         Ok(()) => { forget(e.name); 0 }
         Err(er) => {
             // нет сети — попробуем при следующем входе; отказ или три неудачи подряд — больше не навязываемся
@@ -507,6 +514,7 @@ impl Store {
                 if icon_button(ui, x + w - 46.0, by + 8.0, 30.0, Ic::Close, p.muted) { if let Ok(s) = self.sh.lock() { s.cancel[i].store(true, Ordering::Relaxed); } }
                 ui.animate();
             }
+            Job::Saving => { ui.c.text(F::Semi, 13.0, x + 18.0, by + 24.0, p.muted, "Запоминаю систему на всякий случай…"); }
             Job::Waiting => { ui.c.text(F::Semi, 13.0, x + 18.0, by + 24.0, p.muted, "Скачано, ждёт своей очереди"); }
             Job::Installing => {
                 ui.c.text(F::Semi, 13.0, x + 18.0, by + 24.0, p.ink, if matches!(e.kind, Kind::Exe(a, _) if a.is_empty()) { "Открыт установщик программы" } else { "Устанавливаю…" });
@@ -617,7 +625,7 @@ impl View for Store {
         if id != 1 { return false; }
         if self.updates { return true; }
         // после установки (и если поставили мимо магазина) обновить отметки
-        let busy = self.sh.lock().map(|s| s.jobs.iter().any(|j| matches!(j, Job::Waiting | Job::Installing | Job::Done))).unwrap_or(false);
+        let busy = self.sh.lock().map(|s| s.jobs.iter().any(|j| matches!(j, Job::Waiting | Job::Saving | Job::Installing | Job::Done))).unwrap_or(false);
         if busy || host::now() - self.shown_at > 2.0 {
             let n = scan();
             if n != self.have {

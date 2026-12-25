@@ -214,7 +214,7 @@ fn install() -> Result<Option<String>, String> {
         if pct != last { last = pct; set_state(&format!("load:{pct}")); }
     }, &stop)?;
     set_state("install");
-    let r = verify(&zip, &sign).and_then(|_| unpack(&zip, &new)).and_then(|_| apply(&new, &windir(), &dir.join("old"), VERSION));
+    let r = verify(&zip, &sign).and_then(|_| unpack(&zip, &new)).map(|_| super::undo::before(&format!("Перед обновлением MimiOS до {}", rel.version))).and_then(|_| apply(&new, &windir(), &dir.join("old"), VERSION));
     let _ = std::fs::remove_file(&zip);
     let _ = std::fs::remove_dir_all(&new);
     let m = r?;

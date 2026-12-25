@@ -525,7 +525,7 @@ impl Settings {
     }
 
     /// работа в стороне от окна; что вернула, выполняется уже в нём. Прошлая ещё идёт — сказать об этом
-    fn aside(&mut self, work: impl FnOnce() -> Apply + Send + 'static) {
+    pub(super) fn aside(&mut self, work: impl FnOnce() -> Apply + Send + 'static) {
         if self.busy { self.toast("Ещё заканчиваю прошлое дело. Повторите через пару секунд."); return; }
         self.busy = true;
         let h = self.hwnd as isize;

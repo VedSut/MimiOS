@@ -467,6 +467,7 @@ pub fn run() {
     guard::sync();
     std::thread::spawn(crate::sys::virustotal::register);
     crate::sys::update::hello();
+    crate::sys::undo::hello();
     crate::sys::update::background_check();
     deskwidgets::sync();
     // программы, которые не встали при первом входе (не было интернета)
