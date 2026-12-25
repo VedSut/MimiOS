@@ -98,7 +98,9 @@ pub fn foreground_root() -> isize {
 pub fn activate(h: isize) {
     let h = h as HWND;
     unsafe {
-        if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
+        // зависшая программа не ответит, и вместе с ней встала бы вся оболочка
+        let hung = IsHungAppWindow(h) != 0;
+        if IsIconic(h) != 0 { if hung { ShowWindowAsync(h, SW_RESTORE); } else { ShowWindow(h, SW_RESTORE); } }
         if SetForegroundWindow(h) == 0 {
             // обход блокировки переднего плана: короткое нажатие Alt
             let mut inp: [INPUT; 2] = std::mem::zeroed();
@@ -110,11 +112,11 @@ pub fn activate(h: isize) {
             SendInput(2, inp.as_ptr(), std::mem::size_of::<INPUT>() as i32);
             SetForegroundWindow(h);
         }
-        BringWindowToTop(h);
+        if !hung { BringWindowToTop(h); }
     }
 }
 
-pub fn minimize(h: isize) { unsafe { ShowWindow(h as HWND, SW_MINIMIZE); } }
+pub fn minimize(h: isize) { unsafe { ShowWindowAsync(h as HWND, SW_MINIMIZE); } }
 pub fn close(h: isize) { unsafe { PostMessageW(h as HWND, WM_CLOSE, 0, 0); } }
 
 /// значок окна (для приложений без exe, например UWP)

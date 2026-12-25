@@ -114,6 +114,8 @@ fn target(work: &RECT, l: usize, p: usize, s: f32) -> RECT {
 fn tick() {
     let Some(mut d) = DRAG.with(|d| *d.borrow()) else { stop(); return };
     unsafe {
+        // программа закрылась посреди переноса: конца события не будет, карточка осталась бы на экране навсегда
+        if IsWindow(d.hwnd as HWND) == 0 { stop(); return; }
         let btn = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
         // клавиатурное перемещение или потерянное событие конца
         if GetAsyncKeyState(btn as i32) >= 0 { return; }

@@ -120,7 +120,7 @@ fn relayout() {
         for s in t.shown.iter_mut() { s.h = card_h(&s.note, t.imgs.contains_key(&s.note.id)); sum += s.h + 10.0; }
         sum
     }).unwrap_or(0.0);
-    if total <= 0.0 { host::hide(h); return; }
+    if total <= 0.0 { host::hide(h); host::kill_timer(h, 1); return; }
     let s = host::dpi_scale(h);
     let (wa, _) = work_area();
     let (ww, wh) = (((W + PAD * 2.0) * s) as i32, ((total + PAD * 2.0) * s) as i32);

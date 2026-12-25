@@ -37,13 +37,15 @@ fn toolbars() -> Vec<HWND> {
 
 /// есть ли вообще значки программ (дёшево, без чтения памяти проводника)
 pub fn any() -> bool {
-    toolbars().iter().any(|&tb| unsafe { SendMessageW(tb, 0x418, 0, 0) } > 0)
+    // спрашиваем каждые две секунды: зависший Проводник не должен останавливать док
+    toolbars().iter().any(|&tb| unsafe { let mut n = 0; SendMessageTimeoutW(tb, 0x418, 0, 0, SMTO_ABORTIFHUNG, 200, &mut n) != 0 && n > 0 })
 }
 
 pub fn list() -> Vec<TrayIcon> {
     let mut out = Vec::new();
     unsafe {
         for tb in toolbars() {
+            if IsHungAppWindow(tb) != 0 { continue; }
             let mut pid = 0u32;
             GetWindowThreadProcessId(tb, &mut pid);
             let hp = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, 0, pid);
