@@ -16,6 +16,10 @@ pub fn run(args: &[String]) -> i32 {
             let (Some(src), Some(name), Some(v)) = (args.get(1), args.get(2), args.get(3)) else { return 2 };
             match crate::sys::startup::Src::from_id(src) { Some(s) => if crate::sys::startup::admin_approve(s, name, v == "on") { 0 } else { 1 }, None => 2 }
         }
+        "autorun" => {
+            let (Some(id), Some(v)) = (args.get(1), args.get(2)) else { return 2 };
+            if crate::sys::autoruns::change(id, v == "on") { 0 } else { 1 }
+        }
         "rename" => {
             let Some(n) = args.get(1) else { return 2 };
             let w = wide(n);

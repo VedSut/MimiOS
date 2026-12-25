@@ -24,6 +24,8 @@ const EVERY: u64 = 180;
 const GAME: u64 = 15 * 60;
 /// кто-то спал, а за компьютером снова работают: мышь или клавиатура уже проснулась
 const SOON: u64 = 45;
+/// процент перестал расти: сняли с зарядки. Дольше перерыва между опросами в игре
+const CLIMB: u64 = 20 * 60;
 /// ответы реже этого — не подряд: устройство спало или было выключено
 const GAP: u64 = 12 * 60;
 /// устройство молчит дольше — убрать его из дока
@@ -165,6 +167,21 @@ impl Track {
     }
 }
 
+/// Растёт ли процент. Приёмники части клавиатур и Bluetooth о зарядке не говорят, а сам по себе заряд не прибавляется
+struct Climb { from: u8, pct: u8, up: u64 }
+
+impl Climb {
+    /// новое показание. Один процент — ещё разброс, два подряд — зарядка
+    fn step(&mut self, pct: u8, now: u64) -> Power {
+        if pct > self.pct { self.up = now; }
+        // полная батарея расти уже не может: на зарядке, пока процент не упадёт
+        let over = pct < 100 && now.saturating_sub(self.up) > CLIMB;
+        if pct < self.pct || over { *self = Climb { from: pct, pct, up: now }; }
+        self.pct = pct;
+        if pct < self.from.saturating_add(2) { Power::Battery } else if pct == 100 { Power::Full } else { Power::Charging }
+    }
+}
+
 /// уведомление о малом заряде
 fn warning(d: &Dev, very: bool) -> (String, String) {
     let t = match d.level { Level::Rough(_) => format!("{}: заряд заканчивается", d.name), _ => format!("{}: {}", d.name, match d.level { Level::About(p) => format!("осталось около {p}%"), _ => format!("осталось {}", d.level_text()) }) };
@@ -174,7 +191,7 @@ fn warning(d: &Dev, very: bool) -> (String, String) {
 // ------------------------------------------------------------------ состояние между опросами
 
 #[derive(Default)]
-struct Model { tracks: HashMap<String, Track>, seen: HashMap<String, u64>, shown: Vec<Dev>, silent: HashMap<String, u64>, saved_at: u64 }
+struct Model { climbs: HashMap<String, Climb>, tracks: HashMap<String, Track>, seen: HashMap<String, u64>, shown: Vec<Dev>, silent: HashMap<String, u64>, saved_at: u64 }
 
 fn plain_name(k: Kind) -> &'static str { match k { Kind::Keyboard => "Клавиатура", Kind::Mouse => "Мышь", Kind::Headset => "Наушники", Kind::Gamepad => "Геймпад", Kind::Other => "Устройство" } }
 
@@ -197,10 +214,18 @@ impl Model {
             self.silent.remove(&f.id);
             // во время зарядки процент сообщают не все: тогда остаётся прошлый
             let Some(level) = r.level.or(old.as_ref().map(|d| d.level)) else { continue };
-            let plugged = r.power != Power::Battery;
-            let mut d = Dev { name: if f.name.is_empty() { plain_name(f.kind).into() } else { f.name }, id: f.id, kind: f.kind, level, power: r.power, left: None, at: unix, asleep: false };
             // игра идёт часами, но устройство всё это время работало: перерыв из-за неё — не сон
-            let dt = self.seen.insert(d.id.clone(), now).map(|p| now.saturating_sub(p)).filter(|g| *g <= if game { 12 * 3600 } else { GAP });
+            let dt = self.seen.insert(f.id.clone(), now).map(|p| now.saturating_sub(p)).filter(|g| *g <= if game { 12 * 3600 } else { GAP });
+            let power = match level {
+                Level::Percent(p) | Level::About(p) if r.power == Power::Battery => {
+                    if dt.is_none() { self.climbs.remove(&f.id); }
+                    self.climbs.entry(f.id.clone()).or_insert(Climb { from: p, pct: p, up: now }).step(p, now)
+                }
+                // о зарядке сказало само: после неё рост считать заново
+                _ => { self.climbs.remove(&f.id); r.power }
+            };
+            let plugged = power != Power::Battery;
+            let mut d = Dev { name: if f.name.is_empty() { plain_name(f.kind).into() } else { f.name }, id: f.id, kind: f.kind, level, power, left: None, at: unix, asleep: false };
             let day = (unix / 86400).max(0) as u32;
             let new = !self.tracks.contains_key(&d.id);
             let t = self.tracks.entry(d.id.clone()).or_insert_with(|| Track { pct: match level { Level::Percent(p) | Level::About(p) => p, _ => 0 }, ..Default::default() });
@@ -458,6 +483,23 @@ mod tests {
         let (n, _) = m.update(vec![read("p", Some(Level::Rough(Rough::Low)), Power::Battery)], 9540, 9999, false);
         assert_eq!(n[0].0, "Мышь: заряд заканчивается");
         assert!(m.update(vec![read("p", Some(Level::Rough(Rough::Low)), Power::Battery)], 9720, 9999, false).0.is_empty());
+    }
+
+    #[test]
+    fn growing_means_charging() {
+        let mut m = Model::default();
+        let mut at = |now: u64, p: u8, power| { m.update(vec![read("k", Some(Level::Percent(p)), power)], now, 0, false); m.shown[0].power };
+        use Power::*;
+        assert_eq!([at(0, 21, Battery), at(180, 22, Battery), at(360, 23, Battery), at(540, 23, Battery)], [Battery, Battery, Charging, Charging]);
+        // сняли: процент упал или двадцать минут стоит на месте
+        assert_eq!([at(720, 22, Battery), at(900, 23, Battery), at(1080, 24, Battery)], [Battery, Battery, Charging]);
+        assert_eq!([at(1700, 24, Battery), at(2300, 24, Battery), at(2480, 25, Battery)], [Charging, Battery, Battery]);
+        // зарядили, пока компьютер спал, — сейчас уже не на зарядке
+        assert_eq!(at(9000, 90, Battery), Battery);
+        // полная остаётся на зарядке, пока процент не упадёт
+        assert_eq!([at(9180, 99, Battery), at(9360, 100, Battery), at(9900, 100, Battery), at(10500, 100, Battery), at(11100, 100, Battery), at(11280, 99, Battery)], [Charging, Full, Full, Full, Full, Battery]);
+        // устройство говорит о зарядке само: снятое с неё сразу на батарее
+        assert_eq!([at(11460, 99, Charging), at(11640, 100, Battery)], [Charging, Battery]);
     }
 
     #[test]

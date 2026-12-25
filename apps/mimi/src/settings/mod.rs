@@ -2,6 +2,7 @@
 
 pub mod features;
 pub mod persona;
+mod autoruns;
 mod focus;
 mod games;
 mod guard;
@@ -32,11 +33,11 @@ enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, T
 
 /// подстраница внутри раздела
 #[derive(Clone, PartialEq, Debug)]
-enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs, /** правка схемы питания */ Scheme, /** снимки системы */ Undo, /** профиль игры; пустое имя — все игры */ Profile(String) }
+enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs, /** правка схемы питания */ Scheme, /** снимки системы */ Undo, /** всё, что запускается само */ Autoruns, /** профиль игры; пустое имя — все игры */ Profile(String) }
 
 /// какой выпадающий список сейчас открыт
 #[derive(Clone, Copy)]
-enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize), Knob(usize), /** схема в профиле: true — после игры */ Plan(bool) }
+enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize), Knob(usize), /** схема в профиле: true — после игры */ Plan(bool), Autorun(usize) }
 
 const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
@@ -61,7 +62,7 @@ const PAGES: &[(Page, &str, Ic, &str)] = &[
 #[derive(Clone)]
 pub(crate) struct Installed { pub name: String, pub publisher: String, pub version: String, pub size_kb: u64, pub date: String, pub icon: String, pub uninstall: String }
 
-enum Modal { None, KeepMode { device: String, old: display::Mode, at: f64 }, Text(String, String), Uninstall(Installed), PackName, PackDelete(String, String), Undo(crate::sys::undo::Point, Vec<String>) }
+enum Modal { None, KeepMode { device: String, old: display::Mode, at: f64 }, Text(String, String), Uninstall(Installed), PackName, PackDelete(String, String), Undo(crate::sys::undo::Point, Vec<String>), Autorun(crate::sys::autoruns::Entry) }
 
 pub struct Settings {
     hwnd: HWND,
@@ -140,6 +141,7 @@ pub struct Settings {
     scheme: power::Data,
     prof: profiles::Data,
     undo: undo::Data,
+    auto: autoruns::Data,
     /// разделы, данные которых уже есть
     ready: Vec<Page>,
 }
@@ -152,7 +154,7 @@ fn blank(page: Page) -> Settings {
         pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
         sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
-        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), focus: Default::default(), scheme: Default::default(), prof: Default::default(), undo: Default::default(), ready: Vec::new(), packs: Vec::new(), pack_name: TextEdit::default(), pack_undo: false,
+        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), focus: Default::default(), scheme: Default::default(), prof: Default::default(), undo: Default::default(), auto: Default::default(), ready: Vec::new(), packs: Vec::new(), pack_name: TextEdit::default(), pack_undo: false,
     }
 }
 
@@ -928,7 +930,10 @@ impl Settings {
             }
         }
         if self.starts.is_empty() { row_text(ui, x, y, w, ROW, "В автозагрузке пусто", "", 0.0); }
-        y + gh + 24.0
+        y += gh + 28.0;
+        group(ui, x, y, w, ROW);
+        if link_row(ui, x, y, w, ROW, "Расширенный просмотр", "Службы, драйверы, задания и скрытые места, с издателем каждой записи", false) { self.open_autoruns(); }
+        y + ROW + 24.0
     }
 
     fn page_features(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
@@ -1071,6 +1076,7 @@ impl Settings {
         match &self.modal {
             Modal::None => {}
             Modal::PackName => self.pack_name_modal(ui),
+            Modal::Autorun(e) => { let e = e.clone(); self.autorun_modal(ui, e) }
             Modal::Undo(q, apps) => { let (q, apps) = (q.clone(), apps.clone()); self.undo_modal(ui, q, apps) }
             Modal::PackDelete(id, name) => { let (id, name) = (id.clone(), name.clone()); self.pack_delete_modal(ui, id, name) }
             Modal::KeepMode { device, old, at } => {
@@ -1237,7 +1243,7 @@ impl View for Settings {
         let w = (cw - 64.0).min(760.0);
         let x = cx + 24.0 + ((cw - 48.0 - w) / 2.0).min(40.0).max(0.0);
         let searching = !self.search.text.trim().is_empty();
-        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Profile(s) => crate::shell::preview::fnv(s) ^ 80, Sub::Zone => 77, Sub::Packs => 78, Sub::Scheme => 79, Sub::Undo => 81 } };
+        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Profile(s) => crate::shell::preview::fnv(s) ^ 80, Sub::Zone => 77, Sub::Packs => 78, Sub::Scheme => 79, Sub::Undo => 81, Sub::Autoruns => 82 } };
         let t = host::ease_out(ui.appear(0x9A6E ^ view_key, 0.2));
         let top = cy + 4.0 - off + (1.0 - t) * 12.0;
         groups_begin();
@@ -1254,6 +1260,7 @@ impl View for Settings {
                 (Sub::Zone, _) => self.page_zone(ui, x, top, w),
                 (Sub::Packs, _) => self.page_packs(ui, x, top, w),
                 (Sub::Undo, _) => self.page_undo(ui, x, top, w),
+                (Sub::Autoruns, _) => self.page_autoruns(ui, x, top, w),
                 (Sub::Scheme, _) => self.page_scheme(ui, x, top, w),
                 (Sub::Profile(n), _) => self.page_profile(ui, x, top, w, n),
                 (_, Page::Look) => self.page_look(ui, x, top, w),
@@ -1305,6 +1312,7 @@ impl View for Settings {
                 MenuFor::Pack(k) => self.pack_menu(k, i),
                 MenuFor::Knob(k) => self.knob_menu(k, i),
                 MenuFor::Plan(rest) => self.plan_menu(rest, i),
+                MenuFor::Autorun(k) => self.autorun_menu(k, i),
                 MenuFor::Modes => {}
             }
             if !matches!(self.menu_for, MenuFor::Modes) { self.menu_for = MenuFor::Modes; } else

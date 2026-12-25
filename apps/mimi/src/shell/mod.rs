@@ -515,6 +515,7 @@ pub fn run() {
     hook::install(dock);
     media::start(dock);
     crate::sys::periph::start(dock as isize);
+    crate::sys::zone::start();
     // цвета заголовков и консоли: один раз для этой версии оформления
     if setting("WindowsLook").as_deref() != Some("3") { set_setting("WindowsLook", "3"); std::thread::spawn(|| { crate::look::windows_accent(); crate::look::tell_windows(); }); }
     std::thread::spawn(crate::sys::sysfont::sync);

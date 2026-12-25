@@ -273,7 +273,7 @@ fn join(exe: &str, fr: &[Pid], same: bool) -> bool {
 const HANDS: [&str; 28] = ["jsc.exe", "caspol.exe", "csc.exe", "vbc.exe", "cvtres.exe", "aspnet_compiler.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "msbuild.exe",
     "installutil.exe", "regasm.exe", "regsvcs.exe", "python.exe", "pythonw.exe", "node.exe", "java.exe", "javaw.exe", "autohotkey.exe", "esentutl.exe", "robocopy.exe", "xcopy.exe"];
 
-fn hands(exe: &str) -> bool { let n = exe.rsplit('\\').next().unwrap_or("").to_lowercase(); HANDS.contains(&n.as_str()) }
+pub(super) fn hands(exe: &str) -> bool { let n = exe.rsplit('\\').next().unwrap_or("").to_lowercase(); HANDS.contains(&n.as_str()) }
 
 /// файл самой Windows: из её папки, кроме мест, куда может писать кто угодно
 fn of_windows(exe: &str) -> bool {
@@ -287,7 +287,7 @@ fn genuine(exe: &str) -> bool { of_windows(exe) && (ours(exe) || !catalogs() || 
 
 /// сама Mimi, в том числе прежняя: после обновления её окна работают из папки для возврата, пока их не закроют.
 /// Писать сюда может только администратор, а он и так сумел бы разрешить себя в HKLM
-fn ours(exe: &str) -> bool { exe.to_lowercase().starts_with(&format!(r"{}\mimios\", windir().to_string_lossy().to_lowercase())) }
+pub(super) fn ours(exe: &str) -> bool { exe.to_lowercase().starts_with(&format!(r"{}\mimios\", windir().to_string_lossy().to_lowercase())) }
 
 /// подписи файлов Windows лежат отдельно, в каталогах. Служба каталогов не отвечает — верим папке: заморозить настоящую Windows хуже
 fn catalogs() -> bool {
@@ -299,17 +299,20 @@ fn catalogs() -> bool {
 }
 
 /// подписан каталогом Windows
-fn in_catalog(exe: &str) -> bool {
+fn in_catalog(exe: &str) -> bool { catalog(exe).is_some() }
+
+/// кто подписал каталог, в котором есть этот файл
+fn catalog(exe: &str) -> Option<Signer> {
     use windows_sys::Win32::Security::Cryptography::Catalog::*;
     use windows_sys::Win32::Security::WinTrust::*;
     use std::os::windows::io::AsRawHandle;
-    let Ok(file) = std::fs::File::open(exe) else { return false };
+    let file = std::fs::File::open(exe).ok()?;
     unsafe {
         let mut adm = 0isize;
-        if CryptCATAdminAcquireContext2(&mut adm, std::ptr::null(), wide("SHA256").as_ptr(), std::ptr::null(), 0) == 0 { return false; }
+        if CryptCATAdminAcquireContext2(&mut adm, std::ptr::null(), wide("SHA256").as_ptr(), std::ptr::null(), 0) == 0 { return None; }
         let mut hash = [0u8; 64];
         let mut n = hash.len() as u32;
-        let mut ok = false;
+        let mut ok = None;
         if CryptCATAdminCalcHashFromFileHandle2(adm, file.as_raw_handle() as HANDLE, &mut n, hash.as_mut_ptr(), 0) != 0 {
             let cat = CryptCATAdminEnumCatalogFromHash(adm, hash.as_ptr(), n, 0, std::ptr::null_mut());
             if cat != 0 {
@@ -339,7 +342,19 @@ fn in_catalog(exe: &str) -> bool {
     }
 }
 
-unsafe fn verify(mut d: windows_sys::Win32::Security::WinTrust::WINTRUST_DATA) -> bool {
+/// чья подпись
+#[derive(Clone, Debug)]
+pub struct Signer { pub name: String }
+impl Signer {
+    /// сама Windows; драйверы других фирм Microsoft подписывает другим именем
+    pub fn windows(&self) -> bool { ["Microsoft Windows", "Microsoft Windows Publisher", "Microsoft Windows Hardware Abstraction Layer Publisher"].contains(&self.name.as_str()) }
+}
+
+/// издатель файла, если подпись действительна
+pub fn signer(exe: &str) -> Option<Signer> { embedded(exe).or_else(|| catalog(exe)) }
+
+unsafe fn verify(mut d: windows_sys::Win32::Security::WinTrust::WINTRUST_DATA) -> Option<Signer> {
+    use windows_sys::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
     use windows_sys::Win32::Security::WinTrust::*;
     d.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
     d.dwUIChoice = WTD_UI_NONE;
@@ -349,13 +364,22 @@ unsafe fn verify(mut d: windows_sys::Win32::Security::WinTrust::WINTRUST_DATA) -
     let mut g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     let none = -1isize as HWND;
     let r = WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
+    let who = (r == 0).then(|| {
+        let mut b = [0u16; 256];
+        let p = WTHelperProvDataFromStateData(d.hWVTStateData);
+        let s = if p.is_null() { std::ptr::null_mut() } else { WTHelperGetProvSignerFromChain(p, 0, 0, 0) };
+        if !s.is_null() && (*s).csCertChain > 0 { CertGetNameStringW((*(*s).pasCertChain).pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), b.as_mut_ptr(), b.len() as u32); }
+        Signer { name: from_wide(&b) }
+    });
     d.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(none, &mut g, &mut d as *mut _ as _);
-    r == 0
+    who
 }
 
 /// действительная подпись издателя. Отзыв сертификата не проверяется: для этого нужен интернет
-pub fn signed(exe: &str) -> bool {
+pub fn signed(exe: &str) -> bool { embedded(exe).is_some() }
+
+fn embedded(exe: &str) -> Option<Signer> {
     use windows_sys::Win32::Security::WinTrust::*;
     let f = wide(exe);
     unsafe {
@@ -418,8 +442,8 @@ impl Prio {
 impl Drop for Prio { fn drop(&mut self) { unsafe { SetThreadPriority(GetCurrentThread(), self.0); } } }
 fn urgent() { unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); } }
 
-type Stamp = (u64, Option<std::time::SystemTime>);
-fn stamp(exe: &str) -> Stamp { std::fs::metadata(exe).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None)) }
+pub(super) type Stamp = (u64, Option<std::time::SystemTime>);
+pub(super) fn stamp(exe: &str) -> Stamp { std::fs::metadata(exe).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None)) }
 
 /// подпись и отпечаток считаются один раз, пока файл не изменился
 static SEEN: Mutex<Option<HashMap<String, (Stamp, bool, Option<String>)>>> = Mutex::new(None);
@@ -557,7 +581,7 @@ fn family(root: Option<u32>, exe: &str) -> Vec<Pid> {
 pub enum Place { UserRun, UserOnce, Run, Run32, Once, UserPolicy, Policy, Folder, Service, Task, Value, Extension }
 
 /// одиночные значения, через которые запускаются в обход автозагрузки: куст, ключ, имя, что вернуть, если прежнее неизвестно
-fn values() -> [(windows_sys::Win32::System::Registry::HKEY, &'static str, &'static str, Option<&'static str>); 9] {
+pub(super) fn values() -> [(windows_sys::Win32::System::Registry::HKEY, &'static str, &'static str, Option<&'static str>); 9] {
     const L: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
     [
         // без этих двух в Windows не войти: удалять их нельзя
@@ -570,7 +594,7 @@ fn values() -> [(windows_sys::Win32::System::Registry::HKEY, &'static str, &'sta
 fn value_id(i: usize) -> String { let v = &values()[i]; format!(r"{}\{}\{}", if v.0 == HKLM { "HKLM" } else { "HKCU" }, v.1, v.2) }
 
 /// браузеры ставят расширения из этих списков без вопроса
-const FORCED: [&str; 3] = [r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist", r"SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist", r"SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"];
+pub(super) const FORCED: [&str; 3] = [r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist", r"SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist", r"SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"];
 /// «код;адрес»: из магазина Google или Microsoft. Без адреса браузер берёт из своего магазина
 fn from_store(v: &str) -> bool {
     let Some((_, u)) = v.split_once(';') else { return true };
@@ -606,11 +630,24 @@ fn folders() -> [PathBuf; 2] {
     [PathBuf::from(env("APPDATA")).join(t), PathBuf::from(env("ProgramData")).join(t)]
 }
 
-fn tasks_dir() -> PathBuf { windir().join(r"System32\Tasks") }
+pub(super) fn tasks_dir() -> PathBuf { windir().join(r"System32\Tasks") }
+
+pub(super) fn task_text(b: &[u8]) -> String {
+    if b.starts_with(&[0xFF, 0xFE]) { String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() }
+}
+
+/// файлы всех заданий; видны только администратору
+pub(super) fn task_files() -> Vec<PathBuf> {
+    let (mut todo, mut v) = (vec![tasks_dir()], Vec::new());
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { todo.push(p); } else { v.push(p); } }
+    }
+    v
+}
 
 /// команда из файла задания; задания без программы (обработчики Windows) не нужны
-fn task_cmd(b: &[u8]) -> Option<String> {
-    let s = if b.starts_with(&[0xFF, 0xFE]) { String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
+pub(super) fn task_cmd(b: &[u8]) -> Option<String> {
+    let s = task_text(b);
     let tag = |t: &str| s.split_once(&format!("<{t}>")).and_then(|x| x.1.split_once(&format!("</{t}>"))).map(|x| x.0.trim().replace("&quot;", "\"").replace("&amp;", "&"));
     let c = tag("Command")?;
     Some(format!("\"{}\" {}", c.trim_matches('"'), tag("Arguments").unwrap_or_default()).trim().to_string())
@@ -644,21 +681,16 @@ fn starts(prev: &Starts) -> Starts {
         if let Some(c) = reg_text(HKLM, &k, "ImagePath") { m.insert((Place::Service, n), c); }
     }
     let root = tasks_dir();
-    let mut todo = vec![root.clone()];
-    while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() { todo.push(p); continue; }
-            let k = (Place::Task, p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().into_owned());
-            let c = match std::fs::read(&p) { Ok(b) => task_cmd(&b), Err(_) => prev.get(&k).cloned() };
-            if let Some(c) = c { m.insert(k, c); }
-        }
+    for p in task_files() {
+        let k = (Place::Task, p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().into_owned());
+        let c = match std::fs::read(&p) { Ok(b) => task_cmd(&b), Err(_) => prev.get(&k).cloned() };
+        if let Some(c) = c { m.insert(k, c); }
     }
     m
 }
 
 /// полный путь к программе из команды автозапуска
-fn target(cmd: &str) -> String {
+pub(super) fn target(cmd: &str) -> String {
     let c = cmd.trim().trim_start_matches(r"\??\");
     let mut e = super::startup::exe_of(c).trim_matches('"').to_string();
     if e.to_lowercase().starts_with(r"\systemroot\") { e = format!(r"{}\{}", windir().display(), &e[12..]); }

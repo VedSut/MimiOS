@@ -3,6 +3,7 @@
 //! с Mimi и её подсказкой.
 
 use super::sysopts as so;
+use crate::sys::zone;
 use super::*;
 
 /// что можно найти поиском: (раздел, заголовок строки на странице, пояснение, слова для поиска)
@@ -52,7 +53,7 @@ const INDEX: &[Entry] = &[
     (Page::Input, "Скорость повтора", "Как часто повторяется зажатая клавиша", "клавиатура повтор"),
     (Page::Input, "Окно залипания клавиш", "По пяти нажатиям Shift", "shift залипание"),
     (Page::Input, "Языки и раскладки", "Добавить язык, сменить сочетание", "язык раскладка клавиатура alt shift"),
-    (Page::Time, "Часовой пояс", "Регион времени", "время пояс utc москва"),
+    (Page::Time, "Часовой пояс", "Регион времени", "время пояс utc москва автоматически"),
     (Page::Time, "Синхронизировать время", "Сверить часы с интернетом", "время точное сервер синхронизация"),
     (Page::Time, "Секунды в часах дока", "Показывать секунды", "часы секунды док"),
     (Page::Time, "Формат даты и времени", "Регион, разделители, первый день недели", "формат дата регион"),
@@ -74,6 +75,7 @@ const INDEX: &[Entry] = &[
     (Page::System, "Имя компьютера", "Как компьютер видно в сети", "имя переименовать pc"),
     (Page::System, "Этот компьютер", "Процессор, память, видеокарта", "процессор память ram видеокарта характеристики"),
     (Page::System, "Устройства и драйверы", "Оборудование", "драйвер устройства"),
+    (Page::Startup, "Расширенный просмотр", "Службы, драйверы и задания", "autoruns авторанс службы драйверы задания планировщик подпись издатель вирус"),
     (Page::System, "Вернуть как было", "Снимки системы", "откат восстановление точка снимок сломалось вернуть вчера бэкап"),
     (Page::System, "Обновления", "Новые версии MimiOS", "обновление update версия github"),
     (Page::Drivers, "Установить из папки", "Драйверы", "драйвер inf устройство флешка"),
@@ -368,7 +370,15 @@ impl Settings {
         y += 104.0 + 28.0;
 
         y = group_title(ui, x, y, "Часовой пояс");
-        group(ui, x, y, w, ROW);
+        group(ui, x, y, w, ROW * 2.0);
+        row_text(ui, x, y, w, ROW, "Определять автоматически", "По месту, где компьютер выходит в интернет", 90.0);
+        let auto = flag(zone::FLAG, true);
+        if toggle(ui, x + w - 64.0, y + 22.0, auto) {
+            set_flag(zone::FLAG, !auto);
+            if !auto { self.aside(|| { let (r, z) = (zone::apply(), so::current_zone()); Box::new(move |s| { s.zone_cur = z; s.toast(r.as_ref().err().map_or("Часовой пояс определён.", |e| e)); }) }); }
+        }
+        hairline(ui, x, y + ROW, w);
+        y += ROW;
         let cur = self.zones.iter().find(|z| z.id == self.zone_cur).map(|z| z.name.clone()).unwrap_or_else(|| self.zone_cur.clone());
         if link_row(ui, x, y, w, ROW, "Часовой пояс", &cur, false) { self.open_sub(Sub::Zone); flash(&cur); self.reveal_flash = true; }
         y += ROW + 28.0;
@@ -412,7 +422,7 @@ impl Settings {
         }
         if list.is_empty() { row_text(ui, x, y, w, ROW1, "Ничего не нашлось", "", 0.0); }
         if let Some(z) = pick {
-            if so::set_zone(&z.id) { self.zone_cur = z.id.clone(); self.toast("Часовой пояс изменён."); }
+            if so::set_zone(&z.id) { set_flag(zone::FLAG, false); self.zone_cur = z.id.clone(); self.toast("Часовой пояс изменён."); }
             else { self.toast("Не получилось сменить пояс."); }
         }
         y + list.len().max(1) as f32 * ROW1 + 24.0

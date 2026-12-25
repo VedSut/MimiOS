@@ -305,6 +305,9 @@ fn good_name(s: &str) -> bool {
     s.chars().count() > 2 && !["dongle", "receiver", "2.4g", "wireless mouse", "wireless keyboard", "usb device", "hid device", "gaming mouse"].iter().any(|b| l.contains(b))
 }
 
+/// клавиатура этого приёмника, включённая кабелем (AULA F75 Max): по радио она молчит, но точно заряжается
+fn on_cable(k: &Known, all: &[Coll]) -> bool { k.talk == Talk::Sonix && all.iter().any(|c| (c.vid, c.pid) == (0x0C45, 0x800A)) }
+
 fn talk(k: &Known, c: &Coll) -> State {
     let Some(w) = Wire::open(c) else { return State::Silent };
     let one = |level: Option<u8>, power| Reading { level: level.map(Level::Percent), power };
@@ -436,7 +439,7 @@ impl Scanner {
             let base = format!("{:04x}:{:04x}", c.vid, c.pid);
             if let Some(k) = KNOWN.iter().find(|k| k.fits(c)) {
                 let p = product(&c.path);
-                out.push(Found { id: base, name: if good_name(&p) { p } else { k.name.into() }, kind: k.kind, state: talk(k, c) });
+                out.push(Found { id: base, name: if good_name(&p) { p } else { k.name.into() }, kind: k.kind, state: if on_cable(k, &hid) { State::Read(Reading { level: None, power: Power::Charging }) } else { talk(k, c) } });
             } else if hpp_long(c) {
                 let v = logitech(c, &hid, &mut self.logi);
                 any = true;
@@ -501,6 +504,9 @@ mod tests {
         assert_eq!(ask(c(0x05AC, 0x024F, Some(3), 0xFF60, 0x61, 65)), None);
         assert_eq!(ask(c(0x373B, 0x133F, Some(2), 0xFFB1, 1, 64)), None);
         assert_eq!(ask(c(0x1234, 0x133F, Some(2), 0xFF05, 1, 64)), None);
+        let cable = [c(0x0C45, 0x800A, Some(0), 1, 6, 9)];
+        assert_eq!(KNOWN.map(|k| on_cable(&k, &cable)), [false, false, false, true, true]);
+        assert!(!on_cable(&KNOWN[3], &[]));
         assert!(!hpp_long(&c(0x373B, 1, None, 0xFF00, 2, 20)));
         assert!(hpp_long(&c(0x046D, 0xC539, None, 0xFF00, 2, 20)));
     }
@@ -521,11 +527,11 @@ mod tests {
         for c in list_hid(&mut HashMap::new()) {
             let Some(k) = KNOWN.iter().find(|k| k.fits(&c)) else { continue };
             let Some(w) = Wire::open(&c) else { println!("{:?}: не открылся", k.talk); continue };
-            let q = match k.talk { Talk::Atk => atk_req(7).to_vec(), Talk::Blk => vec![0x55, 0x65, 1], Talk::Sonix => sonix_req().to_vec() };
-            for _ in 0..3 {
+            let qs = match k.talk { Talk::Atk => vec![atk_req(7).to_vec(), atk_req(15).to_vec()], Talk::Blk => vec![vec![0x55, 0x65, 1]], Talk::Sonix => vec![sonix_req().to_vec()] };
+            for q in qs.iter().chain(&qs) {
                 let t = Instant::now();
-                println!("{:?} отправлено: {}", k.talk, w.send(&q));
-                while t.elapsed().as_millis() < 900 { if let Some(r) = w.read(300) { println!("  {:>4} мс {:02x?}", t.elapsed().as_millis(), &r[..r.len().min(16)]); } }
+                println!("{:?} отправлено: {}", k.talk, w.send(q));
+                while t.elapsed().as_millis() < 900 { if let Some(r) = w.read(300) { println!("  {:>4} мс {:02x?}", t.elapsed().as_millis(), &r[..r.len().min(33)]); } }
             }
         }
     }
