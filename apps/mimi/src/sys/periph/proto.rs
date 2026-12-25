@@ -6,7 +6,7 @@
 
 /// откуда берётся энергия прямо сейчас
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Power { Battery, Charging, Full }
+pub enum Power { Battery, Charging, Full, /** приёмник о зарядке не говорит */ Unsaid }
 
 /// уровень без процентов: так отвечают часть мышей Logitech и геймпады
 #[derive(Clone, Copy, PartialEq, Debug)]

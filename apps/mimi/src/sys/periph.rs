@@ -63,7 +63,7 @@ impl Dev {
 
     pub fn tip(&self) -> String {
         let l = match self.level { Level::Rough(_) => format!("заряд {}", self.level_text().to_lowercase()), _ => self.level_text() };
-        format!("{}: {l}{}", self.name, match self.power { Power::Battery => "", Power::Charging => ", заряжается", Power::Full => ", заряжено" })
+        format!("{}: {l}{}", self.name, match self.power { Power::Battery | Power::Unsaid => "", Power::Charging => ", заряжается", Power::Full => ", заряжено" })
     }
 
     /// сколько осталось и пояснение
@@ -167,7 +167,7 @@ impl Track {
     }
 }
 
-/// Растёт ли процент. Приёмники части клавиатур и Bluetooth о зарядке не говорят, а сам по себе заряд не прибавляется
+/// Растёт ли процент. Только для приёмников, которые о зарядке не говорят (Unsaid): остальным верим на слово, их процент колеблется и без неё
 struct Climb { from: u8, pct: u8, up: u64 }
 
 impl Climb {
@@ -217,12 +217,12 @@ impl Model {
             // игра идёт часами, но устройство всё это время работало: перерыв из-за неё — не сон
             let dt = self.seen.insert(f.id.clone(), now).map(|p| now.saturating_sub(p)).filter(|g| *g <= if game { 12 * 3600 } else { GAP });
             let power = match level {
-                Level::Percent(p) | Level::About(p) if r.power == Power::Battery => {
+                Level::Percent(p) | Level::About(p) if r.power == Power::Unsaid => {
                     if dt.is_none() { self.climbs.remove(&f.id); }
                     self.climbs.entry(f.id.clone()).or_insert(Climb { from: p, pct: p, up: now }).step(p, now)
                 }
                 // о зарядке сказало само: после неё рост считать заново
-                _ => { self.climbs.remove(&f.id); r.power }
+                _ => { self.climbs.remove(&f.id); if r.power == Power::Unsaid { Power::Battery } else { r.power } }
             };
             let plugged = power != Power::Battery;
             let mut d = Dev { name: if f.name.is_empty() { plain_name(f.kind).into() } else { f.name }, id: f.id, kind: f.kind, level, power, left: None, at: unix, asleep: false };
@@ -490,16 +490,18 @@ mod tests {
         let mut m = Model::default();
         let mut at = |now: u64, p: u8, power| { m.update(vec![read("k", Some(Level::Percent(p)), power)], now, 0, false); m.shown[0].power };
         use Power::*;
-        assert_eq!([at(0, 21, Battery), at(180, 22, Battery), at(360, 23, Battery), at(540, 23, Battery)], [Battery, Battery, Charging, Charging]);
+        assert_eq!([at(0, 21, Unsaid), at(180, 22, Unsaid), at(360, 23, Unsaid), at(540, 23, Unsaid)], [Battery, Battery, Charging, Charging]);
         // сняли: процент упал или двадцать минут стоит на месте
-        assert_eq!([at(720, 22, Battery), at(900, 23, Battery), at(1080, 24, Battery)], [Battery, Battery, Charging]);
-        assert_eq!([at(1700, 24, Battery), at(2300, 24, Battery), at(2480, 25, Battery)], [Charging, Battery, Battery]);
+        assert_eq!([at(720, 22, Unsaid), at(900, 23, Unsaid), at(1080, 24, Unsaid)], [Battery, Battery, Charging]);
+        assert_eq!([at(1700, 24, Unsaid), at(2300, 24, Unsaid), at(2480, 25, Unsaid)], [Charging, Battery, Battery]);
         // зарядили, пока компьютер спал, — сейчас уже не на зарядке
-        assert_eq!(at(9000, 90, Battery), Battery);
+        assert_eq!(at(9000, 90, Unsaid), Battery);
         // полная остаётся на зарядке, пока процент не упадёт
-        assert_eq!([at(9180, 99, Battery), at(9360, 100, Battery), at(9900, 100, Battery), at(10500, 100, Battery), at(11100, 100, Battery), at(11280, 99, Battery)], [Charging, Full, Full, Full, Full, Battery]);
+        assert_eq!([at(9180, 99, Unsaid), at(9360, 100, Unsaid), at(9900, 100, Unsaid), at(10500, 100, Unsaid), at(11100, 100, Unsaid), at(11280, 99, Unsaid)], [Charging, Full, Full, Full, Full, Battery]);
         // устройство говорит о зарядке само: снятое с неё сразу на батарее
-        assert_eq!([at(11460, 99, Charging), at(11640, 100, Battery)], [Charging, Battery]);
+        assert_eq!([at(11460, 99, Charging), at(11640, 100, Unsaid)], [Charging, Battery]);
+        // сообщает о зарядке само: колебания процента вверх зарядкой не считаем
+        assert_eq!([at(11820, 38, Battery), at(12000, 40, Battery), at(12180, 43, Battery)], [Battery; 3]);
     }
 
     #[test]

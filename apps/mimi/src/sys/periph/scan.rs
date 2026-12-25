@@ -320,7 +320,7 @@ fn talk(k: &Known, c: &Coll) -> State {
         // приёмник наушников изредка пропускает вопрос: спросить ещё раз
         Talk::Blk => match (0..2).find_map(|_| w.ask(&[0x55, 0x65, 0x01], 700, blk_reply)) { Some(Ok(r)) => State::Read(r), Some(Err(())) => State::Off, None => State::Silent },
         // задремавшая клавиатура первый вопрос пропускает
-        Talk::Sonix => match (0..2).find_map(|_| w.ask(&sonix_req(), 500, sonix_reply)) { Some(v) => State::Read(one(Some(v), Power::Battery)), None => State::Silent },
+        Talk::Sonix => match (0..2).find_map(|_| w.ask(&sonix_req(), 500, sonix_reply)) { Some(v) => State::Read(one(Some(v), Power::Unsaid)), None => State::Silent },
     }
 }
 
