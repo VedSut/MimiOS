@@ -5,11 +5,14 @@
 //! Список закрытого хранится в HKCU\Software\MimiOS\FocusBack и записывается до закрытия: это переживает и сбой, и перезагрузку.
 //! Реестр, а не файл: оболочка с высшими правами не должна писать по пути, который может подменить обычная программа.
 
+pub mod desk;
 pub mod plan;
+pub mod profile;
 pub mod rules;
 
 use crate::util::*;
 use plan::*;
+use profile::Level;
 use rules::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,12 +24,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const LIST: &str = "FocusList";
 const BACK: &str = "FocusBack";
 
+const SPARES: &str = "FocusSpare";
+
 /// состояние для игровой панели
 #[derive(Clone, Default)]
-pub struct View { pub on: bool, pub playing: bool, pub names: Vec<String>, pub closed: usize, pub muted: usize }
+pub struct View { pub level: Level, pub playing: bool, pub names: Vec<String>, pub closed: usize, pub muted: usize }
 
-struct Shared { front: (u32, bool), once: Option<bool>, playing: bool, counts: (usize, usize), say: Vec<(String, String, String)>, events: VecDeque<(bool, u64)> }
-static SHARED: Mutex<Shared> = Mutex::new(Shared { front: (0, false), once: None, playing: false, counts: (0, 0), say: Vec::new(), events: VecDeque::new() });
+struct Shared { front: (u32, bool), once: Option<Level>, playing: bool, game: Option<String>, counts: (usize, usize), say: Vec<(String, String, String)>, events: VecDeque<(bool, u64)> }
+static SHARED: Mutex<Shared> = Mutex::new(Shared { front: (0, false), once: None, playing: false, game: None, counts: (0, 0), say: Vec::new(), events: VecDeque::new() });
 static BRING: AtomicBool = AtomicBool::new(false);
 static WORKER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 
@@ -34,6 +39,18 @@ fn shared() -> MutexGuard<'static, Shared> { SHARED.lock().unwrap_or_else(|e| e.
 
 pub fn rules() -> Vec<Rule> { rules_from(&reg_multi(HKCU, MIMI_KEY, LIST)) }
 pub fn set_rules(v: &[Rule]) { reg_set_multi(HKCU, MIMI_KEY, LIST, &rules_to(v)); }
+
+/// кого жёсткий режим не закрывает
+pub fn spares() -> Vec<String> {
+    // пустой список человек мог сделать сам, поэтому «ничего не записано» — другое
+    if reg_bin(HKCU, MIMI_KEY, SPARES).is_none() { return SPARE.iter().map(|s| s.to_string()).collect(); }
+    reg_multi(HKCU, MIMI_KEY, SPARES).into_iter().filter(|s| spare_ok(s)).take(60).collect()
+}
+pub fn set_spares(v: &[String]) {
+    // пустое многострочное значение Windows хранит как «ничего нет», поэтому вместо него черта
+    let v: Vec<String> = if v.is_empty() { vec!["-".into()] } else { v.to_vec() };
+    reg_set_multi(HKCU, MIMI_KEY, SPARES, &v);
+}
 
 /// имя программы для человека; читается из файла один раз
 pub fn name(exe: &str) -> String {
@@ -46,15 +63,15 @@ pub fn name(exe: &str) -> String {
 fn stem(exe: &str) -> String { std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| exe.to_string()) }
 
 pub fn view() -> View {
-    let (once, playing, (closed, muted)) = { let s = shared(); (s.once, s.playing, s.counts) };
-    View { on: once.unwrap_or_else(|| flag("Focus", false)), playing, names: rules().iter().map(|r| name(&r.exe)).collect(), closed, muted }
+    let (once, playing, game, (closed, muted)) = { let s = shared(); (s.once, s.playing, s.game.clone(), s.counts) };
+    View { level: once.unwrap_or_else(|| profile::level(game.as_deref())), playing, names: rules().iter().map(|r| name(&r.exe)).collect(), closed, muted }
 }
 
 /// идёт игра, в том числе свёрнутая: оболочку сейчас лучше не перезапускать
 pub fn playing() -> bool { shared().playing }
 
 /// включить или выключить на эту игру (из игровой панели); после неё снова действует настройка
-pub fn set_once(on: bool) { shared().once = Some(on); wake(); }
+pub fn set_once(l: Level) { shared().once = Some(l); wake(); }
 
 /// открыть закрытое до сбоя: щелчок по уведомлению
 pub fn bring_back() { BRING.store(true, Ordering::SeqCst); wake(); }
@@ -78,7 +95,7 @@ pub fn tick() {
 }
 
 /// Окно занимает весь экран. Развёрнутое не в счёт: док уступает ему место, и Windows принимает за игру обычную программу со своей рамкой
-fn fills(h: HWND) -> bool {
+pub(super) fn fills(h: HWND) -> bool {
     let m = monitor_rect(h, false);
     unsafe {
         let mut r: RECT = std::mem::zeroed();
@@ -97,36 +114,45 @@ fn work() {
     let born = std::time::Instant::now();
     let win = windir().to_string_lossy().to_string();
     let (left, olds) = store_from(&reg_multi(HKCU, MIMI_KEY, BACK), &win);
+    desk::repair();
+    profile::repair();
     // оболочка упала посреди игры: вернуть приглушённым прежнюю скорость
     for o in &olds { loud(o); }
-    let mut w = Worker { eyes: Eyes::default(), olds: Vec::new(), saved: left.clone(), plan: Plan::new(0.0, left), since: None, kids: Vec::new() };
+    let mut w = Worker { eyes: Eyes::default(), olds: Vec::new(), saved: left.clone(), plan: Plan::new(0.0, left), since: None, kids: Vec::new(), trim: false };
     if !olds.is_empty() { w.store(false); }
     let mut front: (u32, bool, Option<String>) = (0, false, None);
     loop {
         std::thread::park();
         let ((pid, full), once) = { let s = shared(); (s.front, s.once) };
-        if (pid, full) != (front.0, front.1) { front = (pid, full, crate::sys::procs::exe_path(pid).and_then(|e| crate::sys::diary::game_name(&e, full))); }
+        if (pid, full) != (front.0, front.1) { front = (pid, full, crate::sys::procs::exe_path(pid).and_then(|e| profile::game(&e).or_else(|| crate::sys::diary::game_name(&e, full)))); }
         // пока следить не за чем, снимков нет, и номера процессов успевают смениться: прежнее не годится
         if front.2.is_none() && !w.plan.busy() && !BRING.load(Ordering::SeqCst) { w.eyes.known.clear(); continue; }
-        let set = Set { on: once.unwrap_or_else(|| flag("Focus", false)), rules: rules(), win: win.clone() };
+        let level = once.unwrap_or_else(|| profile::level(w.plan.playing().or(front.2.as_deref())));
+        let hard = level == Level::Hard;
+        let set = Set { on: level != Level::Off, rules: rules(), win: win.clone(), hard, spare: if hard { spares() } else { Vec::new() }, desk: flag("FocusDesk", true) };
+        w.trim = hard;
         let windows = w.plan.wants_windows(set.on) || BRING.load(Ordering::SeqCst);
         // без снимка показалось бы, что закрылись все сразу
-        let Some(mut snap) = w.eyes.look(near(set.rules.iter().map(|r| r.exe.as_str()).chain(w.saved.iter().map(|s| s.exe.as_str()))), windows) else { continue };
+        // жёсткому режиму надо знать обо всех программах: пустая строка подходит к любой папке
+        let dirs = if hard { vec![String::new()] } else { near(set.rules.iter().map(|r| r.exe.as_str()).chain(w.saved.iter().map(|s| s.exe.as_str()))) };
+        let Some(mut snap) = w.eyes.look(dirs, windows) else { continue };
+        if hard && windows { snap.gui = gui(); }
         snap.front = pid;
         snap.game = front.2.clone();
         // щелчок мог прийти уже после снимка, а окон в нём нет
         if windows && BRING.swap(false, Ordering::SeqCst) { let a = w.plan.accept(&snap); w.act(a, &snap); }
         let a = w.plan.step(born.elapsed().as_secs_f64(), &snap, &set);
         w.act(a, &snap);
-        let (p, c) = (w.plan.playing().is_some(), w.plan.counts(&snap));
+        let (p, c) = (w.plan.playing().map(String::from), w.plan.counts(&snap));
         let mut s = shared();
-        s.playing = p;
+        s.playing = p.is_some();
+        s.game = p;
         s.counts = c;
     }
 }
 
 /// since — когда приглушили первого из olds; kids — кого с тех пор открыли приглушённые
-struct Worker { eyes: Eyes, plan: Plan, olds: Vec<Old>, saved: Vec<Saved>, since: Option<u64>, kids: Vec<Id> }
+struct Worker { eyes: Eyes, plan: Plan, olds: Vec<Old>, saved: Vec<Saved>, since: Option<u64>, kids: Vec<Id>, /** приглушённым ещё и освободить память */ trim: bool }
 
 impl Worker {
     fn act(&mut self, acts: Vec<Act>, snap: &Snap) {
@@ -142,7 +168,7 @@ impl Worker {
             self.olds.extend(quiet.iter().cloned());
             if self.store(false) {
                 self.since.get_or_insert_with(clock);
-                for o in &quiet { hush(o); }
+                for o in &quiet { hush(o); if self.trim { trim(o.id.0); } }
             }
         }
         // запоминаем сразу: когда приглушённая закроется, родство уже не увидеть
@@ -155,6 +181,10 @@ impl Worker {
             match a {
                 Act::Save(v) => { self.saved = v; ok = self.store(true); }
                 Act::Close(ids) => if ok { close(&ids, snap); } else { log("focus: could not save the list, nothing is closed"); self.saved = self.plan.abort(); back = true; },
+                Act::End(ids) => if ok { for pid in end(&ids, snap) { self.plan.refused(pid); } } else { log("focus: could not save the list, nothing is closed"); self.saved = self.plan.abort(); back = true; },
+                Act::Kill(ids) => for id in ids { if let Some(p) = snap.procs.iter().find(|p| p.id == id) { if same(id, &p.exe) { let _ = crate::sys::procs::kill(id.0); } } },
+                Act::Desk(false) => { if !desk::off() { log("focus: the desktop stays"); } }
+                Act::Desk(true) => { desk::on(); }
                 Act::Mute(_) => {}
                 Act::Unmute(id) => { if let Some(i) = self.olds.iter().position(|o| o.id == id) { loud(&self.olds.remove(i)); back = true; } }
                 // файла больше нет — говорим сразу; не справился Проводник — предложим ещё раз
@@ -167,6 +197,7 @@ impl Worker {
                 }
                 Act::Say(v) => say("«Только игра»: не всё получилось", &v.iter().map(|(e, w)| format!("{}: {}", name(e), why(*w))).collect::<Vec<_>>().join(". "), "settings:games"),
                 Act::Event(on, min) => {
+                    if on { profile::enter(self.plan.playing().unwrap_or("")); } else { profile::leave(); }
                     let mut s = shared();
                     if !on { s.once = None; }
                     if s.events.len() >= 4 { s.events.pop_front(); }
@@ -241,7 +272,7 @@ impl Eyes {
             procs.push(p);
         }
         self.known.retain(|k, _| procs.iter().any(|p| p.id.0 == *k));
-        Some(Snap { procs, wins: if windows { wins() } else { Vec::new() }, front: 0, game: None })
+        Some(Snap { procs, wins: if windows { wins() } else { Vec::new() }, ..Default::default() })
     }
 }
 
@@ -309,9 +340,12 @@ fn token(h: &Handle) -> Option<Token> {
 
 /// выше этого уровня — «с правами администратора»: столько прав у Проводника, с ними же откроем программу обратно
 fn trust_level() -> u32 {
+    // в жёстком режиме Проводник закрыт: помним, какие права у него были
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x2000);
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid); }
-    open_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| token(&h)).map_or(0x2000, |t| t.1)
+    if let Some(t) = open_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| token(&h)) { LAST.store(t.1, Ordering::Relaxed); }
+    LAST.load(Ordering::Relaxed)
 }
 
 fn ours(h: &Handle, pid: u32, base: u32) -> bool {
@@ -359,6 +393,22 @@ fn each_window(mut f: impl FnMut(HWND, u32, Option<Why>)) {
     }
 }
 
+/// все окна верхнего уровня, и спрятанные тоже: так живут программы, свёрнутые к часам
+fn all_windows() -> Vec<(HWND, u32)> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<HWND>)).push(h); 1 }
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(cb), &mut v as *mut Vec<HWND> as LPARAM); }
+    v.into_iter().map(|h| { let mut pid = 0u32; unsafe { GetWindowThreadProcessId(h, &mut pid); } (h, pid) }).collect()
+}
+
+/// у кого есть свои окна. Служебные, которые Windows заводит каждому сама, не в счёт
+fn gui() -> Vec<u32> {
+    let mut v: Vec<u32> = all_windows().into_iter().filter(|(h, _)| !matches!(super::wins::class_name(*h as isize).as_str(), "IME" | "MSCTFIME UI" | "ConsoleWindowClass" | "")).map(|w| w.1).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// окно ждёт ответа в своём окошке или не отвечает: просить его закрыться нельзя
 fn stuck(h: HWND) -> bool { unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h) == 0 || IsHungAppWindow(h) != 0 } }
 
@@ -385,6 +435,20 @@ fn close(ids: &[Id], snap: &Snap) {
     for (h, _) in v { super::wins::close(h as isize); }
 }
 
+/// Попросить закрыться так, как это делает Windows при выключении компьютера: спросить всех, и только если никто не против —
+/// сообщить, что пора. Браузер при этом сохраняет все свои окна, а программы из трея действительно уходят. Возвращает тех, кто отказался
+fn end(ids: &[Id], snap: &Snap) -> Vec<u32> {
+    const CLOSEAPP: isize = 1;
+    let ids: Vec<u32> = ids.iter().filter(|i| snap.procs.iter().any(|p| p.id == **i && same(p.id, &p.exe))).map(|i| i.0).collect();
+    let v: Vec<(HWND, u32)> = all_windows().into_iter().filter(|w| ids.contains(&w.1)).collect();
+    // пока готовились, могло появиться несохранённое
+    if let Some(w) = v.iter().find(|w| unsaved(&super::wins::title(w.0 as isize))) { return vec![w.1]; }
+    let ask = |h: HWND, m: u32, wp: usize| unsafe { let mut r = 1usize; (SendMessageTimeoutW(h, m, wp, CLOSEAPP, SMTO_ABORTIFHUNG, 4000, &mut r) != 0).then_some(r) };
+    let no: Vec<u32> = v.iter().filter(|w| ask(w.0, WM_QUERYENDSESSION, 0) == Some(0)).map(|w| w.1).collect();
+    for (h, _) in &v { ask(*h, WM_ENDSESSION, no.is_empty() as usize); }
+    no
+}
+
 fn can_open(s: &Saved) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     // сетевой диск тоже бывает с буквой (4 — сеть)
@@ -400,6 +464,9 @@ fn open(s: &Saved) -> bool {
 }
 
 // ------------------------------------------------------------------ приглушить
+
+/// отдать игре память, которую программа сейчас не трогает; понадобится — Windows вернёт
+fn trim(pid: u32) { if let Some(h) = open_proc(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION) { unsafe { windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(h.0); } } }
 
 fn eco(h: &Handle, control: u32, state: u32) {
     let e = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: control, StateMask: state };

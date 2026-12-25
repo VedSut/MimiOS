@@ -41,6 +41,7 @@ fn main() {
     }
     match mode.as_str() {
         "--shell" => shell::run(),
+        "--open" => { let a = |i: usize| args.get(i).map(|s| s.as_str()).filter(|s| !s.is_empty()); if let (Some(t), false) = (a(1), util::is_admin()) { util::shell_open(t, a(2), a(3), a(4)); } }
         "--files" => files::run(&args[1..]),
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }

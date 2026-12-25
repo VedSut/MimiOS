@@ -17,5 +17,6 @@ pub mod fps;
 pub mod gpu;
 pub mod guard;
 pub mod diary;
+pub mod schemes;
 pub mod virustotal;
 pub mod apptheme;

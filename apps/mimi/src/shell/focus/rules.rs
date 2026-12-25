@@ -156,6 +156,57 @@ pub fn trays(exe: &str) -> bool { TRAYS.contains(&file(exe).as_str()) }
 /// с чего начать: у браузера можно потерять вкладки, а остальные по крестику всё равно не закроются
 pub fn suggest(exe: &str, in_tray: bool) -> Mode { if in_tray || browser(exe) || trays(exe) || !can_close(exe) { Mode::Mute } else { Mode::Close } }
 
+// ------------------------------------------------------------------ жёсткий режим
+
+/// Без них игра теряет управление, звук или связь, поэтому жёсткий режим их не трогает, хотя в списке исключений их нет:
+/// мышь и клавиатура, геймпады, вентиляторы, звук, запись, VPN, виртуальные машины. Начало имени файла
+const NEEDED: [&str; 74] = [
+    "lghub", "logioptions", "logi_", "lcore.exe", "setpoint", "razer", "rzsynapse", "synapse", "steelseries", "icue", "corsair", "ngenuity", "armoury", "asus", "rog", "bloody", "glorious", "redragon", "wooting", "autohotkey", "rewasd", "ds4windows", "x360ce", "joytokey", "antimicro",
+    "predatorsense", "nitrosense", "msiafterburner", "rtss", "fancontrol", "throttlestop", "dragoncenter", "msi center", "lenovovantage", "omen", "icon.exe",
+    "voicemeeter", "nahimic", "rtkaud", "ravcpl", "soundpad", "krisp", "voicemod", "clownfish", "waves",
+    "obs64", "obs32", "streamlabs", "medal", "nvidia", "nvcontainer", "nvsphelper", "radeonsoftware", "outplayed",
+    "happ", "v2ray", "nekoray", "nekobox", "hiddify", "clash", "amnezia", "wireguard", "openvpn", "outline", "warp", "windscribe", "protonvpn", "nordvpn", "tailscale", "winws", "goodbyedpi",
+    "virtualbox", "vmware", "vmplayer",
+];
+/// то же по имени целиком: слишком короткие, чтобы искать по началу
+const NEEDED_EXACT: [&str; 6] = ["throne.exe", "xray.exe", "sing-box.exe", "karing.exe", "warp.exe", "zapret.exe"];
+
+/// Нужна железу или связи, или прямо сейчас что-то ставит: прерванная установка оставила бы программу сломанной
+pub fn needed(exe: &str) -> bool {
+    let n = file(exe);
+    NEEDED.iter().any(|s| n.starts_with(s)) || NEEDED_EXACT.contains(&n.as_str()) || ["setup", "install", "unins", "msiexec"].iter().any(|s| n.contains(s))
+}
+
+/// с чем исключения приходят сразу
+pub const SPARE: [&str; 1] = ["discord.exe"];
+
+/// Программа в исключениях. Записано или имя файла (тогда подходит любая папка), или путь. Discord бывает трёх видов
+pub fn spared(exe: &str, list: &[String]) -> bool {
+    let (k, n) = (key(exe), file(exe));
+    list.iter().any(|s| if s.contains('\\') { key(s) == k } else if s.eq_ignore_ascii_case("discord.exe") { n.starts_with("discord") } else { s.to_lowercase() == n })
+}
+pub fn spare_ok(s: &str) -> bool { path_ok(s) || (s.len() < 100 && s.to_lowercase().ends_with(".exe") && !s.contains(['\\', '/', ':', '"', '|', '*', '?', '<', '>']) && !s.chars().any(|c| c.is_control())) }
+
+/// Все программы, которые жёсткий режим может закрыть или приглушить, по одной записи на программу.
+/// Открытое из исключений и терминалов не трогаем: сборка в терминале или ссылка из чата — часть их работы
+pub fn everyone(games: &[Id], all: &[Proc], win: &str, spare: &[String]) -> Vec<String> {
+    let skip = |p: &Proc| needed(&p.exe) || spared(&p.exe, spare);
+    let mut v: Vec<(usize, &Proc)> = all.iter().filter(|p| path_ok(&p.exe) && keep(p, games, all, win).is_none()).filter_map(|p| {
+        let up = line(p, all);
+        (!skip(p) && !up.iter().any(|q| skip(q) || terminal(&q.exe))).then_some((up.len(), p))
+    }).collect();
+    // сначала родители: помощники из той же папки войдут в их группу
+    v.sort_by_key(|(n, p)| (*n, p.id.1));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<Id> = Vec::new();
+    for (_, p) in v {
+        if seen.contains(&p.id) { continue; }
+        seen.extend(group(&p.exe, all).iter().map(|q| q.id));
+        out.push(p.exe.clone());
+    }
+    out
+}
+
 /// в заголовке окна видно, что есть несохранённое: «*Без имени», «● main.rs», «рисунок.psd @ 100% *», «Книга* - Excel»
 pub fn unsaved(title: &str) -> bool {
     let t = title.trim();

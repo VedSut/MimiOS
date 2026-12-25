@@ -119,19 +119,26 @@ impl Bar {
         let p = ui.p;
         let f = &self.focus;
         ui.c.rrect(x, y, w, h, 18.0, bg);
-        ui.c.text(F::Bold, 14.5, x + 18.0, y + 31.0, p.ink, "Только игра");
+        ui.c.text(F::Bold, 14.5, x + 18.0, y + 31.0, p.ink, "Закрывать во время игры");
+        use focus::profile::Level;
+        const LEVELS: [Level; 3] = [Level::Off, Level::Soft, Level::Hard];
+        let names = ["Ничего", "По списку", "Всё"];
+        let sw = names.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).sum::<f32>() + 8.0;
+        let empty = f.names.is_empty() && f.level == Level::Soft;
         let list = f.names.join(", ");
-        let sub = match (f.names.is_empty(), f.on, f.playing) {
-            (true, ..) => "Выбери, что закрывать на время игры".to_string(),
-            (_, true, true) => format!("Закрыто: {}, приглушено: {}. После игры всё вернётся", f.closed, f.muted),
-            (_, true, false) => format!("Сработает, когда начнётся игра: {list}"),
+        let sub = match (f.level, f.playing) {
+            _ if empty => "Список пуст: выбери программы".to_string(),
+            (Level::Soft | Level::Hard, true) => format!("Закрыто: {}, приглушено: {}. После игры всё вернётся", f.closed, f.muted),
+            (Level::Hard, _) => "Всё, кроме исключений, когда начнётся игра".into(),
+            (Level::Soft, _) => format!("Когда начнётся игра: {list}"),
             // выключили посреди игры
             _ if f.closed > 0 => "Закрытые программы вернутся после игры".into(),
-            _ => format!("Уберёт на эту игру: {list}"),
+            _ => "Программы остаются открытыми".into(),
         };
-        ui.c.text_fit(F::Semi, 12.5, x + 18.0, y + 51.0, w - 150.0, p.muted, &sub);
-        if f.names.is_empty() { if button(ui, x + w - 118.0, y + 18.0, 100.0, 36.0, "Выбрать", Btn::Primary) { host::later(settings); } return; }
-        if crate::widgets::toggle(ui, x + w - 62.0, y + 24.0, f.on) { self.focus.on = !self.focus.on; focus::set_once(self.focus.on); }
+        let right = sw + if empty { 126.0 } else { 18.0 };
+        ui.c.text_fit(F::Semi, 12.5, x + 18.0, y + 51.0, w - right - 34.0, p.muted, &sub);
+        if empty && button(ui, x + w - sw - 126.0, y + 18.0, 100.0, 36.0, "Выбрать", Btn::Primary) { host::later(settings); }
+        if let Some(i) = segmented(ui, x + w - sw - 18.0, y + 18.0, &names, LEVELS.iter().position(|l| *l == f.level).unwrap_or(0)) { self.focus.level = LEVELS[i]; focus::set_once(LEVELS[i]); }
     }
 
     fn sample(&mut self) {
@@ -271,7 +278,7 @@ mod tests {
     #[test]
     fn shot() {
         let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
-        let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On, focus: focus::View { on: true, playing: true, names: vec!["Firefox".into(), "Discord".into()], closed: 1, muted: 1 } };
+        let mut b = Bar { state: State::Full, m: stats::Meter::new(), net: (1.2e6, 3e4), prev: None, hist: Default::default(), vol: 0.5, muted: false, back: 0, rec: replay::State::On, focus: focus::View { level: focus::profile::Level::Soft, playing: true, names: vec!["Firefox".into(), "Discord".into()], closed: 1, muted: 1 } };
         b.m.now = stats::Now { fps: Some(crate::sys::fps::Stat { fps: 144.0, low: 98.0, ms: 6.9 }), gpu: crate::sys::gpu::Gpu { limits: None, load: Some(97.0), temp: Some(71), mhz: Some(1600), watts: Some(84.0), used: Some(5 << 30), total: Some(8 << 30) }, cpu: 38.0, mem: (11 << 30, 16 << 30) };
         for (i, h) in b.hist.iter_mut().enumerate() { for k in 0..40 { h.push_back([140.0, 95.0, 38.0, 70.0, 1e6][i] * (0.85 + 0.15 * (k as f32 * 0.7).sin())); } }
         host::snapshot(&mut b, W, H, 1.25, &format!("{dir}/gamebar.png"), true, None);

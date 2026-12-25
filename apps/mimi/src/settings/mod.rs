@@ -6,6 +6,8 @@ mod focus;
 mod games;
 mod guard;
 mod pages2;
+mod power;
+mod profiles;
 pub mod packs;
 pub mod sysopts;
 
@@ -29,11 +31,11 @@ enum Page { Look, Display, Sound, Games, Network, Apps, Startup, Power, Input, T
 
 /// подстраница внутри раздела
 #[derive(Clone, PartialEq, Debug)]
-enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs }
+enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs, /** правка схемы питания */ Scheme, /** профиль игры; пустое имя — все игры */ Profile(String) }
 
 /// какой выпадающий список сейчас открыт
 #[derive(Clone, Copy)]
-enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize) }
+enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize), Knob(usize), /** схема в профиле: true — после игры */ Plan(bool) }
 
 const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
@@ -134,6 +136,8 @@ pub struct Settings {
     mbps: f32,
     guard: guard::Data,
     focus: focus::Data,
+    scheme: power::Data,
+    prof: profiles::Data,
     /// разделы, данные которых уже есть
     ready: Vec<Page>,
 }
@@ -146,7 +150,7 @@ fn blank(page: Page) -> Settings {
         pc_name: TextEdit::default(), usb_drivers: Vec::new(), lock_cur: String::new(), avatar_img: None, devices: Vec::new(), dev_open: Vec::new(), modal: Modal::None, menu: Menu::default(), menu_modes: Vec::new(), toast: None, theme_msg: theme_msg(),
         sub: Sub::None, go_back: false, search: TextEdit::default(), side_sc: Scroll::default(), reveal_flash: false, shown_at: 0.0,
         menu_for: MenuFor::Modes, menu_vals: Vec::new(), schemes: Vec::new(), zones: Vec::new(), zone_q: TextEdit::default(), zone_cur: String::new(),
-        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), focus: Default::default(), ready: Vec::new(), packs: Vec::new(), pack_name: TextEdit::default(), pack_undo: false,
+        in_speed: 0.5, in_dbl: 0.5, in_delay: 0.5, in_rate: 0.5, kbd_test: TextEdit::default(), vt_key: TextEdit { password: true, ..Default::default() }, dbl_test: false, voice_vol: 1.0, load_at: -10.0, mbps: games::bar(crate::replay::cfg().mbps), guard: Default::default(), focus: Default::default(), scheme: Default::default(), prof: Default::default(), ready: Vec::new(), packs: Vec::new(), pack_name: TextEdit::default(), pack_undo: false,
     }
 }
 
@@ -358,7 +362,7 @@ fn fetch(page: Page, need_zones: bool) -> Apply {
         }
         Page::Apps => { let a = installed(); Box::new(move |s| s.apps = a) }
         Page::Startup => { let a = startup::list(); Box::new(move |s| s.starts = a) }
-        Page::Power => { let a = sysopts::schemes(); Box::new(move |s| s.schemes = a) }
+        Page::Power => { crate::sys::schemes::ensure(); let a = sysopts::schemes(); Box::new(move |s| s.schemes = a) }
         Page::Input => {
             let (a, b, c, d) = (sysopts::mouse_speed() as f32, sysopts::dbl_click_ms() as f32, sysopts::kbd_delay() as f32, sysopts::kbd_speed() as f32);
             Box::new(move |s| { s.in_speed = (a - 1.0) / 19.0; s.in_dbl = ((900.0 - b) / 700.0).clamp(0.0, 1.0); s.in_delay = (3.0 - c) / 3.0; s.in_rate = d / 31.0; })
@@ -368,7 +372,7 @@ fn fetch(page: Page, need_zones: bool) -> Apply {
             Box::new(move |s| { s.zone_cur = c; if let Some(z) = z { s.zones = z; } })
         }
         Page::Mimi => { let v = crate::sounds::volume() as f32 / 100.0; Box::new(move |s| s.voice_vol = v) }
-        Page::Games => { let d = focus::Data::read(); Box::new(move |s| s.focus = d) }
+        Page::Games => { crate::sys::schemes::ensure(); let (d, a, p) = (focus::Data::read(), sysopts::schemes(), profiles::Data::read()); Box::new(move |s| { s.focus = d; s.schemes = a; s.prof = p; }) }
         Page::Guard => { let d = guard::Data::read(); Box::new(move |s| s.guard = d) }
         Page::Features => { let v: Vec<_> = features::ALL.iter().map(|f| { let s = features::state(f); (s, s.unwrap_or(false)) }).collect(); Box::new(move |s| s.feat = v) }
         Page::System => { let (i, d) = (info::get(), crate::sys::devices::list()); Box::new(move |s| { s.pc_name.set(&i.pc); s.info = Some(i); s.devices = d; }) }
@@ -1224,7 +1228,7 @@ impl View for Settings {
         let w = (cw - 64.0).min(760.0);
         let x = cx + 24.0 + ((cw - 48.0 - w) / 2.0).min(40.0).max(0.0);
         let searching = !self.search.text.trim().is_empty();
-        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Zone => 77, Sub::Packs => 78 } };
+        let view_key = if searching { 0x5EA4 } else { self.page as u64 ^ match &self.sub { Sub::None => 0, Sub::App(s) | Sub::Wifi(s) | Sub::Adapter(s) => crate::shell::preview::fnv(s), Sub::Profile(s) => crate::shell::preview::fnv(s) ^ 80, Sub::Zone => 77, Sub::Packs => 78, Sub::Scheme => 79 } };
         let t = host::ease_out(ui.appear(0x9A6E ^ view_key, 0.2));
         let top = cy + 4.0 - off + (1.0 - t) * 12.0;
         groups_begin();
@@ -1240,6 +1244,8 @@ impl View for Settings {
                 (Sub::Adapter(n), _) => self.page_adapter(ui, x, top, w, n),
                 (Sub::Zone, _) => self.page_zone(ui, x, top, w),
                 (Sub::Packs, _) => self.page_packs(ui, x, top, w),
+                (Sub::Scheme, _) => self.page_scheme(ui, x, top, w),
+                (Sub::Profile(n), _) => self.page_profile(ui, x, top, w, n),
                 (_, Page::Look) => self.page_look(ui, x, top, w),
                 (_, Page::Display) => self.page_display(ui, x, top, w),
                 (_, Page::Sound) => self.page_sound(ui, x, top, w),
@@ -1287,6 +1293,8 @@ impl View for Settings {
                 MenuFor::Evening => { set_setting("ThemeEvening", &format!("{}", i + 15)); look::set_mode(look::Mode::Auto); }
                 MenuFor::Morning => { set_setting("ThemeMorning", &format!("{}", i + 4)); look::set_mode(look::Mode::Auto); }
                 MenuFor::Pack(k) => self.pack_menu(k, i),
+                MenuFor::Knob(k) => self.knob_menu(k, i),
+                MenuFor::Plan(rest) => self.plan_menu(rest, i),
                 MenuFor::Modes => {}
             }
             if !matches!(self.menu_for, MenuFor::Modes) { self.menu_for = MenuFor::Modes; } else
