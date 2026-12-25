@@ -5,7 +5,7 @@ use super::{preview::{self, fnv}, hook, popup, start, with};
 use crate::gfx::{Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::icons::Loader;
-use crate::sys::net::Link;
+use crate::sys::{net::Link, periph};
 use crate::util::*;
 use crate::widgets::{icon, Ic};
 use windows_sys::Win32::Foundation::*;
@@ -27,7 +27,7 @@ const TRAY_R: f32 = 20.0;
 const MEDIA_W: f32 = 268.0;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Kind { Start, App(usize), Sep, Media, Lang, Tray, Net, Vol, Batt, Clock }
+enum Kind { Start, App(usize), Sep, Media, Lang, Tray, Net, Vol, Batt, Periph(usize), Clock }
 
 #[derive(Clone)]
 struct AppItem { key: String, name: String, icon: IconSrc, wins: Vec<isize>, pinned: bool, active: bool, flash: bool, drop: bool }
@@ -294,7 +294,7 @@ pub fn spot(which: &str) -> Option<RECT> {
         let (x0, x1) = match which {
             "start" => xs(&|k| *k == Kind::Start).map(|(a, b)| (a - CELL / 2.0, b + CELL / 2.0))?,
             "apps" => xs(&|k| matches!(k, Kind::App(_))).map(|(a, b)| (a - CELL / 2.0, b + CELL / 2.0))?,
-            "status" => xs(&|k| matches!(k, Kind::Lang | Kind::Tray | Kind::Net | Kind::Vol | Kind::Batt)).map(|(a, b)| (a - 20.0, b + 20.0))?,
+            "status" => xs(&|k| matches!(k, Kind::Lang | Kind::Tray | Kind::Net | Kind::Vol | Kind::Batt | Kind::Periph(_))).map(|(a, b)| (a - 20.0, b + 20.0))?,
             "clock" => xs(&|k| *k == Kind::Clock).map(|(a, b)| (a - 40.0, b + 40.0))?,
             _ => (px, px + pw),
         };
@@ -410,6 +410,14 @@ fn media_card(ui: &mut Ui, m: &super::media::Now, x: f32, py: f32, w: f32, bg: R
     }
 }
 
+/// значок устройства для кольца заряда
+pub fn periph_icon(k: periph::Kind) -> Ic {
+    match k { periph::Kind::Keyboard => Ic::Keyboard, periph::Kind::Mouse => Ic::Mouse, periph::Kind::Headset => Ic::Headset, periph::Kind::Gamepad => Ic::Gamepad, periph::Kind::Other => Ic::Bluetooth }
+}
+
+/// мягкий красный для тёмного какао: красный светлой темы на нём не виден
+const LOW: Rgba = Rgba::rgb(246, 116, 110);
+
 fn title_case(s: &str) -> String {
     let mut c = s.chars();
     match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() }
@@ -442,6 +450,9 @@ impl View for Dock {
         kinds.push((Kind::Net, 36.0));
         kinds.push((Kind::Vol, 36.0));
         if batt.is_some() { kinds.push((Kind::Batt, 40.0)); }
+        // больше четырёх колец док бы раздули: остальные видны по щелчку
+        let rings = with(|s| periph::for_dock(&s.periph, 4));
+        for i in 0..rings.len() { kinds.push((Kind::Periph(i), if i + 1 == rings.len() { 44.0 } else { 40.0 })); }
         kinds.push((Kind::Clock, if with(|s| s.clock.0) { 104.0 } else { 92.0 }));
         // увеличение под курсором (как в macOS) считается по базовой раскладке, чтобы ряд не дрожал
         let base_total: f32 = kinds.iter().map(|k| k.1).sum::<f32>() + 16.0;
@@ -582,6 +593,19 @@ impl View for Dock {
                         host::later(move || popup::open(kind, sx, sy));
                     }
                 }
+                Kind::Periph(i) => {
+                    let d = &rings[*i];
+                    if hov { ui.c.rrect(ix - 1.0, cy - 20.0, 42.0, 40.0, 13.0, tray_bg); }
+                    let f = ui.anim(0xD0C2_0000 ^ fnv(&d.id), d.frac(), 0.18);
+                    let col = if d.low() { LOW } else { Rgba::rgb(255, 255, 255) };
+                    crate::widgets::charge_ring(ui.c, ix + 20.0, cy, 14.5, 1.6, f, periph_icon(d.kind), 16.5, col, d.plugged().then_some(if hov { tray_bg } else { dock_bg }));
+                    if hov { tip = Some((ix + 20.0, py, d.tip())); }
+                    if ui.clicked(ix, py, iw, PILL_H) {
+                        let (sx, sy) = anchor_screen(ui.hwnd, ix + 20.0, py);
+                        let id = d.id.clone();
+                        host::later(move || popup::open(popup::Kind::Periph(id), sx, sy));
+                    }
+                }
                 Kind::Clock => {
                     if hov { ui.c.rrect(ix + 2.0, py + PAD, iw - 2.0, PILL_H - PAD * 2.0, TRAY_R, tray_bg); }
                     let st = local_time();
@@ -634,6 +658,7 @@ impl View for Dock {
                 let b = super::refresh_windows();
                 let t = super::tray::any();
                 let c = with(|s| { let ch = s.has_tray != t; s.has_tray = t; ch });
+                periph::game(with(|s| s.fullscreen) || super::focus::playing());
                 a || b || c
             }
             2 => {
@@ -678,6 +703,8 @@ impl View for Dock {
             hook::MSG_ALTTAB => { let d = if wp == 2 { -1 } else { 1 }; host::later(move || super::switcher::step(d)); Some(0) }
             hook::MSG_ALTTAB_END => { let c = wp == 1; host::later(move || super::switcher::end(c)); Some(0) }
             super::media::MSG_MEDIA => { super::media::refresh(); host::later(move || host::redraw(hwnd)); Some(0) }
+            periph::MSG_PERIPH => { host::later(super::periph_news); Some(0) }
+            WM_DEVICECHANGE => { periph::plugged(); None }
             hook::MSG_RUN => { host::later(super::run::toggle); Some(0) }
             hook::MSG_OVERVIEW => { host::later(super::overview::toggle); Some(0) }
             hook::MSG_VOLUME => { host::later(move || super::osd::volume(wp)); Some(0) }
@@ -758,6 +785,35 @@ impl View for Dock {
             WM_ENDSESSION if wp == 0 => None, // выключение отменили: оболочка остаётся
             WM_ENDSESSION | WM_DESTROY => { super::appbar_remove(hwnd); None }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// картинки для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        use periph::{Level, Power};
+        let all = periph::sample();
+        let mut charging = all[1].clone();
+        charging.power = Power::Charging;
+        let mut wide = all.clone();
+        wide[0].power = Power::Charging;
+        wide[0].level = Level::Percent(15);
+        // над кольцом мыши: подсказка и подложка
+        for (dark, th) in [(false, "light"), (true, "dark")] {
+            host::set_dark(dark);
+            for (name, v, mouse) in [("0", vec![], None), ("1", vec![all[1].clone()], None), ("1c", vec![charging.clone()], None), ("4", all.clone(), None), ("4c", wide.clone(), Some(1))] {
+                super::super::fake(v);
+                let mut d = Dock { ld: Loader::new(std::ptr::null_mut()), shellhook: 0, taskbar_created: 0, theme_msg: 0, last_min: 99, pill: (0.0, 0.0, 0.0, 0.0), anchors: Vec::new(), launch: Vec::new(), hovered: None, press: None };
+                let path = format!("{dir}/dock{name}_{th}.png");
+                host::snapshot(&mut d, 860.0, WIN_H, 2.0, &path, true, None);
+                if let Some(at) = mouse.and_then(|i| d.anchors.iter().find(|a| a.0 == Kind::Periph(i)).map(|a| (a.1, a.2 + PILL_H / 2.0))) { host::snapshot(&mut d, 860.0, WIN_H, 2.0, &path, true, Some(at)); }
+            }
         }
     }
 }

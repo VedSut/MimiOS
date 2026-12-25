@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod net;
 pub mod power;
+pub mod periph;
 pub mod procs;
 pub mod startup;
 pub mod sysfont;

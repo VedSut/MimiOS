@@ -76,6 +76,7 @@ features = [
   "Win32_Networking_WinHttp",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_Properties",
+  "Win32_Devices_HumanInterfaceDevice",
 ]
 
 [dependencies.windows]

@@ -62,6 +62,8 @@ pub struct Shell {
     pub clock: (bool, bool),
     /// что сейчас играет
     pub media: Option<media::Now>,
+    /// заряд мыши, клавиатуры, наушников
+    pub periph: Vec<crate::sys::periph::Dev>,
 }
 
 thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
@@ -69,6 +71,17 @@ thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None
 /// доступ к состоянию оболочки (короткий: не вызывать отрисовку других окон изнутри)
 pub fn with<R>(f: impl FnOnce(&mut Shell) -> R) -> R {
     SHELL.with(|s| f(s.borrow_mut().as_mut().expect("shell")))
+}
+
+/// оболочка без окон: для картинок дока и всплывающих окон в тестах
+#[cfg(test)]
+pub fn fake(periph: Vec<crate::sys::periph::Dev>) {
+    let none = std::ptr::null_mut();
+    SHELL.with(|s| *s.borrow_mut() = Some(Shell {
+        apps: apps::builtins(), dock_pins: ["files", "settings", "store", "care"].map(|k| format!("mimi:{k}")).to_vec(), start_pins: Vec::new(), wins: Vec::new(), fg: 0, flash: Vec::new(), vol: Some((0.6, false)),
+        net: net::Status { link: net::Link::Wifi(3), name: "Дом".into() }, batt: Some((80, false)), lang: "RU".into(), engine: search::Engine::new(),
+        dock: none, start: none, popup: none, pet: none, fullscreen: false, has_tray: true, clock: (false, true), media: None, periph,
+    }));
 }
 
 pub fn try_with<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
@@ -236,6 +249,15 @@ pub fn refresh_windows() -> bool {
     })
 }
 
+/// пришли новые данные о заряде мыши, клавиатуры, наушников
+pub fn periph_news() {
+    let v = crate::sys::periph::devices();
+    let (dock, pop) = with(|s| { s.periph = v; (s.dock, s.popup) });
+    host::redraw(dock);
+    if host::visible(pop) { host::redraw(pop); }
+    for (t, b) in crate::sys::periph::take_notes() { notify::push(&t, &b, "", None); }
+}
+
 pub fn reload_apps() {
     let a = apps::catalog();
     with(|s| {
@@ -253,6 +275,7 @@ pub fn on_settings_changed() {
     start::reload_avatar();
     with(|s| s.clock = (flag("DockSeconds", false), flag("DockDate", true)));
     media::refresh();
+    crate::sys::periph::ask();
     dock::load_flags();
     dock::resize();
     hook::load_flags();
@@ -459,6 +482,7 @@ pub fn run() {
         has_tray: false,
         clock: (flag("DockSeconds", false), flag("DockDate", true)),
         media: None,
+        periph: Vec::new(),
     };
     SHELL.with(|s| *s.borrow_mut() = Some(sh));
     hide_taskbar();
@@ -485,6 +509,7 @@ pub fn run() {
     refresh_status();
     hook::install(dock);
     media::start(dock);
+    crate::sys::periph::start(dock as isize);
     // цвета заголовков и консоли: один раз для этой версии оформления
     if setting("WindowsLook").as_deref() != Some("3") { set_setting("WindowsLook", "3"); std::thread::spawn(|| { crate::look::windows_accent(); crate::look::tell_windows(); }); }
     std::thread::spawn(crate::sys::sysfont::sync);

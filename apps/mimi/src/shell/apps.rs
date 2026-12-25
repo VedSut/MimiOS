@@ -53,7 +53,7 @@ pub fn exe_key(p: &str) -> String { p.to_lowercase().replace('/', "\\") }
 
 fn sys32(n: &str) -> String { windir().join("System32").join(n).to_string_lossy().to_string() }
 
-fn builtins() -> Vec<App> {
+pub(super) fn builtins() -> Vec<App> {
     let mut v = Vec::new();
     for m in [MimiApp::Files, MimiApp::Settings, MimiApp::Monitor, MimiApp::Store, MimiApp::Terminal, MimiApp::Care] {
         let kw = match m {

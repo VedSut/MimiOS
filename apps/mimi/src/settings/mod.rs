@@ -552,7 +552,7 @@ impl Settings {
 
         // док и окна
         y = group_title(ui, x, y, "Док и окна");
-        group(ui, x, y, w, ROW * 4.0);
+        group(ui, x, y, w, ROW * 5.0);
         let sw = (w * 0.34).min(240.0);
         row_text(ui, x, y, w, ROW, "Размер дока", "Высота панели и значков", sw + 80.0);
         let was = ui.inp.active == 0x7D0C;
@@ -562,6 +562,7 @@ impl Settings {
         ui.c.text_right(F::Bold, 14.0, x + w - 20.0, y + 39.0, p.ink, &format!("{pct:.0}%"));
         for (i, (t, d, key)) in [
             ("Плеер в доке", "Что играет, пауза и следующая песня", "DockMedia"),
+            ("Заряд устройств в доке", "Кольца у часов: сколько осталось у мыши, клавиатуры и наушников", "DockPeriph"),
             ("Раскладки у края экрана", "Поднесите окно к краю, и Mimi предложит, куда его поставить", "SnapLayouts"),
             ("Прятать док под развёрнутым окном", "Окно занимает весь экран, а док выезжает у нижнего края", "DockHide"),
         ].iter().enumerate() {
@@ -575,7 +576,7 @@ impl Settings {
                 broadcast_settings();
             }
         }
-        y += ROW * 4.0 + 28.0;
+        y += ROW * 5.0 + 28.0;
         y = self.font_group(ui, x, y, w);
         y = self.rotate_group(ui, x, y, w);
         self.persona_group(ui, x, y, w)

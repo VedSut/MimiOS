@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Debug)]
-pub enum Kind { AppMenu { key: String, wins: Vec<isize>, pinned: bool }, Tray, Net, Vol, Power, Calendar, Quick, Timer }
+pub enum Kind { AppMenu { key: String, wins: Vec<isize>, pinned: bool }, Tray, Net, Vol, Power, Calendar, Quick, Timer, Periph(String) }
 
 pub struct Popup {
     kind: Kind,
@@ -56,6 +56,7 @@ fn size(k: &Kind, n: usize) -> (f32, f32) {
         Kind::Calendar => (330.0, 420.0 + if n == 0 { 0.0 } else { 52.0 + n as f32 * 62.0 }),
         Kind::Quick => (384.0, 16.0 + 74.0 * 2.0 + 8.0 + 14.0 + 44.0 + if n & 1 != 0 { 44.0 } else { 0.0 } + 10.0 + 56.0 + 10.0 + 44.0),
         Kind::Timer => (360.0, 196.0 + n as f32 * 52.0),
+        Kind::Periph(_) => (336.0, 180.0 + if n > 1 { 15.0 + (n.min(8) - 1) as f32 * 50.0 } else { 0.0 }),
     }
 }
 
@@ -65,6 +66,8 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
     if host::visible(h) {
         let same = host::with_view(h, |v| {
             let p = unsafe { &*(v as *mut dyn View as *mut Popup) };
+            // щелчок по соседнему кольцу показывает другое устройство, а не закрывает окно
+            if let (Kind::Periph(a), Kind::Periph(b)) = (&p.kind, &kind) { return a == b; }
             std::mem::discriminant(&p.kind) == std::mem::discriminant(&kind)
         }).unwrap_or(false);
         host::hide(h);
@@ -113,6 +116,7 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
                 n = if crate::sys::quick::brightness().is_some() { 1 } else { 0 };
             }
             Kind::Timer => { p.timer_text.set(""); n = super::remind::list().len(); }
+            Kind::Periph(_) => { n = with(|s| s.periph.len()); crate::sys::periph::ask(); }
             Kind::AppMenu { wins, .. } => { p.titles = wins.iter().map(|&w| super::wins::title(w)).collect(); }
             Kind::Power => {}
         }
@@ -499,6 +503,49 @@ impl Popup {
         ui.animate();
     }
 
+    /// заряд мыши, клавиатуры, наушников: выбранное крупно, остальные строками ниже
+    fn periph(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, id: &str) {
+        let p = ui.p;
+        let list = with(|s| s.periph.clone());
+        let Some(d) = list.iter().find(|d| d.id == id) else {
+            ui.c.text(F::Extra, 15.0, x + 20.0, y + 36.0, p.ink, "Устройство отключилось");
+            ui.c.text(F::Medium, 13.0, x + 20.0, y + 58.0, p.muted, "Когда вернётся, заряд снова появится в доке.");
+            return;
+        };
+        let tint = |d: &crate::sys::periph::Dev| if d.low() { p.danger } else { p.ink };
+        let f = ui.anim(0x9E21, d.frac(), 0.09);
+        charge_ring(ui.c, x + 58.0, y + 60.0, 36.0, 3.0, f, super::dock::periph_icon(d.kind), 34.0, tint(d), d.plugged().then_some(p.glass.a(255)));
+        let tx = x + 112.0;
+        ui.c.text_fit(F::Bold, 14.0, tx, y + 36.0, x + w - 16.0 - tx, p.muted, &d.name);
+        let t = d.level_text();
+        let big = if ui.c.text_width(F::Extra, 34.0, &t) < x + w - 16.0 - tx { 34.0 } else { 26.0 };
+        ui.c.text_fit(F::Extra, big, tx - 1.0, y + 72.0, x + w - 16.0 - tx, tint(d), &t);
+        ui.c.text(F::Medium, 12.0, tx, y + 92.0, p.faint.mix(p.muted, 0.6), &d.when_text(super::remind::now_unix()));
+        let (a, b) = d.left_text();
+        ui.c.rrect(x + 12.0, y + 116.0, w - 24.0, 52.0, 14.0, p.chip);
+        icon(ui.c, if d.plugged() { Ic::Bolt } else { Ic::Clock }, x + 26.0, y + 132.0, 20.0, p.accent);
+        if b.is_empty() { ui.c.text_fit(F::Bold, 14.0, x + 58.0, y + 147.0, w - 84.0, p.ink, &a); } else {
+            ui.c.text_fit(F::Bold, 14.0, x + 58.0, y + 138.0, w - 84.0, p.ink, &a);
+            ui.c.text_fit(F::Medium, 12.0, x + 58.0, y + 156.0, w - 84.0, p.muted, &b);
+        }
+        let mut cy = y + 180.0;
+        // устройство могло добавиться, пока окно открыто: лишняя строка не помещается
+        if list.len() < 2 || cy + 60.0 > y + h { return; }
+        ui.c.rect(x + 16.0, cy, w - 32.0, 1.0, p.line);
+        cy += 7.0;
+        for o in list.iter().filter(|o| o.id != id) {
+            if cy + 48.0 > y + h { break; }
+            if ui.hover(x + 8.0, cy, w - 16.0, 48.0) { ui.c.rrect(x + 8.0, cy, w - 16.0, 48.0, 12.0, p.hover); ui.cursor(Cursor::Hand); }
+            charge_ring(ui.c, x + 34.0, cy + 24.0, 14.5, 1.8, o.frac(), super::dock::periph_icon(o.kind), 16.0, tint(o), o.plugged().then_some(p.glass.a(255)));
+            let lt = o.level_text();
+            let lw = ui.c.text_width(F::Extra, 14.0, &lt);
+            ui.c.text_fit(F::Semi, 14.0, x + 62.0, cy + 29.0, w - 62.0 - 34.0 - lw, p.ink, &o.name);
+            ui.c.text_right(F::Extra, 14.0, x + w - 22.0, cy + 29.0, tint(o), &lt);
+            if ui.clicked(x + 8.0, cy, w - 16.0, 48.0) { self.kind = Kind::Periph(o.id.clone()); ui.animate(); }
+            cy += 50.0;
+        }
+    }
+
     fn power(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let p = ui.p;
         let (pc, ch) = crate::sys::power::battery().unwrap_or((0, false));
@@ -527,6 +574,7 @@ impl View for Popup {
             Kind::Power => self.power(ui, x, y, w),
             Kind::Quick => self.quick(ui, x, y, w, h),
             Kind::Timer => self.timer(ui, x, y, w),
+            Kind::Periph(id) => self.periph(ui, x, y, w, h, &id),
         }
         if ui.key(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE) { host::later(close); }
         if ui.inp.pressed && !ui.inside(x, y, w, h) { host::later(close); }
@@ -553,6 +601,35 @@ impl View for Popup {
                 let h = with(|s| s.popup);
                 if host::with_view(h, |v| unsafe { &*(v as *mut dyn View as *mut Popup) }.shown_at == at).unwrap_or(false) { close(); }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// картинки для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        use crate::sys::periph::{self, Level, Power};
+        let all = periph::sample();
+        let mut one = all[1].clone();
+        one.left = None;
+        let mut charging = all[2].clone();
+        charging.power = Power::Charging;
+        let mut asleep = all[0].clone();
+        (asleep.level, asleep.asleep, asleep.at) = (Level::About(55), true, asleep.at - 1500);
+        for (dark, th) in [(false, "light"), (true, "dark")] {
+            host::set_dark(dark);
+            for (name, v, id) in [("1", vec![one.clone()], "m"), ("1c", vec![charging.clone()], "h"), ("1s", vec![asleep.clone()], "k"), ("4", all.clone(), "k"), ("4low", all.clone(), "h"), ("4pad", all.clone(), "g"), ("gone", vec![], "g")] {
+                let kind = Kind::Periph(id.into());
+                let (w, h) = size(&kind, v.len());
+                super::super::fake(v);
+                let mut p = Popup { kind, tray: Vec::new(), tray_img: Vec::new(), wifi: Vec::new(), has_wifi: false, devices: Vec::new(), pw: TextEdit::default(), pw_for: None, msg: String::new(), cal: (2026, 12), shown_at: 0.0, vol: 0.5, muted: false, titles: Vec::new(), schemes: Vec::new(), bright: 0.5, timer_text: TextEdit::default() };
+                host::snapshot(&mut p, w + PAD * 2.0, h + PAD * 2.0, 2.0, &format!("{dir}/charge{name}_{th}.png"), true, None);
+            }
         }
     }
 }
