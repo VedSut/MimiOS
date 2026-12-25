@@ -141,8 +141,25 @@ pub fn changed(since: u64) -> Vec<String> {
 
 // ------------------------------------------------------------------ снять
 
-/// снять систему сейчас. gap — не повторять, если такой же свежий снимок (в минутах) уже есть
+/// Снять систему сейчас. gap — не повторять, если такой же свежий снимок (в минутах) уже есть.
+/// Windows иногда отвечает «готово», а копия через миг пропадает из-за её же сбоя, поэтому снимок проверяем и при пропаже делаем заново
 fn make(name: &str, gap: u32) -> Result<(), String> {
+    for _ in 0..2 {
+        let start = now();
+        shoot(name, gap)?;
+        // со свежим снимком Windows нового не делает: годится и он
+        let from = start.saturating_sub((gap as u64 * 60 + 5) * 10_000_000);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for _ in 0..6 {
+            if list().iter().any(|p| p.at >= from) { return Ok(()); }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        log("undo: the snapshot is gone, once more");
+    }
+    Err("Windows не сохранила снимок. Попробуй ещё раз чуть позже".into())
+}
+
+fn shoot(name: &str, gap: u32) -> Result<(), String> {
     if !is_admin() { return Err("Нужны права администратора".into()); }
     let e = |e: windows::core::Error| format!("Windows не сделала снимок: {}", e.message());
     let w = Wmi::open(r"root\default").map_err(e)?;
