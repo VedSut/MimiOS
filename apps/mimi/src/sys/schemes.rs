@@ -162,7 +162,7 @@ pub fn ensure() {
     if !has(&ECO) && [BALANCED, HIGH, PERF].iter().any(|f| copy(f, &ECO, "MimiOS Экономия")) {
         for bat in [false, true] {
             let pick = |ac: u32, dc: u32| if bat { dc } else { ac };
-            for (sub, k, v) in [(CPU, CPU_MAX, pick(100, 85)), (CPU, CPU_MIN, 5), (CPU, CPU_BOOST, 0), (CPU, CPU_EPP, pick(75, 90)), (CPU, CPU_COOL, pick(1, 0)), (PCI, PCI_ASPM, pick(1, 2)), (USB, USB_SLEEP, 1), (WIFI, WIFI_MODE, pick(0, 2)), (DISK, DISK_IDLE, 600)] { put(&ECO, &sub, &k, bat, v); }
+            for (sub, k, v) in [(CPU, CPU_MAX, pick(80, 70)), (CPU, CPU_MIN, 5), (CPU, CPU_BOOST, 0), (CPU, CPU_EPP, pick(90, 100)), (CPU, CPU_COOL, pick(1, 0)), (PCI, PCI_ASPM, 2), (USB, USB_SLEEP, 1), (WIFI, WIFI_MODE, pick(0, 2)), (DISK, DISK_IDLE, 600)] { put(&ECO, &sub, &k, bat, v); }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Заряд беспроводных мышей, клавиатур, наушников и геймпадов: опрос в фоне, на сколько ещё хватит, предупреждения.
 //!
-//! Спрашиваем раз в три минуты, после подключения чего-нибудь и по щелчку в доке. В игре не спрашиваем вовсе.
+//! Спрашиваем раз в три минуты, после подключения чего-нибудь и по щелчку в доке.
+//! Пока игра на переднем плане — раз в пятнадцать минут: чтобы не мешать, но успеть предупредить о разрядке.
 //! Сами вопросы — в `scan`, разбор ответов — в `proto`.
 
 pub mod proto;
@@ -19,6 +20,8 @@ pub const MSG_PERIPH: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP 
 pub const LOW: u8 = 20;
 const VERY_LOW: u8 = 10;
 const EVERY: u64 = 180;
+/// пока человек играет
+const GAME: u64 = 15 * 60;
 /// кто-то спал, а за компьютером снова работают: мышь или клавиатура уже проснулась
 const SOON: u64 = 45;
 /// ответы реже этого — не подряд: устройство спало или было выключено
@@ -256,7 +259,7 @@ pub fn take_notes() -> Vec<(String, String)> { shared().as_mut().map(|s| std::me
 pub fn ask() { tell(|s| s.now = true); }
 /// к компьютеру что-то подключили или отключили
 pub fn plugged() { tell(|s| s.changed = Some(Instant::now())); }
-/// в игре устройства не трогаем
+/// игра на переднем плане: спрашиваем реже. Свёрнутая игра не считается
 pub fn game(on: bool) { if shared().as_ref().map(|s| s.game).unwrap_or(false) != on { tell(|s| s.game = on); } }
 
 /// секунды работы компьютера, без времени сна
@@ -302,22 +305,27 @@ pub fn start(dock: isize) {
     });
 }
 
+/// когда спросить снова; None — ждать, пока не позовут. t0 — прошлый опрос
+fn due(t0: Instant, every: Option<u64>, s: &Shared) -> Option<Instant> {
+    // человек сам хочет знать: и в игре тоже
+    if s.now { return Some(t0); }
+    if s.game { return every.map(|e| t0 + Duration::from_secs(e.max(GAME))); }
+    let next = every.map(|e| t0 + Duration::from_secs(e));
+    // устройство появляется десятком узлов: дождаться, пока улягутся, и не чаще раза в десять секунд
+    let Some(c) = s.changed else { return next };
+    let at = (c + Duration::from_millis(2500)).max(t0 + Duration::from_secs(10));
+    Some(next.map_or(at, |n| n.min(at)))
+}
+
 /// ждать повода спросить снова; true — менялся состав устройств. Спрашивать некого — ждём, пока что-нибудь подключат
 fn wait(every: Option<u64>, was_game: &mut bool) -> bool {
     let t0 = Instant::now();
     let mut g = shared();
     loop {
         let s = g.get_or_insert_with(Default::default);
-        let mut next = every.map(|e| t0 + Duration::from_secs(e));
-        if s.game { *was_game = true; next = None; } else {
-            if s.now { s.now = false; return s.changed.take().is_some(); }
-            // устройство появляется десятком узлов: дождаться, пока улягутся, и не чаще раза в десять секунд
-            if let Some(c) = s.changed {
-                let at = (c + Duration::from_millis(2500)).max(t0 + Duration::from_secs(10));
-                next = Some(next.map_or(at, |n| n.min(at)));
-            }
-            if next.is_some_and(|n| n <= Instant::now()) { return s.changed.take().is_some(); }
-        }
+        if s.game { *was_game = true; }
+        let next = due(t0, every, s);
+        if next.is_some_and(|n| n <= Instant::now()) { s.now = false; return s.changed.take().is_some(); }
         let left = next.map(|n| n.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(3600));
         g = WAKE.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
     }
@@ -461,6 +469,28 @@ mod tests {
             assert_eq!(m.tracks["a"].t, want);
             assert_eq!(m.tracks["a"].d, if game { 10 } else { 0 });
         }
+    }
+
+    #[test]
+    fn game_slows_but_a_click_works() {
+        let t0 = Instant::now();
+        let sec = |n: Option<Instant>| n.map(|n| (n - t0).as_secs());
+        let mut s = Shared::default();
+        assert_eq!(sec(due(t0, Some(EVERY), &s)), Some(EVERY));
+        assert_eq!(sec(due(t0, None, &s)), None);
+        s.game = true;
+        assert_eq!(sec(due(t0, Some(EVERY), &s)), Some(GAME));
+        assert_eq!(sec(due(t0, Some(SOON), &s)), Some(GAME));
+        assert_eq!(sec(due(t0, None, &s)), None);
+        // подключённое посреди игры подождёт, щелчок — нет
+        s.changed = Some(t0);
+        assert_eq!(sec(due(t0, Some(EVERY), &s)), Some(GAME));
+        s.now = true;
+        assert_eq!(sec(due(t0, Some(EVERY), &s)), Some(0));
+        // игру свернули
+        s.now = false;
+        s.game = false;
+        assert_eq!(sec(due(t0, Some(EVERY), &s)), Some(10));
     }
 
     #[test]

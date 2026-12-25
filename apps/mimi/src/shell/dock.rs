@@ -658,7 +658,7 @@ impl View for Dock {
                 let b = super::refresh_windows();
                 let t = super::tray::any();
                 let c = with(|s| { let ch = s.has_tray != t; s.has_tray = t; ch });
-                periph::game(with(|s| s.fullscreen) || super::focus::playing());
+                periph::game(with(|s| s.fullscreen) || super::focus::in_front());
                 a || b || c
             }
             2 => {

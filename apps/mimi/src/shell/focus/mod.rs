@@ -30,8 +30,8 @@ const SPARES: &str = "FocusSpare";
 #[derive(Clone, Default)]
 pub struct View { pub level: Level, pub playing: bool, pub names: Vec<String>, pub closed: usize, pub muted: usize }
 
-struct Shared { front: (u32, bool), once: Option<Level>, playing: bool, game: Option<String>, counts: (usize, usize), say: Vec<(String, String, String)>, events: VecDeque<(bool, u64)> }
-static SHARED: Mutex<Shared> = Mutex::new(Shared { front: (0, false), once: None, playing: false, game: None, counts: (0, 0), say: Vec::new(), events: VecDeque::new() });
+struct Shared { front: (u32, bool), once: Option<Level>, playing: bool, /** игра сейчас на переднем плане */ ahead: bool, game: Option<String>, counts: (usize, usize), say: Vec<(String, String, String)>, events: VecDeque<(bool, u64)> }
+static SHARED: Mutex<Shared> = Mutex::new(Shared { front: (0, false), once: None, playing: false, ahead: false, game: None, counts: (0, 0), say: Vec::new(), events: VecDeque::new() });
 static BRING: AtomicBool = AtomicBool::new(false);
 static WORKER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 
@@ -69,6 +69,8 @@ pub fn view() -> View {
 
 /// идёт игра, в том числе свёрнутая: оболочку сейчас лучше не перезапускать
 pub fn playing() -> bool { shared().playing }
+/// человек сейчас в самой игре, а не свернул её
+pub fn in_front() -> bool { shared().ahead }
 
 /// включить или выключить на эту игру (из игровой панели); после неё снова действует настройка
 pub fn set_once(l: Level) { shared().once = Some(l); wake(); }
@@ -137,6 +139,7 @@ fn work() {
         let dirs = if hard { vec![String::new()] } else { near(set.rules.iter().map(|r| r.exe.as_str()).chain(w.saved.iter().map(|s| s.exe.as_str()))) };
         let Some(mut snap) = w.eyes.look(dirs, windows) else { continue };
         if hard && windows { snap.gui = gui(); }
+        if w.plan.playing().is_some() { snap.shown = Some(shown()); }
         snap.front = pid;
         snap.game = front.2.clone();
         // щелчок мог прийти уже после снимка, а окон в нём нет
@@ -144,8 +147,10 @@ fn work() {
         let a = w.plan.step(born.elapsed().as_secs_f64(), &snap, &set);
         w.act(a, &snap);
         let (p, c) = (w.plan.playing().map(String::from), w.plan.counts(&snap));
+        let ahead = snap.procs.iter().any(|q| q.id.0 == pid && w.plan.is_game(&q.id));
         let mut s = shared();
         s.playing = p.is_some();
+        s.ahead = ahead;
         s.game = p;
         s.counts = c;
     }
@@ -411,6 +416,16 @@ fn gui() -> Vec<u32> {
 
 /// окно ждёт ответа в своём окошке или не отвечает: просить его закрыться нельзя
 fn stuck(h: HWND) -> bool { unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h) == 0 || IsHungAppWindow(h) != 0 } }
+
+/// у кого есть окно, которое человек видит или может развернуть; на другом рабочем столе — тоже.
+/// Чем меньше условий, тем лучше: игру с необычным окном нельзя счесть закрытой
+fn shown() -> Vec<u32> {
+    let real = |h: HWND| unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        IsWindowVisible(h) != 0 && (IsIconic(h) != 0 || (GetWindowRect(h, &mut r) != 0 && r.right - r.left > 1 && r.bottom - r.top > 1))
+    };
+    all_windows().into_iter().filter(|w| real(w.0)).map(|w| w.1).collect()
+}
 
 fn wins() -> Vec<Win> {
     let mut v = Vec::new();

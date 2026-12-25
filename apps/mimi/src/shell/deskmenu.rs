@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     None, Refresh, Paste, PasteLink, Snip, Quick, Timer, Pet, NextWall, Look, Display, Windows,
-    Icons(i32), AutoArrange, Grid, ShowIcons, Sort(u32), NewFolder, NewText,
+    NewDesk, Icons(i32), AutoArrange, Grid, ShowIcons, Sort(u32), NewFolder, NewText,
     Open, OpenWith, Cut, Copy, Rename, Delete, Link, Props, VirusTotal, Room, Wallpaper, EmptyBin,
 }
 
@@ -190,6 +190,7 @@ fn background(desk: &Desk) -> (Vec<Tool>, Vec<Item>, String) {
         Item::sub("Вид", Ic::Grid, view),
         Item::sub("Сортировка", Ic::Sort, by),
         Item::sub("Создать", Ic::Plus, new),
+        Item::new("Новый рабочий стол", Some(Ic::Apps), Act::NewDesk).hint("Win+Tab"),
         Item::new("Следующие обои", Some(Ic::Image), Act::NextWall).off(walls < 2).sep(),
         Item::new("Оформление", Some(Ic::Palette), Act::Look),
         Item::new("Экран", Some(Ic::Display), Act::Display),
@@ -278,6 +279,7 @@ fn run(act: Act, index: i32, files: Vec<String>, at: (i32, i32)) {
                     crate::files::native::track(h, &cm, at.0, at.1, false, false);
                 }
             }
+            Act::NewDesk => super::overview::new_desk(),
             Act::Icons(px) => { if let Some(d) = desk() { d.set_icon_size(px); } }
             Act::AutoArrange => { if let Some(d) = desk() { let on = d.flag(FWF_AUTOARRANGE); d.set_flag(FWF_AUTOARRANGE, !on); } }
             Act::Grid => { if let Some(d) = desk() { let on = d.flag(FWF_SNAPTOGRID); d.set_flag(FWF_SNAPTOGRID, !on); } }

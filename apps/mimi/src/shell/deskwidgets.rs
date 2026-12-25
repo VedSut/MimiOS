@@ -91,7 +91,17 @@ fn place(h: HWND) {
     let (wa, _) = work_area();
     let hh = host::with_view(h, |v| unsafe { &*(v as *mut dyn View as *mut Widgets) }.height).unwrap_or(400.0);
     let (w, hpx) = (((W + PAD * 2.0) * s) as i32, ((hh + PAD * 2.0) * s) as i32);
-    host::place(h, wa.2 - w - (8.0 * s) as i32, wa.1 + (8.0 * s) as i32, w, hpx);
+    let to = spot(wa, s, w, hpx);
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(h, &mut r); }
+    if (r.left, r.top, r.right, r.bottom) != to { host::place(h, to.0, to.1, to.2 - to.0, to.3 - to.1); }
+}
+
+/// правый верхний угол рабочей области; на низком экране колонка обрезается снизу, но не уезжает
+fn spot(wa: (i32, i32, i32, i32), s: f32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let m = (8.0 * s) as i32;
+    let (x, y) = ((wa.2 - w - m).max(wa.0), wa.1 + m);
+    (x, y, x + w, y + h)
 }
 
 const MSG_REFETCH: u32 = WM_APP + 60;
@@ -319,6 +329,8 @@ impl View for Widgets {
 
     fn timer(&mut self, hwnd: HWND, id: usize) -> bool {
         if id == 3 {
+            // сменили разрешение, масштаб или основной монитор: Windows сообщает об этом раньше, чем считает новую рабочую область
+            host::later(move || place(hwnd));
             // Win+D поднимает рабочий стол над всеми окнами: тогда встаём над ним, а с первым же
             // другим окном на переднем плане снова уходим вниз
             let fg = unsafe { GetForegroundWindow() };
@@ -343,6 +355,7 @@ impl View for Widgets {
 
     fn message(&mut self, _hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if msg == MSG_REFETCH { host::later(move || fetch(_hwnd)); return Some(0); }
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) { host::later(move || place(_hwnd)); return None; }
         // всегда под окнами: при щелчке система поднимает окно — опускаем обратно
         if msg == WM_WINDOWPOSCHANGING {
             let wp = unsafe { &mut *(lp as *mut WINDOWPOS) };

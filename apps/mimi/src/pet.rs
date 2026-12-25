@@ -1532,8 +1532,14 @@ impl View for Pet {
 
     fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE {
+            let moved = msg != WM_SETTINGCHANGE;
             host::later(move || {
-                host::with_view(hwnd, |v| { let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) }; p.rescale(); });
+                host::with_view(hwnd, |v| {
+                    let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
+                    p.rescale();
+                    // экран стал уже: не остаться за его краем
+                    if moved { let (lo, hi) = p.bounds(); p.x = p.x.clamp(lo, hi); }
+                });
                 place(hwnd);
             });
         }

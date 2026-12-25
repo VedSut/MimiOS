@@ -48,6 +48,18 @@ fn task_like(h: HWND, own_pid: u32) -> bool {
     }
 }
 
+/// окна, спрятанные на других рабочих столах
+pub fn elsewhere() -> Vec<isize> {
+    let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    let mut hs: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<HWND>)).push(h); 1 }
+    unsafe { EnumWindows(Some(cb), &mut hs as *mut Vec<HWND> as LPARAM); }
+    hs.into_iter().filter(|&h| on_other_desk(h, own)).map(|h| h as isize).collect()
+}
+
+/// окно ушло на другой рабочий стол
+pub fn away(h: isize) -> bool { cloaked(h as HWND) & 2 != 0 }
+
 pub fn list() -> Vec<Win> {
     let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
     let mut hs: Vec<HWND> = Vec::new();

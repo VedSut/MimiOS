@@ -1,4 +1,5 @@
 //! Win+Tab: все окна разлетаются по экрану живыми картинками. Печатаете — остаются подходящие.
+//! Снизу — рабочие столы: щелчок переходит, «+» создаёт, окно на стол можно перетащить.
 //!
 //! Два окна, как у Alt+Tab: слоистый фон с подписями и над ним обычное окно с картинками DWM,
 //! обрезанное по их прямоугольникам и прозрачное для мыши.
@@ -7,6 +8,7 @@ use super::wins;
 use crate::art::{self, Pose};
 use crate::gfx::{Img, Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
+use crate::sys::vdesk::{self, Desks, Do};
 use crate::util::*;
 use crate::widgets::{icon, Ic};
 use std::cell::Cell;
@@ -23,6 +25,12 @@ type R4 = (f32, f32, f32, f32);
 const HEAD: f32 = 40.0;
 const GAP: f32 = 30.0;
 const FLY: f32 = 0.30;
+/// полоса рабочих столов
+const DESK_W: f32 = 176.0;
+const DESK_H: f32 = 84.0;
+const DESK_GAP: f32 = 12.0;
+const PLUS_W: f32 = 84.0;
+const DESK_BOTTOM: f32 = 36.0;
 
 struct Item { win: isize, title: String, app: String, icon: Option<Rc<Img>>, mimi: Option<super::apps::MimiApp>, th: isize, min: bool, real: R4, from: R4, to: R4, cur: R4, on: bool }
 
@@ -44,6 +52,10 @@ pub struct Overview {
     sig: String,
     busy: bool,
     hand: bool,
+    desks: Desks,
+    /// нажатое окно и то, которое уже тащат
+    press: Option<usize>,
+    drag: Option<usize>,
 }
 
 thread_local! {
@@ -89,7 +101,7 @@ unsafe extern "system" fn holder_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 pub fn create() {
     let mut sp = Spec::layered("MimiOverview");
     sp.noactivate = false;
-    let h = host::create(sp, Box::new(Overview { items: Vec::new(), sel: 0, holder: std::ptr::null_mut(), phase: Phase::Off, at: 0.0, flying: false, q: String::new(), go: None, last_m: (-1.0, -1.0), sig: String::new(), busy: false, hand: false }));
+    let h = host::create(sp, Box::new(Overview { items: Vec::new(), sel: 0, holder: std::ptr::null_mut(), phase: Phase::Off, at: 0.0, flying: false, q: String::new(), go: None, last_m: (-1.0, -1.0), sig: String::new(), busy: false, hand: false, desks: Desks::default(), press: None, drag: None }));
     WND.with(|c| c.set(h));
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -193,29 +205,16 @@ fn open() {
     prepare(w as u32, hh as u32);
     unsafe { SetWindowPos(h, HWND_TOPMOST, m.left, m.top, w, hh, SWP_NOACTIVATE | SWP_NOREDRAW); }
     let s = host::dpi_scale(h);
-    let mut list = wins::list();
-    // картинки, созданные позже, лежат выше: верхнее окно регистрируем последним
-    let n = list.len();
     let holder = with_o(|o| o.holder).unwrap_or(std::ptr::null_mut());
     unsafe { SetWindowPos(holder, HWND_TOPMOST, m.left, m.top, w, hh, SWP_NOACTIVATE); }
-    let mut items: Vec<Item> = Vec::new();
-    for w in list.drain(..).rev() {
-        let mut th = 0isize;
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            if DwmGetWindowAttribute(w.hwnd as HWND, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as _, 16) != 0 { GetWindowRect(w.hwnd as HWND, &mut r); }
-            if !w.minimized && DwmRegisterThumbnail(holder, w.hwnd as HWND, &mut th) != 0 { th = 0; }
-        }
-        let real = if w.minimized { ((m.right - m.left) as f32 / s / 2.0 - 180.0, (m.bottom - m.top) as f32 / s, 360.0, 230.0) }
-                   else { ((r.left - m.left) as f32 / s, (r.top - m.top) as f32 / s, ((r.right - r.left) as f32 / s).max(60.0), ((r.bottom - r.top) as f32 / s).max(40.0)) };
-        let app = std::path::Path::new(&w.exe).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        items.push(Item { win: w.hwnd, title: w.title.clone(), app, icon: wins::icon_now(w.hwnd), mimi: super::apps::MimiApp::from_class(&w.class), th, min: w.minimized, real, from: real, to: real, cur: real, on: true });
-    }
-    items.reverse();
-    wins::ask_icons(items.iter().map(|i| i.win).collect(), h);
+    let items = collect(holder, m, s);
+    let desks = vdesk::fresh();
+    ask_icons(&items, &desks);
     with_o(|o| {
+        o.sel = if items.len() > 1 { 1 } else { 0 };
         o.items = items;
-        o.sel = if n > 1 { 1 } else { 0 };
+        o.desks = desks;
+        (o.press, o.drag) = (None, None);
         o.phase = Phase::Open;
         o.at = host::now();
         o.flying = !host::reduced_motion();
@@ -231,6 +230,68 @@ fn open() {
     unsafe { SetWindowPos(holder, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
     host::set_timer(h, 1, 300);
 }
+
+fn ask_icons(items: &[Item], desks: &Desks) {
+    wins::ask_icons(items.iter().map(|i| i.win).chain(desks.all.iter().flat_map(|d| d.wins.iter().copied())).collect(), wnd());
+}
+
+/// окна текущего стола с живыми картинками; m — экран, на котором открыт обзор
+fn collect(holder: HWND, m: RECT, s: f32) -> Vec<Item> {
+    let mut list = wins::list();
+    // картинки, созданные позже, лежат выше: верхнее окно регистрируем последним
+    let mut items: Vec<Item> = Vec::new();
+    for w in list.drain(..).rev() {
+        let mut th = 0isize;
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            if DwmGetWindowAttribute(w.hwnd as HWND, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as _, 16) != 0 { GetWindowRect(w.hwnd as HWND, &mut r); }
+            if !w.minimized && DwmRegisterThumbnail(holder, w.hwnd as HWND, &mut th) != 0 { th = 0; }
+        }
+        let real = if w.minimized { ((m.right - m.left) as f32 / s / 2.0 - 180.0, (m.bottom - m.top) as f32 / s, 360.0, 230.0) }
+                   else { ((r.left - m.left) as f32 / s, (r.top - m.top) as f32 / s, ((r.right - r.left) as f32 / s).max(60.0), ((r.bottom - r.top) as f32 / s).max(40.0)) };
+        let app = std::path::Path::new(&w.exe).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        items.push(Item { win: w.hwnd, title: w.title.clone(), app, icon: wins::icon_now(w.hwnd), mimi: super::apps::MimiApp::from_class(&w.class), th, min: w.minimized, real, from: real, to: real, cur: real, on: true });
+    }
+    items.reverse();
+    items
+}
+
+/// столы или окна на них изменились, пока обзор открыт
+fn reload() {
+    let h = wnd();
+    let s = host::dpi_scale(h);
+    let mut m: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(h, &mut m); }
+    let Some(holder) = with_o(|o| {
+        for it in &mut o.items { if it.th != 0 { unsafe { DwmUnregisterThumbnail(it.th); } it.th = 0; } }
+        o.holder
+    }) else { return };
+    let items = collect(holder, m, s);
+    let desks = vdesk::known();
+    ask_icons(&items, &desks);
+    with_o(|o| {
+        o.items = items;
+        o.desks = desks;
+        (o.press, o.drag) = (None, None);
+        o.sel = o.sel.min(o.items.len().saturating_sub(1));
+        o.layout((m.right - m.left) as f32 / s, (m.bottom - m.top) as f32 / s);
+        // новые места сразу, без полёта
+        for it in &mut o.items { it.cur = it.to; it.from = it.to; }
+        o.sig.clear();
+        o.thumbs(s);
+    });
+    host::redraw(h);
+}
+
+/// Перейти на стол. Сначала прячем обзор: пока он на переднем плане, Windows отдала бы фокус окну старого стола и вернулась бы к нему
+fn go_desk(id: vdesk::Id) {
+    hide();
+    unsafe { SetForegroundWindow(FindWindowW(wide("Progman").as_ptr(), std::ptr::null())); }
+    vdesk::ask(Do::Go(id), wnd());
+}
+
+/// создать стол и сразу перейти на него: пункт меню рабочего стола
+pub fn new_desk() { vdesk::ask(Do::New { go: true, win: None }, wnd()); }
 
 fn hide() {
     let h = wnd();
@@ -258,7 +319,8 @@ impl Overview {
         }
         let ids: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].on).collect();
         if ids.is_empty() { return; }
-        let (x0, y0, aw, ah) = (70.0, 128.0, w - 140.0, h - 128.0 - 64.0);
+        let foot = if self.desks.all.is_empty() { 64.0 } else { DESK_H + DESK_BOTTOM + 28.0 };
+        let (x0, y0, aw, ah) = (70.0, 128.0, w - 140.0, h - 128.0 - foot);
         let size = |i: usize| { let r = self.items[i].real; if self.items[i].min { (360.0, 230.0) } else { (r.2, r.3) } };
         let mut best = (0.0f32, 1usize);
         for rows in 1..=ids.len() {
@@ -328,6 +390,72 @@ impl Overview {
         }
     }
 
+    /// места столов на полосе; последнее — «+», если есть куда добавлять
+    fn strip(&self, w: f32, h: f32) -> Vec<R4> {
+        let n = self.desks.all.len();
+        if n == 0 { return Vec::new(); }
+        let plus = if n < vdesk::MAX { PLUS_W + DESK_GAP } else { 0.0 };
+        let dw = ((w - 80.0 - plus + DESK_GAP) / n as f32 - DESK_GAP).min(DESK_W);
+        let y = h - DESK_BOTTOM - DESK_H;
+        let mut x = (w - (n as f32 * (dw + DESK_GAP) - DESK_GAP + plus)) / 2.0;
+        let mut v = Vec::new();
+        for _ in 0..n { v.push((x, y, dw, DESK_H)); x += dw + DESK_GAP; }
+        if plus > 0.0 { v.push((x, y, PLUS_W, DESK_H)); }
+        v
+    }
+
+    /// уменьшенная картинка едет за мышью
+    fn carry(&mut self, i: usize, mx: f32, my: f32) {
+        let it = &mut self.items[i];
+        let k = (220.0 / it.to.2.max(1.0)).min(150.0 / it.to.3.max(1.0)).min(1.0);
+        let (w, h) = (it.to.2 * k, it.to.3 * k);
+        it.cur = (mx - w / 2.0, my - h / 2.0, w, h);
+    }
+
+    /// картинка этого окна поверх остальных: порядок картинок — порядок их создания
+    fn raise(&mut self, i: usize) {
+        let it = &mut self.items[i];
+        if it.th != 0 { unsafe { DwmUnregisterThumbnail(it.th); let mut th = 0isize; it.th = if DwmRegisterThumbnail(self.holder, it.win as HWND, &mut th) == 0 { th } else { 0 }; } }
+    }
+
+    /// полоса столов; over — стол под мышью
+    fn draw_desks(&mut self, ui: &mut Ui, over: Option<usize>) {
+        let p = ui.p.on_cocoa();
+        let at = self.strip(ui.w, ui.h);
+        let mine: Vec<isize> = self.items.iter().map(|i| i.win).collect();
+        for (i, d) in self.desks.all.iter().enumerate() {
+            let (x, y, w, h) = at[i];
+            let (hov, cur) = (over == Some(i), i == self.desks.cur);
+            if cur || (hov && self.drag.is_some()) { ui.c.rrect(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 21.0, p.accent); }
+            ui.c.rrect(x, y, w, h, 18.0, if hov { p.side_in } else { p.side });
+            let cross = hov && self.drag.is_none() && self.desks.all.len() > 1;
+            ui.c.text_fit(F::Bold, 14.0, x + 14.0, y + 28.0, w - 28.0 - if cross { 22.0 } else { 0.0 }, p.ink, &d.name);
+            let wins = if cur { &mine } else { &d.wins };
+            if wins.is_empty() { ui.c.text_fit(F::Medium, 13.0, x + 14.0, y + 59.0, w - 28.0, p.muted, "Пусто"); }
+            let room = (((w - 28.0 + 6.0) / 28.0) as usize).max(1);
+            let show = if wins.len() > room { room - 1 } else { wins.len() };
+            for (n, win) in wins.iter().take(show).enumerate() {
+                let ix = x + 14.0 + n as f32 * 28.0;
+                if let Some(m) = super::apps::MimiApp::from_class(&wins::class_name(*win)) { super::apps::mimi_tile(ui.c, m, ix, y + 43.0, 22.0); }
+                else if let Some(img) = wins::icon_now(*win) { ui.c.image(&img, ix, y + 43.0, 22.0, 22.0, 1.0); }
+                else { ui.c.rrect(ix, y + 43.0, 22.0, 22.0, 7.0, p.hover); }
+            }
+            if wins.len() > show { ui.c.text(F::Bold, 12.5, x + 14.0 + show as f32 * 28.0, y + 59.0, p.muted, &format!("+{}", wins.len() - show)); }
+            if cross {
+                let (cx, cy) = (x + w - 32.0, y + 10.0);
+                ui.c.circle(cx + 12.0, cy + 12.0, 12.0, if ui.hover(cx, cy, 24.0, 24.0) { p.danger } else { p.hover });
+                icon(ui.c, Ic::Close, cx + 6.0, cy + 6.0, 12.0, Rgba::rgb(255, 255, 255));
+            }
+        }
+        if let Some(&(x, y, w, h)) = at.get(self.desks.all.len()) {
+            let hov = over == Some(self.desks.all.len());
+            if hov && self.drag.is_some() { ui.c.rrect(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 21.0, p.accent); }
+            ui.c.rrect(x, y, w, h, 18.0, if hov { p.side_in } else { p.side.a(150) });
+            icon(ui.c, Ic::Plus, x + w / 2.0 - 11.0, y + 18.0, 22.0, p.accent);
+            ui.c.text_center(F::Semi, 12.5, x + w / 2.0, y + 62.0, p.ink, "Новый");
+        }
+    }
+
     fn near(&self, dx: f32, dy: f32) -> usize {
         let c = |r: R4| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
         let Some(me) = self.items.get(self.sel) else { return 0 };
@@ -377,10 +505,24 @@ impl View for Overview {
             self.thumbs(s);
             if t < 1.0 { ui.animate(); }
         }
+        // стол под мышью и окно, которое на него несут
+        let strip = self.strip(ui.w, ui.h);
+        let desk = strip.iter().position(|r| ui.inp.inside && ui.inside(r.0, r.1, r.2, r.3));
+        let bin = desk.is_some_and(|i| i < self.desks.all.len() && ui.hover(strip[i].0 + strip[i].2 - 32.0, strip[i].1 + 10.0, 24.0, 24.0));
+        if self.phase == Phase::Open && !self.flying && !strip.is_empty() {
+            if ui.inp.pressed { self.press = self.items.iter().position(|it| it.on && ui.inside(it.cur.0, it.cur.1, it.cur.2, it.cur.3)); }
+            if let (Some(i), None, true) = (self.press, self.drag, ui.inp.down) {
+                if (ui.inp.mx - ui.inp.px).hypot(ui.inp.my - ui.inp.py) > 8.0 { self.drag = Some(i); self.sel = i; self.raise(i); }
+            }
+            if let Some(i) = self.drag { let (mx, my) = (ui.inp.mx, ui.inp.my); self.carry(i, mx, my); self.thumbs(s); }
+        }
         // мышь просто едет по картинке: рисовать весь экран заново незачем
         let over = self.items.iter().position(|it| it.on && ui.hover(it.cur.0, it.cur.1 - HEAD, it.cur.2.max(120.0), it.cur.3 + HEAD));
         let cross = over.is_some_and(|i| { let r = self.items[i].cur; ui.hover(r.0 + r.2 - 26.0, r.1 - 35.0, 26.0, 26.0) });
-        let sig = format!("{over:?} {cross} {} {} {} {} {}", self.sel, self.q, self.items.len(), self.items.iter().filter(|i| i.icon.is_some()).count(), back_ready());
+        let sig = format!("{over:?} {cross} {desk:?} {bin} {:?} {} {} {} {} {} {}", self.drag, self.desks.all.iter().flat_map(|d| &d.wins).filter(|w| wins::icon_now(**w).is_some()).count(), self.sel, self.q, self.items.len(), self.items.iter().filter(|i| i.icon.is_some()).count(), back_ready());
+        // у свёрнутого окна живой картинки нет: под мышью рисуем значок сами
+        let flat = self.drag.filter(|&i| self.items[i].th == 0);
+        let sig = if flat.is_some() { format!("{sig} {} {}", ui.inp.mx, ui.inp.my) } else { sig };
         let quiet = ui.inp.chars.is_empty() && ui.inp.keys.is_empty() && !ui.inp.pressed && !ui.inp.released && !ui.inp.rpressed;
         let same = sig == self.sig && quiet && !self.busy && !ui.out.fresh && !ui.out.animate;
         self.sig = sig;
@@ -390,7 +532,7 @@ impl View for Overview {
             if self.hand { ui.cursor(Cursor::Hand); }
             return;
         }
-        self.hand = over.is_some();
+        self.hand = over.is_some() || desk.is_some() || self.drag.is_some();
         let back = BACK.lock().ok().and_then(|b| b.clone());
         match back { Some(b) if b.pm.data().len() == ui.c.pm.data().len() => ui.c.pm.data_mut().copy_from_slice(b.pm.data()), _ => ui.c.clear(Rgba::rgb(40, 26, 22)) }
         if self.phase == Phase::Close { return; }
@@ -425,6 +567,8 @@ impl View for Overview {
             let it = &self.items[i];
             if !it.on { continue; }
             any = true;
+            // эту картинку сейчас несут: на экране она под мышью
+            if self.drag == Some(i) { continue; }
             let (x, y, w, h) = if self.flying { it.to } else { it.cur };
             let hov = ui.hover(x, y - HEAD, w.max(120.0), h + HEAD);
             if hov && moved { self.sel = i; }
@@ -449,7 +593,7 @@ impl View for Overview {
                 icon(ui.c, Ic::Close, cx + 6.0, cy + 6.0, 14.0, Rgba::rgb(255, 255, 255));
                 if ui.clicked(cx, cy, 26.0, 26.0) { close = Some(i); ui.inp.used = true; }
             }
-            if close.is_none() && ui.clicked(x, y - HEAD, w, h + HEAD) { go = Some(i); }
+            if close.is_none() && self.drag.is_none() && ui.clicked(x, y - HEAD, w, h + HEAD) { go = Some(i); }
         }
         if !any {
             let img = art::get(if self.items.is_empty() { Pose::Sit } else { Pose::Oops });
@@ -458,7 +602,32 @@ impl View for Overview {
             ui.c.image(&img, (ui.w - mw) / 2.0, ui.h / 2.0 - 170.0, mw, mh, 1.0);
             ui.c.text_center(F::Extra, 22.0, ui.w / 2.0, ui.h / 2.0 + 92.0, p.ink, if self.items.is_empty() { "Открытых окон нет" } else { "Такого окна нет" });
         }
-        if let Some(i) = close {
+        self.draw_desks(ui, desk);
+        if let Some(i) = flat {
+            let it = &self.items[i];
+            let (x, y) = (ui.inp.mx - 26.0, ui.inp.my - 26.0);
+            if let Some(m) = it.mimi { super::apps::mimi_tile(ui.c, m, x, y, 52.0); } else if let Some(img) = &it.icon { ui.c.image(img, x, y, 52.0, 52.0, 1.0); }
+        }
+        if self.hand { ui.cursor(Cursor::Hand); }
+        let dragged = if ui.inp.released { self.press = None; self.drag.take() } else { None };
+        if let Some(i) = dragged {
+            let win = self.items[i].win;
+            match desk {
+                Some(d) if d == self.desks.all.len() => vdesk::ask(Do::New { go: false, win: Some(win) }, wnd()),
+                Some(d) if d != self.desks.cur => vdesk::ask(Do::Move(win, self.desks.all[d].id), wnd()),
+                // мимо: картинка возвращается на место
+                _ => dirty = true,
+            }
+            ui.animate();
+        } else if let Some(d) = desk.filter(|_| ui.inp.released && close.is_none()) {
+            let r = strip[d];
+            if d == self.desks.all.len() { if ui.clicked(r.0, r.1, r.2, r.3) { vdesk::ask(Do::New { go: false, win: None }, wnd()); } }
+            else {
+                let id = self.desks.all[d].id;
+                if self.desks.all.len() > 1 && ui.clicked(r.0 + r.2 - 32.0, r.1 + 10.0, 24.0, 24.0) { vdesk::ask(Do::Remove(id), wnd()); }
+                else if ui.clicked(r.0, r.1, r.2, r.3) { if d == self.desks.cur { self.leave(None); ui.animate(); } else { host::later(move || go_desk(id)); } }
+            }
+        } else if let Some(i) = close {
             if let Some(it) = self.items.get(i) { wins::close(it.win); }
         } else if let Some(i) = go {
             let w = self.items[i].win;
@@ -477,12 +646,30 @@ impl View for Overview {
         self.busy = ui.out.animate;
     }
 
+    fn message(&mut self, _hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+        if msg != vdesk::MSG_DESKS { return None; }
+        if self.phase == Phase::Open { host::later(reload); }
+        else if wp == 1 {
+            // после перехода фокус отдаём верхнему окну нового стола, а если его нет — самому столу
+            host::later(|| {
+                match wins::list().into_iter().find(|w| !w.minimized) { Some(w) => wins::activate(w.hwnd), None => unsafe { SetForegroundWindow(FindWindowW(wide("Progman").as_ptr(), std::ptr::null())); } }
+                super::refresh_windows();
+                host::redraw(super::with(|s| s.dock));
+            });
+        }
+        Some(0)
+    }
+
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
-        if id != 1 || self.phase != Phase::Open { return false; }
+        if id != 1 || self.phase != Phase::Open || self.drag.is_some() { return false; }
+        // стол сменили клавишами Windows (Win+Ctrl+стрелки): окна теперь другие
+        if self.items.iter().any(|it| wins::away(it.win)) { vdesk::ask(Do::Look, wnd()); return false; }
         // закрытые окна уходят, остальные занимают их место
         let n = self.items.len();
         self.items.retain(|it| { let ok = unsafe { IsWindow(it.win as HWND) != 0 && IsWindowVisible(it.win as HWND) != 0 }; if !ok && it.th != 0 { unsafe { DwmUnregisterThumbnail(it.th); } } ok });
         if self.items.len() == n { return false; }
+        // номера окон сдвинулись: нажатое окно уже не узнать
+        self.press = None;
         self.sel = self.sel.min(self.items.len().saturating_sub(1));
         let (h, s) = (wnd(), host::dpi_scale(wnd()));
         let mut r: RECT = unsafe { std::mem::zeroed() };
@@ -494,5 +681,33 @@ impl View for Overview {
 
     fn activated(&mut self, _hwnd: HWND, active: bool) {
         if !active && self.phase == Phase::Open && host::now() - self.at > 0.4 { self.leave(None); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_desks(n: usize) -> Overview {
+        let all = (0..n).map(|i| vdesk::Desk { id: i as u128, name: format!("Стол {}", i + 1), wins: vec![0; i * 4] }).collect();
+        Overview { items: Vec::new(), sel: 0, holder: std::ptr::null_mut(), phase: Phase::Open, at: 0.0, flying: false, q: String::new(), go: None, last_m: (-1.0, -1.0), sig: String::new(), busy: false, hand: false, desks: Desks { all, cur: 0 }, press: None, drag: None }
+    }
+
+    #[test]
+    fn desks_fit() {
+        for w in [1024.0, 1280.0, 2048.0] { for n in 1..=vdesk::MAX {
+            let v = with_desks(n).strip(w, 720.0);
+            assert_eq!(v.len(), n + (n < vdesk::MAX) as usize);
+            assert!(v[0].0 >= 39.0 && v.last().map(|r| r.0 + r.2).unwrap() <= w - 39.0 && v[0].2 > 50.0, "{n} на {w}: {v:?}");
+        } }
+        // столов узнать не удалось: полосы нет
+        assert!(with_desks(0).strip(1280.0, 720.0).is_empty());
+    }
+
+    /// картинки для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        for n in [1, 3, 12] { host::snapshot(&mut with_desks(n), 1536.0, 864.0, 1.25, &format!("{dir}/overview{n}.png"), true, Some((1536.0 / 2.0 + 40.0, 864.0 - 70.0))); }
     }
 }

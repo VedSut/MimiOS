@@ -14,6 +14,7 @@ pub mod devices;
 pub mod cursors;
 pub mod http;
 pub mod update;
+pub mod vdesk;
 pub mod fps;
 pub mod gpu;
 pub mod guard;

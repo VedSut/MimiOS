@@ -9,6 +9,8 @@ pub const STEADY: f64 = 10.0;
 const GAP: f64 = 5.0;
 /// игра исчезла: вдруг её перезапускают или лаунчер ещё открывает саму игру
 pub const GRACE: f64 = 15.0;
+/// у игры нет ни одного окна: её закрыли, а процесс остался в фоне (так делает Roblox)
+pub const UNSEEN: f64 = 20.0;
 /// сколько ждать, пока программа закроется
 pub const WAIT: f64 = 20.0;
 /// сколько после входа ждать, прежде чем предложить открыть закрытое до сбоя
@@ -19,7 +21,7 @@ const ASKS: u8 = 3;
 pub struct Win { pub pid: u32, pub title: String, /** ждёт ответа в своём окошке или не отвечает */ pub stuck: bool, /** почему это окно закрывать нельзя, а приглушить можно */ pub soft: Option<Why> }
 
 #[derive(Default)]
-pub struct Snap { pub procs: Vec<Proc>, /** окна, видимые человеку */ pub wins: Vec<Win>, pub front: u32, /** имя игры на переднем плане */ pub game: Option<String>, /** у кого есть хоть какие-то свои окна, даже спрятанные */ pub gui: Vec<u32> }
+pub struct Snap { pub procs: Vec<Proc>, /** окна, видимые человеку */ pub wins: Vec<Win>, pub front: u32, /** имя игры на переднем плане */ pub game: Option<String>, /** у кого есть хоть какие-то свои окна, даже спрятанные */ pub gui: Vec<u32>, /** у кого есть окно на экране или свёрнутое; None — не смотрели */ pub shown: Option<Vec<u32>> }
 
 #[derive(Default)]
 pub struct Set { pub on: bool, pub rules: Vec<Rule>, pub win: String, /** закрыть всё, кроме исключений */ pub hard: bool, pub spare: Vec<String>, /** закрывать и рабочий стол Windows */ pub desk: bool }
@@ -74,7 +76,7 @@ enum St { Asked(f64), /** жёсткий режим: попросили так, 
 
 struct Item { exe: String, ids: Vec<Id>, saved: Vec<Saved>, st: St }
 struct Cand { id: Id, name: String, since: f64, seen: f64 }
-struct Session { name: String, ids: Vec<Id>, from: f64, last: f64, gone: Option<f64>, done: bool, items: Vec<Item>, /** рабочий стол закрыт нами */ desk: bool, /** уже закрывали: второй раз за игру не нужно */ desk_done: bool }
+struct Session { name: String, ids: Vec<Id>, from: f64, last: f64, gone: Option<f64>, /** с какого времени у игры нет окон */ unseen: Option<f64>, done: bool, items: Vec<Item>, /** рабочий стол закрыт нами */ desk: bool, /** уже закрывали: второй раз за игру не нужно */ desk_done: bool }
 
 pub struct Plan { cand: Option<Cand>, game: Option<Session>, muted: Vec<Id>, left: Vec<Saved>, saved: Vec<Saved>, born: f64, offered: bool, told: Vec<String> }
 
@@ -160,13 +162,18 @@ impl Plan {
             if let Some(c) = self.cand.take() {
                 match &mut self.game {
                     Some(g) => { g.ids.push(c.id); g.name = c.name; }
-                    None => { out.push(Act::Event(true, 0)); self.game = Some(Session { name: c.name, ids: vec![c.id], from: c.since, last: now, gone: None, done: false, items: Vec::new(), desk: false, desk_done: false }); }
+                    None => { out.push(Act::Event(true, 0)); self.game = Some(Session { name: c.name, ids: vec![c.id], from: c.since, last: now, gone: None, unseen: None, done: false, items: Vec::new(), desk: false, desk_done: false }); }
                 }
             }
         }
         if let Some(g) = &mut self.game {
             g.ids.retain(find);
-            if g.ids.is_empty() { g.gone.get_or_insert(now); } else { g.gone = None; g.last = now; }
+            match &s.shown {
+                Some(v) if !g.ids.iter().any(|i| v.contains(&i.0)) => { g.unseen.get_or_insert(now); }
+                Some(_) => g.unseen = None,
+                None => {}
+            }
+            if g.ids.is_empty() || g.unseen.is_some_and(|t| now - t >= UNSEEN) { g.gone.get_or_insert(now); } else { g.gone = None; g.last = now; }
         }
     }
 
@@ -385,6 +392,7 @@ mod tests {
             let (from, end) = (self.log.len(), self.t + secs);
             while self.t < end {
                 self.t += 2.0;
+                self.s.shown = Some(self.s.wins.iter().map(|w| w.pid).collect());
                 let a = self.plan.step(self.t, &self.s, &self.set);
                 for x in &a { if let Act::Close(v) = x { for i in v { if !stay.contains(&i.0) { self.kill(i.0); } } } }
                 self.log.extend(a);
@@ -558,6 +566,32 @@ mod tests {
         assert_eq!(pc.wait(60.0, &[]), []);
         pc.kill(g);
         assert_eq!(opens(&pc.wait(20.0, &[])), [""; 0]);
+    }
+
+    /// игру закрыли, но её процесс остался в фоне
+    #[test]
+    fn game_without_windows_is_over() {
+        let mut pc = Pc::new(&[(EDIT, Mode::Close)]);
+        pc.run(EDIT, "Письмо");
+        let g = pc.play(GAME, "Portal 2");
+        pc.wait(20.0, &[]);
+        assert!(pc.plan.playing().is_some());
+        // окно пропало ненадолго: загрузка или смена режима экрана
+        pc.s.wins.retain(|w| w.pid != g);
+        pc.front(11, "");
+        pc.wait(UNSEEN - 4.0, &[]);
+        pc.window(g, "Portal 2");
+        pc.wait(GRACE + UNSEEN, &[]);
+        assert!(pc.plan.playing().is_some());
+        // а теперь насовсем
+        pc.s.wins.retain(|w| w.pid != g);
+        let a = pc.wait(UNSEEN + GRACE + 6.0, &[]);
+        assert!(pc.plan.playing().is_none() && a.iter().any(|x| matches!(x, Act::Event(false, _))) && a.iter().any(|x| matches!(x, Act::Open(_))));
+        // открыли снова из того же процесса
+        pc.window(g, "Portal 2");
+        pc.front(g, "Portal 2");
+        pc.wait(20.0, &[]);
+        assert!(pc.plan.playing().is_some());
     }
 
     #[test]
