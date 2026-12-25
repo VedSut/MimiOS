@@ -200,6 +200,29 @@ fn lost(was: &[(String, display::Mode)], now: &[(String, display::Mode)]) -> Vec
 mod tests {
     use super::*;
 
+    /// С правами администратора, в виртуалке: своя схема, файл .pow туда и обратно, смена и удаление
+    #[test] #[ignore]
+    fn file_there_and_back() {
+        ensure();
+        let was = active().unwrap();
+        let mine = create(&ECO).unwrap();
+        assert!(rename(&mine, "Проба") && name(&mine) == "Проба");
+        let f = std::env::temp_dir().join("mimi проба.pow");
+        let _ = std::fs::remove_file(&f);
+        assert!(export(&mine, &f) && f.exists());
+        let again = import(&f).unwrap();
+        assert!(!same(&again, &mine));
+        assert_eq!(name(&again), "Проба");
+        assert!(switch(&again, true) && same(&active().unwrap(), &again));
+        assert!(switch(&was, true) && delete(&again) && delete(&mine));
+        assert!(name(&again).is_empty() && name(&mine).is_empty() && same(&active().unwrap(), &was));
+        std::fs::remove_file(&f).unwrap();
+        // чужой файл с тем же окончанием не принимаем
+        std::fs::write(&f, b"not a scheme").unwrap();
+        assert!(import(&f).is_err());
+        std::fs::remove_file(&f).unwrap();
+    }
+
     #[test]
     fn guids_as_text() {
         assert_eq!(text(&PERF), "4d1d1d1d-1111-4aaa-9999-0000d0d0d0d0");
