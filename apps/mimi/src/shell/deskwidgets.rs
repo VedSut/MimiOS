@@ -53,6 +53,16 @@ pub fn sync() {
     } else if want { place(h); host::redraw(h); }
 }
 
+/// Проводник запустился заново: владелец окна исчез, а с ним могло исчезнуть и само окно
+pub fn again() {
+    let h = WIN.with(|w| w.get());
+    if !h.is_null() {
+        if unsafe { IsWindow(h) } != 0 { unsafe { DestroyWindow(h); } }
+        WIN.with(|w| w.set(std::ptr::null_mut()));
+    }
+    sync();
+}
+
 fn create() {
     let mut sp = Spec::layered("MimiWidgets");
     sp.topmost = false;

@@ -51,6 +51,20 @@ pub fn monitors() -> Vec<Monitor> {
     v
 }
 
+/// только то, что сейчас: без перебора всех режимов это быстро
+pub fn rates() -> Vec<(String, Mode)> {
+    let mut v = Vec::new();
+    for i in 0..16 {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) } == 0 { break; }
+        if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 { continue; }
+        let mut d = devmode();
+        if unsafe { EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut d) } != 0 { v.push((from_wide(&dd.DeviceName), Mode { w: d.dmPelsWidth, h: d.dmPelsHeight, hz: d.dmDisplayFrequency })); }
+    }
+    v
+}
+
 /// true — режим применён
 pub fn set_mode(device: &str, m: Mode) -> bool {
     let mut d = devmode();

@@ -39,7 +39,7 @@ fn near(list: &[u32], v: u32) -> usize { list.iter().enumerate().min_by_key(|(_,
 impl Settings {
     pub(super) fn page_games(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
-        y += self.title(ui, x, y, w, "Игры", "Панель поверх игры, лишние программы, показатели и видео лучших моментов.");
+        y += self.title(ui, x, y, w, "Игры", "Что закрыть и какое питание включить на время игры, показатели и видео лучших моментов.");
 
         y = group_title(ui, x, y, "Игровая панель");
         group(ui, x, y, w, ROW);
@@ -47,6 +47,7 @@ impl Settings {
         y += ROW + 28.0;
 
         y = self.focus_group(ui, x, y, w);
+        y = self.profiles_group(ui, x, y, w);
 
         // ---------------- показатели
         y = group_title(ui, x, y, "Показатели поверх игры");

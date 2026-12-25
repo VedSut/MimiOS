@@ -388,6 +388,10 @@ pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Opt
         if crate::sys::desktop::explorer_open(target, args, verb, dir) { return true; }
         if target.to_lowercase().ends_with(".exe") {
             if let Some(h) = spawn_user(target, args.unwrap_or(""), dir, true) { unsafe { CloseHandle(h); } return true; }
+        } else if crate::shell::focus::desk::gone() {
+            // документы и ссылки без Проводника открывает наш же помощник с обычными правами
+            let line = ["--open", target, args.unwrap_or(""), verb.unwrap_or(""), dir.unwrap_or("")].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+            if let Some(h) = spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { unsafe { CloseHandle(h); } return true; }
         }
         log(&format!("open without rights failed: {target}"));
         return false;
@@ -501,13 +505,39 @@ pub fn quote_arg(a: &str) -> String {
     o
 }
 
-/// запустить с обычными правами из процесса с высшими: родителем становится Проводник, права берутся у него
-pub fn spawn_user(exe: &str, args: &str, dir: Option<&str>, window: bool) -> Option<HANDLE> {
-    use windows_sys::Win32::System::Threading::*;
+/// Процесс этого человека с обычными правами: Проводник, а пока он закрыт на время игры — sihost, он есть всегда
+fn user_pid() -> u32 {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+        if pid != 0 { return pid; }
+        let mut mine = 0u32;
+        ProcessIdToSessionId(windows_sys::Win32::System::Threading::GetCurrentProcessId(), &mut mine);
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE { return 0; }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let mut s = u32::MAX;
+            // имя может взять кто угодно, поэтому сверяем и папку
+            if from_wide(&e.szExeFile).eq_ignore_ascii_case("sihost.exe") && ProcessIdToSessionId(e.th32ProcessID, &mut s) != 0 && s == mine
+                && crate::sys::procs::exe_path(e.th32ProcessID).is_some_and(|p| p.eq_ignore_ascii_case(&windir().join(r"System32\sihost.exe").to_string_lossy())) { pid = e.th32ProcessID; break; }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        pid
+    }
+}
+
+/// запустить с обычными правами из процесса с высшими: родителем становится Проводник, права берутся у него
+pub fn spawn_user(exe: &str, args: &str, dir: Option<&str>, window: bool) -> Option<HANDLE> {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let pid = user_pid();
         if pid == 0 { return None; }
         let parent = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
         if parent.is_null() { return None; }

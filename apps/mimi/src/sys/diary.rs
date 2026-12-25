@@ -111,6 +111,15 @@ fn week_of(b: &Book, start: u32) -> Week {
 }
 pub fn week(start: u32) -> Week { week_of(&load(), start) }
 
+/// во что здесь играли: от любимого к редкому
+pub fn games() -> Vec<String> {
+    let mut g: BTreeMap<String, u32> = BTreeMap::new();
+    for ((_, k, n), v) in load() { if k == "game" { *g.entry(n).or_insert(0) += v; } }
+    let mut v: Vec<(String, u32)> = g.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|a| a.0).collect()
+}
+
 pub fn fmt_min(m: u32) -> String {
     if m < 60 { format!("{m} мин") } else if m % 60 == 0 { format!("{} ч", m / 60) } else { format!("{} ч {} мин", m / 60, m % 60) }
 }

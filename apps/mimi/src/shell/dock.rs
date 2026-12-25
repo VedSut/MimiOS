@@ -222,7 +222,13 @@ fn watch(hwnd: HWND) {
     if a.top != was.top { set_top(hwnd, a.top); }
     if a.on != was.on { super::appbar_pos(hwnd, reserve(s)); }
     if (a.on, a.peek) != (was.on, was.peek) { host::redraw(hwnd); }
-    if a.rude { check_full(); }
+    // о программах на весь экран сообщает Проводник; пока он закрыт на время игры, смотрим сами
+    if super::focus::desk::gone() {
+        let fg = unsafe { GetForegroundWindow() };
+        let full = !fg.is_null() && super::focus::fills(fg);
+        AWAY.with(|c| { let mut a = c.get(); a.rude = full; c.set(a); });
+        check_full();
+    } else if a.rude { check_full(); }
 }
 
 fn flag_hide() -> bool { HIDE_ON.load(std::sync::atomic::Ordering::Relaxed) }
@@ -643,10 +649,12 @@ impl View for Dock {
                     crate::sys::quick::sync_night(false);
                     super::wall_tick();
                     crate::look::tick();
+                    std::thread::spawn(crate::sys::schemes::note_rates);
                     if st.wMinute == 0 { crate::sys::update::background_check(); }
                     let full = with(|s| s.fullscreen);
                     // и свёрнутую игру не прерываем: закрытое ради неё после перезапуска само не вернулось бы
                     crate::sys::update::tick(full || super::focus::playing());
+                    crate::sys::undo::tick(full || super::focus::playing());
                     host::later(move || crate::sys::diary::tick(full));
                     true
                 } else { secs }
@@ -715,7 +723,18 @@ impl View for Dock {
                 if super::refresh_windows() || code == 0x8006 { host::redraw(hwnd); }
                 Some(0)
             }
-            m if m == tc && tc != 0 => { host::later(super::hide_taskbar); Some(0) }
+            m if m == tc && tc != 0 => {
+                // Проводник запустился заново: он ничего не помнит ни о доке, ни о своей спрятанной панели
+                host::later(move || {
+                    super::hide_taskbar();
+                    AWAY.with(|c| { let mut a = c.get(); a.rude = false; c.set(a); });
+                    check_full();
+                    super::appbar_register(hwnd, reserve(host::dpi_scale(hwnd)));
+                    super::deskwidgets::again();
+                });
+                std::thread::spawn(|| for _ in 0..150 { std::thread::sleep(std::time::Duration::from_millis(30)); super::hide_taskbar(); });
+                Some(0)
+            }
             m if m == settings_msg() => { host::later(super::on_settings_changed); Some(0) }
             m if m == self.theme_msg => {
                 host::set_dark(theme_dark());
@@ -733,6 +752,7 @@ impl View for Dock {
                 host::later(|| { crate::look::wallpaper_changed(); host::set_dark(theme_dark()); host::redraw_all(); });
                 None
             }
+            WM_POWERBROADCAST if wp == 0xA => { std::thread::spawn(crate::sys::schemes::source_changed); None }
             // блокировка и вход: клавиши, отпущенные на экране блокировки, до нас не дошли
             0x02B1 => { hook::reset(); None } // WM_WTSSESSION_CHANGE
             WM_ENDSESSION if wp == 0 => None, // выключение отменили: оболочка остаётся

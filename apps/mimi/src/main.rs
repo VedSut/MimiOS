@@ -16,6 +16,7 @@ mod monitor;
 mod settings;
 mod pet;
 mod puppet;
+mod room;
 mod crawl;
 mod scene;
 mod replay;
@@ -41,6 +42,7 @@ fn main() {
     }
     match mode.as_str() {
         "--shell" => shell::run(),
+        "--open" => { let a = |i: usize| args.get(i).map(|s| s.as_str()).filter(|s| !s.is_empty()); if let (Some(t), false) = (a(1), util::is_admin()) { util::shell_open(t, a(2), a(3), a(4)); } }
         "--files" => files::run(&args[1..]),
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }
@@ -48,6 +50,10 @@ fn main() {
         "--virustotal" => sys::virustotal::run(&args[1..]),
         "--care" => care::run(&args[1..]),
         "--store" => store::run(&args[1..]),
+        "--room" => room::run(&args[1..]),
+        "--room-ui" => room::run_panel(&args[1..]),
+        "--room-run" => std::process::exit(args.get(1).map_or(2, |f| room::keep::run_inside(f))),
+        "--undo" => std::process::exit(sys::undo::run(&args[1..])),
         "--update-run" => std::process::exit(sys::update::run_task()),
         "--restart-shell" => settings::restart_shell(),
         "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""), low.iter().any(|a| a == "--first"))),

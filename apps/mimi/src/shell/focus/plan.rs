@@ -19,9 +19,13 @@ const ASKS: u8 = 3;
 pub struct Win { pub pid: u32, pub title: String, /** ждёт ответа в своём окошке или не отвечает */ pub stuck: bool, /** почему это окно закрывать нельзя, а приглушить можно */ pub soft: Option<Why> }
 
 #[derive(Default)]
-pub struct Snap { pub procs: Vec<Proc>, /** окна, видимые человеку */ pub wins: Vec<Win>, pub front: u32, /** имя игры на переднем плане */ pub game: Option<String> }
+pub struct Snap { pub procs: Vec<Proc>, /** окна, видимые человеку */ pub wins: Vec<Win>, pub front: u32, /** имя игры на переднем плане */ pub game: Option<String>, /** у кого есть хоть какие-то свои окна, даже спрятанные */ pub gui: Vec<u32> }
 
-pub struct Set { pub on: bool, pub rules: Vec<Rule>, pub win: String }
+#[derive(Default)]
+pub struct Set { pub on: bool, pub rules: Vec<Rule>, pub win: String, /** закрыть всё, кроме исключений */ pub hard: bool, pub spare: Vec<String>, /** закрывать и рабочий стол Windows */ pub desk: bool }
+
+/// столько программе даётся, чтобы закрыться самой, как при выключении компьютера
+pub const FORCE: f64 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
@@ -48,6 +52,12 @@ pub enum Act {
     /// записать закрываемое; стоит перед Close и без успеха закрывать нельзя
     Save(Vec<Saved>),
     Close(Vec<Id>),
+    /// попросить закрыться так, как это делает Windows при выключении: окна сохраняют своё и не спрашивают лишнего
+    End(Vec<Id>),
+    /// согласились закрыться, окон уже нет, а процессы остались
+    Kill(Vec<Id>),
+    /// рабочий стол Windows: false — закрыть, true — вернуть
+    Desk(bool),
     Mute(Id),
     Unmute(Id),
     Open(Saved),
@@ -60,11 +70,11 @@ pub enum Act {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum St { Asked(f64), Closed, Left(Why), /** окон не было с самого начала */ Hidden }
+enum St { Asked(f64), /** жёсткий режим: попросили так, как при выключении */ Ended(f64), /** не ушла сама, завершили */ Forced(f64), Closed, Left(Why), /** окон не было с самого начала */ Hidden }
 
 struct Item { exe: String, ids: Vec<Id>, saved: Vec<Saved>, st: St }
 struct Cand { id: Id, name: String, since: f64, seen: f64 }
-struct Session { name: String, ids: Vec<Id>, from: f64, last: f64, gone: Option<f64>, done: bool, items: Vec<Item> }
+struct Session { name: String, ids: Vec<Id>, from: f64, last: f64, gone: Option<f64>, done: bool, items: Vec<Item>, /** рабочий стол закрыт нами */ desk: bool, /** уже закрывали: второй раз за игру не нужно */ desk_done: bool }
 
 pub struct Plan { cand: Option<Cand>, game: Option<Session>, muted: Vec<Id>, left: Vec<Saved>, saved: Vec<Saved>, born: f64, offered: bool, told: Vec<String> }
 
@@ -80,7 +90,7 @@ impl Plan {
     /// есть что предложить
     fn waits(&self) -> bool { !self.left.is_empty() && !self.offered }
     /// нужны и окна
-    pub fn wants_windows(&self, on: bool) -> bool { self.cand.is_some() || self.waits() || self.game.as_ref().is_some_and(|g| g.gone.is_some() || (on && !g.done) || g.items.iter().any(|i| matches!(i.st, St::Asked(_)))) }
+    pub fn wants_windows(&self, on: bool) -> bool { self.cand.is_some() || self.waits() || self.game.as_ref().is_some_and(|g| g.gone.is_some() || (on && !g.done) || g.items.iter().any(|i| matches!(i.st, St::Asked(_) | St::Ended(_) | St::Forced(_)))) }
     pub fn playing(&self) -> Option<&str> { self.game.as_ref().map(|g| g.name.as_str()) }
     pub fn is_game(&self, id: &Id) -> bool { self.game.as_ref().is_some_and(|g| g.ids.contains(id)) }
     /// закрыто, приглушено программ
@@ -98,6 +108,7 @@ impl Plan {
         self.watch(now, s, set, &mut out);
         self.close(now, s, set, &mut out);
         self.mute(s, set, &mut out);
+        self.desk(s, set, &mut out);
         if self.game.as_ref().is_some_and(|g| g.gone.is_some_and(|t| now - t >= GRACE)) && self.cand.is_none() { self.finish(s, &mut out); }
         if !self.offered && self.game.is_none() && self.cand.is_none() && now - self.born >= CALM { self.offer(s, &mut out); }
         self.save(&mut out);
@@ -106,7 +117,7 @@ impl Plan {
 
     /// запись на диск не удалась: ничего не закрываем. Возвращает то, что должно остаться записанным
     pub fn abort(&mut self) -> Vec<Saved> {
-        if let Some(g) = &mut self.game { g.items.retain(|i| !matches!(i.st, St::Asked(_))); }
+        if let Some(g) = &mut self.game { g.items.retain(|i| !matches!(i.st, St::Asked(_) | St::Ended(_))); }
         self.records()
     }
 
@@ -115,6 +126,11 @@ impl Plan {
         if !self.left.contains(&s) { self.left.push(s); }
         self.offered = false;
         self.records()
+    }
+
+    /// программа ответила, что закрываться не готова: силой её не завершаем
+    pub fn refused(&mut self, pid: u32) {
+        if let Some(g) = &mut self.game { for i in g.items.iter_mut().filter(|i| matches!(i.st, St::Ended(_)) && i.ids.iter().any(|p| p.0 == pid)) { i.st = St::Left(Why::Refused); } }
     }
 
     fn records(&mut self) -> Vec<Saved> { self.saved = self.list(); self.saved.clone() }
@@ -144,7 +160,7 @@ impl Plan {
             if let Some(c) = self.cand.take() {
                 match &mut self.game {
                     Some(g) => { g.ids.push(c.id); g.name = c.name; }
-                    None => { out.push(Act::Event(true, 0)); self.game = Some(Session { name: c.name, ids: vec![c.id], from: c.since, last: now, gone: None, done: false, items: Vec::new() }); }
+                    None => { out.push(Act::Event(true, 0)); self.game = Some(Session { name: c.name, ids: vec![c.id], from: c.since, last: now, gone: None, done: false, items: Vec::new(), desk: false, desk_done: false }); }
                 }
             }
         }
@@ -163,7 +179,8 @@ impl Plan {
         // пока человек в другом окне, оно может быть как раз из списка
         if set.on && !g.done && g.ids.iter().any(|i| i.0 == s.front) {
             g.done = true;
-            for r in &set.rules {
+            if set.hard { hard(g, now, s, set, &mut close); }
+            else { for r in &set.rules {
                 let grp = group(&r.exe, &s.procs);
                 if grp.is_empty() || g.items.iter().any(|i| key(&i.exe) == key(&r.exe)) { continue; }
                 let mut item = Item { exe: r.exe.clone(), ids: grp.iter().map(|p| p.id).collect(), saved: Vec::new(), st: St::Hidden };
@@ -182,7 +199,7 @@ impl Plan {
                     if item.saved.is_empty() { item.st = St::Left(Why::Many); } else { item.st = St::Asked(now); close.push(Act::Close(item.ids.clone())); }
                 }
                 g.items.push(item);
-            }
+            } }
         }
         if !close.is_empty() {
             self.saved = list(&left, &self.game);
@@ -190,14 +207,28 @@ impl Plan {
             out.append(&mut close);
             return;
         }
-        for i in &mut g.items { settle(i, s, |t| now - t >= WAIT); }
+        for i in &mut g.items { settle(i, s, |t| now - t >= WAIT); force(i, now, s, out); }
+    }
+
+    /// Рабочий стол закрывается последним, когда все уже ушли: через него же программы открываются с обычными правами.
+    /// Возвращается сразу, как игра исчезла: ждать, не перезапустят ли её, перед пустым столом незачем
+    fn desk(&mut self, s: &Snap, set: &Set, out: &mut Vec<Act>) {
+        let Some(g) = &mut self.game else { return };
+        let want = set.on && set.hard && set.desk && g.gone.is_none();
+        if g.desk && !want { g.desk = false; out.push(Act::Desk(true)); }
+        // приложениям из Microsoft Store Проводник нужен: он держит их окно
+        let store = s.procs.iter().any(|p| g.ids.contains(&p.id) && p.exe.to_lowercase().contains(r"\windowsapps\"));
+        if want && g.done && !g.desk_done && !store && g.ids.iter().any(|i| i.0 == s.front) && !g.items.iter().any(|i| matches!(i.st, St::Asked(_) | St::Ended(_) | St::Forced(_))) {
+            (g.desk, g.desk_done) = (true, true);
+            out.push(Act::Desk(false));
+        }
     }
 
     fn mute(&mut self, s: &Snap, set: &Set, out: &mut Vec<Act>) {
         let mut want: Vec<Id> = Vec::new();
         if let (true, Some(g)) = (set.on, &self.game) {
             let rules = set.rules.iter().filter(|r| r.mode == Mode::Mute).map(|r| &r.exe);
-            let hidden = g.items.iter().filter(|i| match i.st { St::Hidden => true, St::Left(w) => w.soft(), _ => false }).map(|i| &i.exe);
+            let hidden = g.items.iter().filter(|i| match i.st { St::Hidden => true, St::Left(w) => w.soft() || (set.hard && !matches!(w, Why::Kept(_))), _ => false }).map(|i| &i.exe);
             for exe in rules.chain(hidden) { for p in group(exe, &s.procs) { if !want.contains(&p.id) && keep(p, &g.ids, &s.procs, &set.win).is_none() { want.push(p.id); } } }
             // Игра закрылась, и тот, кто её открыл, больше не под защитой. Новых не приглушаем: следующую игру могут открыть из него же
             if g.ids.is_empty() { want.retain(|id| self.muted.contains(id)); }
@@ -211,8 +242,11 @@ impl Plan {
     fn finish(&mut self, s: &Snap, out: &mut Vec<Act>) {
         let Some(mut g) = self.game.take() else { return };
         for id in self.muted.drain(..) { out.push(Act::Unmute(id)); }
+        if g.desk { out.push(Act::Desk(true)); }
         let mut say = Vec::new();
         for i in &mut g.items {
+            // игру закрыли раньше, чем все успели уйти
+            if matches!(i.st, St::Ended(_) | St::Forced(_)) { i.st = St::Asked(0.0); }
             settle(i, s, |_| true);
             match &i.st {
                 // открытое самим человеком второй раз не открываем
@@ -262,6 +296,44 @@ fn opened(exe: &str, s: &Snap) -> bool {
     s.procs.iter().any(|p| p.ours && key(&p.exe) == k && (!browser(exe) || s.wins.iter().any(|w| w.pid == p.id.0)))
 }
 
+/// Жёсткий режим: просим закрыться всех, у кого есть окна. Тех, кто сказал «нет» или хранит несохранённое, оставляем приглушёнными
+fn hard(g: &mut Session, now: f64, s: &Snap, set: &Set, close: &mut Vec<Act>) {
+    // «Приглушить» в своём списке — это просьба не закрывать
+    let quiet = |exe: &str| set.rules.iter().any(|r| r.mode == Mode::Mute && key(&r.exe) == key(exe));
+    for exe in everyone(&g.ids, &s.procs, &set.win, &set.spare) {
+        if g.items.iter().any(|i| key(&i.exe) == key(&exe)) || quiet(&exe) { continue; }
+        let grp = group(&exe, &s.procs);
+        let ids: Vec<Id> = grp.iter().map(|p| p.id).collect();
+        let mut item = Item { exe: exe.clone(), ids, saved: Vec::new(), st: St::Hidden };
+        let wins: Vec<&Win> = s.wins.iter().filter(|w| item.ids.iter().any(|i| i.0 == w.pid)).collect();
+        if grp.iter().any(|p| keep(p, &g.ids, &s.procs, &set.win).is_some()) { item.st = St::Left(Why::Kept(Keep::Game)); }
+        // без окон работают помощники и серверы: просить их некого, а вернуть их, как было, не вышло бы
+        else if !can_close(&exe) || !item.ids.iter().any(|i| s.gui.contains(&i.0)) { }
+        else if wins.iter().any(|w| w.soft == Some(Why::Console)) { item.st = St::Left(Why::Console); }
+        else if wins.iter().any(|w| unsaved(&w.title)) { item.st = St::Left(Why::Unsaved); }
+        else if wins.iter().any(|w| w.stuck) { item.st = St::Left(Why::Busy); }
+        else {
+            item.saved = starts(&exe, &s.procs).into_iter().map(|(exe, args)| Saved { exe, args, asked: 0 }).filter(|e| saved_ok(e, &set.win)).collect();
+            // браузер без окон живёт в фоне: открытый обратно, он показал бы окно, которого не было
+            let unseen = browser(&exe) && wins.is_empty();
+            if unseen { item.saved.clear(); }
+            if item.saved.is_empty() && !unseen { item.st = St::Left(Why::Many); } else { item.st = St::Ended(now); close.push(Act::End(item.ids.clone())); }
+        }
+        g.items.push(item);
+    }
+}
+
+/// закрытие в жёстком режиме: сначала само, потом силой, но только если окон уже не осталось
+fn force(i: &mut Item, now: f64, s: &Snap, out: &mut Vec<Act>) {
+    let (t, forced) = match i.st { St::Ended(t) => (t, false), St::Forced(t) => (t, true), _ => return };
+    let alive: Vec<Id> = i.ids.iter().filter(|id| s.procs.iter().any(|p| p.id == **id)).copied().collect();
+    if alive.is_empty() { i.st = St::Closed; return; }
+    if now - t < FORCE { return; }
+    if forced || s.wins.iter().any(|w| alive.iter().any(|id| id.0 == w.pid)) { i.st = St::Left(Why::Refused); return; }
+    i.st = St::Forced(now);
+    out.push(Act::Kill(alive));
+}
+
 /// чем кончилась просьба закрыться; late — ждать больше нечего
 fn settle(i: &mut Item, s: &Snap, late: impl Fn(f64) -> bool) {
     // отказавшаяся могла закрыться позже, когда человек ответил на её вопрос, а оставшаяся без окон — когда дописала своё.
@@ -277,7 +349,7 @@ fn settle(i: &mut Item, s: &Snap, late: impl Fn(f64) -> bool) {
 
 fn list(left: &[Saved], g: &Option<Session>) -> Vec<Saved> {
     let mut v = left.to_vec();
-    if let Some(g) = g { for i in &g.items { if matches!(i.st, St::Asked(_) | St::Closed | St::Left(Why::Refused)) || (i.st == St::Left(Why::Tray) && !trays(&i.exe)) { for e in &i.saved { if !v.iter().any(|x| x.exe == e.exe && x.args == e.args) { v.push(e.clone()); } } } } }
+    if let Some(g) = g { for i in &g.items { if matches!(i.st, St::Asked(_) | St::Ended(_) | St::Forced(_) | St::Closed | St::Left(Why::Refused)) || (i.st == St::Left(Why::Tray) && !trays(&i.exe)) { for e in &i.saved { if !v.iter().any(|x| x.exe == e.exe && x.args == e.args) { v.push(e.clone()); } } } } }
     v
 }
 
@@ -294,7 +366,7 @@ mod tests {
 
     impl Pc {
         fn new(rules: &[(&str, Mode)]) -> Pc {
-            let mut pc = Pc { t: 0.0, s: Snap::default(), set: Set { on: true, rules: rules.iter().map(|r| Rule { exe: r.0.into(), mode: r.1 }).collect(), win: r"C:\Windows".into() }, plan: Plan::new(0.0, vec![]), log: vec![], next: 10 };
+            let mut pc = Pc { t: 0.0, s: Snap::default(), set: Set { on: true, rules: rules.iter().map(|r| Rule { exe: r.0.into(), mode: r.1 }).collect(), win: r"C:\Windows".into(), ..Default::default() }, plan: Plan::new(0.0, vec![]), log: vec![], next: 10 };
             pc.run(r"C:\Windows\explorer.exe", "");
             pc
         }
@@ -324,6 +396,95 @@ mod tests {
             let last = self.log.iter().rev().find_map(|a| if let Act::Save(v) = a { Some(v.clone()) } else { None }).unwrap_or_default();
             self.plan = Plan::new(self.t, store_from(&store_to(&last, &[]), &self.set.win).0);
         }
+    }
+
+    // ---------------- жёсткий режим
+
+    const CORD: &str = r"C:\Users\M\AppData\Local\Discord\app-1.0.9187\Discord.exe";
+    const TRAY: &str = r"C:\Apps\Tray\tray.exe";
+
+    impl Pc {
+        fn hard() -> Pc { let mut pc = Pc::new(&[]); pc.set.hard = true; pc.set.desk = true; pc.set.spare = SPARE.iter().map(|s| s.to_string()).collect(); pc }
+        /// программа со своими окнами; без заголовка — спрятанными
+        fn app(&mut self, exe: &str, title: &str) -> u32 { let p = self.run(exe, title); self.s.gui.push(p); p }
+        /// время идёт; просьбу закрыться выполняют все, кроме stay
+        fn pass(&mut self, secs: f64, stay: &[u32]) -> Vec<Act> {
+            let (from, end) = (self.log.len(), self.t + secs);
+            while self.t < end {
+                self.t += 2.0;
+                let a = self.plan.step(self.t, &self.s, &self.set);
+                for x in &a { match x { Act::End(v) => for i in v { if !stay.contains(&i.0) { self.kill(i.0); } }, Act::Kill(v) => for i in v { self.kill(i.0); }, _ => {} } }
+                self.log.extend(a);
+            }
+            self.log[from..].to_vec()
+        }
+    }
+
+    #[test]
+    fn hard_closes_all_but_spared() {
+        let mut pc = Pc::hard();
+        let (chat, cord, mouse) = (pc.app(CHAT, "Чат"), pc.app(CORD, "Discord"), pc.app(r"C:\Program Files\LGHUB\lghub.exe", "G HUB"));
+        let tray = pc.app(TRAY, "");
+        let server = pc.run(r"C:\Apps\Srv\srv.exe", "");
+        let game = pc.play(GAME, "Portal 2");
+        pc.s.gui.push(game);
+        let a = pc.pass(30.0, &[tray]);
+        let asked: Vec<u32> = a.iter().filter_map(|x| if let Act::End(v) = x { Some(v.iter().map(|i| i.0)) } else { None }).flatten().collect();
+        assert!(asked.contains(&chat) && asked.contains(&tray) && asked.len() == 2, "{asked:?}");
+        assert!(![cord, mouse, server, game].iter().any(|p| asked.contains(p)));
+        // ушедшая в трей согласилась закрыться, но осталась: завершаем её
+        assert!(a.iter().any(|x| matches!(x, Act::Kill(v) if v.len() == 1 && v[0].0 == tray)));
+        // без окон вернуть, как было, нельзя: только приглушаем
+        assert!(a.iter().any(|x| matches!(x, Act::Mute(i) if i.0 == server)) && !a.iter().any(|x| matches!(x, Act::Mute(i) if i.0 == cord || i.0 == mouse)));
+        // рабочий стол последним и один раз
+        let at = |f: &dyn Fn(&Act) -> bool| a.iter().position(f).unwrap();
+        assert!(at(&|x| matches!(x, Act::Desk(false))) > at(&|x| matches!(x, Act::Kill(_))));
+        assert_eq!(a.iter().filter(|x| matches!(x, Act::Desk(_))).count(), 1);
+        pc.kill(game);
+        let b = pc.pass(4.0, &[]);
+        assert_eq!(b.iter().filter(|x| matches!(x, Act::Desk(true))).count(), 1, "стол возвращается сразу");
+        let c = pc.pass(20.0, &[]);
+        assert_eq!(opens(&c), vec![CHAT, TRAY]);
+        assert!(!c.iter().any(|x| matches!(x, Act::Desk(_))));
+    }
+
+    #[test]
+    fn hard_never_forces_a_refusal() {
+        let mut pc = Pc::hard();
+        let (dirty, no) = (pc.app(EDIT, "*Без имени"), pc.app(CHAT, "Чат"));
+        let game = pc.play(GAME, "Portal 2");
+        while !pc.log.iter().any(|a| matches!(a, Act::End(_))) { pc.pass(2.0, &[no]); assert!(pc.t < 60.0); }
+        pc.plan.refused(no);
+        // окно спряталось, но ответ был «нет»
+        pc.s.wins.retain(|w| w.pid != no);
+        let a = pc.pass(30.0, &[no]);
+        assert!(!pc.log.iter().any(|x| matches!(x, Act::Kill(_)) || matches!(x, Act::End(v) if v.iter().any(|i| i.0 == dirty))));
+        for p in [dirty, no] { assert!(pc.log.iter().any(|x| matches!(x, Act::Mute(i) if i.0 == p)), "{p}"); }
+        assert!(a.iter().any(|x| matches!(x, Act::Desk(false))));
+        pc.kill(game);
+        let b = pc.pass(20.0, &[]);
+        assert!(opens(&b).is_empty());
+        assert!(b.iter().any(|x| matches!(x, Act::Say(v) if v.len() == 2)));
+    }
+
+    #[test]
+    fn hard_game_ends_while_closing() {
+        let mut pc = Pc::hard();
+        let slow = pc.app(TRAY, "");
+        let game = pc.play(GAME, "Portal 2");
+        while !pc.log.iter().any(|a| matches!(a, Act::End(_))) { pc.pass(2.0, &[slow]); assert!(pc.t < 60.0); }
+        pc.kill(game);
+        pc.pass(6.0, &[slow]);
+        pc.kill(slow);
+        assert_eq!(opens(&pc.pass(20.0, &[])), vec![TRAY]);
+        assert!(!pc.log.iter().any(|x| matches!(x, Act::Desk(_))));
+    }
+
+    #[test]
+    fn hard_store_game_keeps_the_desktop() {
+        let mut pc = Pc::hard();
+        pc.play(r"C:\Program Files\WindowsApps\Game_1.0_x64__8w\game.exe", "Игра");
+        assert!(!pc.pass(40.0, &[]).iter().any(|x| matches!(x, Act::Desk(_))));
     }
 
     fn saved(exe: &str) -> Saved { Saved { exe: exe.into(), args: "-a".into(), asked: 0 } }
