@@ -1,0 +1,20 @@
+<resources>
+    <string name="app">Mimi</string>
+    <string name="share">На компьютер с Mimi</string>
+    <color name="icon_back">#F3DCE3</color>
+    <color name="back">#F7F1F0</color>
+    <color name="accent">#CB4673</color>
+    <style name="App" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/back</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowSplashScreenBackground">@color/back</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/icon_front</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/icon_back</item>
+    </style>
+    <style name="Sheet" parent="App">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>
