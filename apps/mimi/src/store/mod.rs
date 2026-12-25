@@ -168,7 +168,9 @@ static TURN: Mutex<()> = Mutex::new(());
 fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool, first: bool) -> Result<(), String> {
     progress(Job::Resolving);
     let (url, file) = resolve(&e.source)?;
-    let dir = std::env::temp_dir().join("MimiStore");
+    // установщик с высшими правами не должен лежать там, где его подменит обычная программа. Не в папке MimiOS: ей Guard верит
+    let high = is_admin() && matches!(e.kind, Kind::Msi | Kind::Exe(_, true));
+    let dir = if high { windir() } else { std::env::temp_dir() }.join("MimiStore");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(&file);
     let mut last = 0.0f64;
@@ -192,7 +194,7 @@ fn install_entry(e: &Entry, progress: &dyn Fn(Job), cancel: &AtomicBool, first: 
     progress(Job::Installing);
     let p = path.to_string_lossy().to_string();
     let code = match e.kind {
-        Kind::Msi => run_elevated_wait("msiexec.exe", &format!("/i \"{p}\" /qn /norestart")),
+        Kind::Msi => run_elevated_wait(&windir().join(r"System32\msiexec.exe").to_string_lossy(), &format!("/i \"{p}\" /qn /norestart")),
         Kind::Exe(args, admin) => if admin && !is_admin() { if args.is_empty() { run_elevated_visible(&p, args) } else { run_elevated_wait(&p, args) } } else { run_wait(&p, args, admin) },
     };
     let _ = std::fs::remove_file(&path);

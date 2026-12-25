@@ -243,7 +243,7 @@ impl Term {
         let (body, inter) = match body.find(|c: char| ('\x20'..='\x2f').contains(&c)) { Some(i) => (&body[..i], &body[i..]), None => (body, "") };
         let flat;
         let body = if f == 'm' && body.contains(':') { flat = colons(body); &flat } else { body };
-        let ps: Vec<usize> = body.split([';', ':']).map(|s| s.parse().unwrap_or(0)).collect();
+        let ps: Vec<usize> = body.split([';', ':']).map(|s| s.parse::<usize>().unwrap_or(0).min(65535)).collect();
         let n = |i: usize, d: usize| ps.get(i).copied().filter(|v| *v > 0).unwrap_or(d);
         let (cols, rows) = (self.cols, self.rows);
         if private && !matches!(f, 'h' | 'l') { return; }
@@ -405,6 +405,15 @@ mod tests {
         assert_eq!(t.mouse_event(65, 0, 0, true).unwrap(), [0x1b, b'[', b'M', 97, 33, 33]);
         t.feed(b"\x1b[?1002l\x1b[?1049l");
         assert!(!t.alt_on && t.mouse_event(64, 0, 0, true).is_none());
+    }
+
+    /// огромные числа из вывода программы не должны переполнять сложение
+    #[test]
+    fn huge_numbers() {
+        for f in ('@'..='~').filter(|f| *f != '[') {
+            let mut t = Term::new(10, 4);
+            t.feed(format!("abc\x1b[2;3H\x1b[{0}{f}\x1b[2;3H\x1b[{0};{0}{f}\x1b[2;3H\x1b[3;{0}{f}x", usize::MAX).as_bytes());
+        }
     }
 
     #[test]

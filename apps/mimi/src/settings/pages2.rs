@@ -360,7 +360,7 @@ impl Settings {
         if button(ui, x + w - 236.0, y + 33.0, 216.0, 38.0, "Синхронизировать время", Btn::Outline) {
             let h = self.hwnd;
             host::later(move || {
-                let r = run_elevated_wait("cmd.exe", "/c sc config w32time start= demand >nul & net start w32time >nul 2>&1 & w32tm /resync /force");
+                let r = run_elevated_wait(&windir().join(r"System32\cmd.exe").to_string_lossy(), "/c sc config w32time start= demand >nul & net start w32time >nul 2>&1 & w32tm /resync /force");
                 host::with_view(h, |v| { let s = unsafe { &mut *(v as *mut dyn View as *mut Settings) }; s.toast(if r == Some(0) { "Часы сверены с интернетом." } else { "Не получилось: нет интернета или прав." }); });
                 host::redraw(h);
             });

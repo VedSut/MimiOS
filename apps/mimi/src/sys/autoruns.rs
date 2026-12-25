@@ -40,7 +40,7 @@ fn hive(r: HKEY) -> &'static str { if r == HKLM { "HKLM" } else { "HKCU" } }
 fn program(cmd: &str) -> String {
     let e = guard::target(cmd);
     if !e.to_lowercase().ends_with(r"\rundll32.exe") { return e; }
-    let low = cmd.to_lowercase();
+    let low = cmd.to_ascii_lowercase();
     let rest = low.find("rundll32").map(|i| cmd[i + 8..].trim_start_matches(".exe").trim_start_matches(".EXE").trim_start_matches('"').trim()).unwrap_or("");
     let dll = if let Some(q) = rest.strip_prefix('"') { q.split('"').next() } else { rest.split(',').next() }.unwrap_or("").trim();
     if dll.is_empty() { e } else { guard::target(&format!("\"{}\"", expand_env(dll))) }
@@ -130,6 +130,10 @@ fn services(v: &mut Vec<Entry>) {
         let (cat, place) = if driver { (Cat::Driver, "Драйвер") } else { (Cat::Service, "Служба") };
         let mut e = entry(cat, name, place, if path.is_empty() { exe.clone() } else { path }, exe, !off, n, Kind::Service(start));
         if driver && start == 0 { e.lock = Some("Нужен при запуске"); }
+        // служба из приложения Магазина: менять её Windows разрешает только своему установщику, администратору отказывает
+        if !off && is_admin() && reg_str(HKLM, &k, "PackageFullName").is_some() && !with_service(&e.id, |_| true) {
+            (e.place, e.lock) = ("Служба приложения: Windows не даёт её выключить", Some("Часть приложения"));
+        }
         v.push(e);
     }
 }
@@ -260,11 +264,18 @@ fn flip(root: HKEY, path: &str, name: &str, back: Option<&str>, on: bool) -> boo
 fn start_type(name: &str, start: u32) -> bool {
     use windows_sys::Win32::System::Services::*;
     let nul = std::ptr::null;
+    with_service(name, |s| unsafe { ChangeServiceConfigW(s, SERVICE_NO_CHANGE, start, SERVICE_NO_CHANGE, nul(), nul(), std::ptr::null_mut(), nul(), nul(), nul(), nul()) != 0 })
+}
+
+/// служба, открытая с правом менять её запуск; false — такого права не дали
+fn with_service(name: &str, f: impl FnOnce(windows_sys::Win32::System::Services::SC_HANDLE) -> bool) -> bool {
+    use windows_sys::Win32::System::Services::*;
+    let nul = std::ptr::null;
     unsafe {
         let m = OpenSCManagerW(nul(), nul(), SC_MANAGER_CONNECT);
         if m.is_null() { return false; }
         let s = OpenServiceW(m, wide(name).as_ptr(), SERVICE_CHANGE_CONFIG);
-        let ok = !s.is_null() && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, start, SERVICE_NO_CHANGE, nul(), nul(), std::ptr::null_mut(), nul(), nul(), nul(), nul()) != 0;
+        let ok = !s.is_null() && f(s);
         if !s.is_null() { CloseServiceHandle(s); }
         CloseServiceHandle(m);
         ok
@@ -286,6 +297,7 @@ mod tests {
         let w = windir().to_string_lossy().to_lowercase();
         assert_eq!(program(r#"rundll32.exe "C:\My App\a.dll",Start /x"#).to_lowercase(), r"c:\my app\a.dll");
         assert_eq!(program(r"%windir%\system32\rundll32.exe C:\a\b.dll,Start").to_lowercase(), r"c:\a\b.dll");
+        assert_eq!(program(r#""C:\İя\rundll32.exe" C:\a\b.dll,Start"#).to_lowercase(), r"c:\a\b.dll");
         assert_eq!(program(r#""C:\Program Files\X\x.exe" -min"#), r"C:\Program Files\X\x.exe");
         assert_eq!(file(r"\??\C:\Program Files\X\x.sys"), r"C:\Program Files\X\x.sys");
         assert_eq!(file(r"\SystemRoot\System32\drivers\x.sys").to_lowercase(), format!(r"{w}\system32\drivers\x.sys"));

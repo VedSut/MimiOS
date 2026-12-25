@@ -144,7 +144,7 @@ fn answer(mut c: TcpStream, key: &str, sh: &Mutex<Shared>, stop: &AtomicBool, di
         ("POST", r) if r.starts_with("up?n=") => {
             let Some(size) = field("Content-Length").and_then(|v| v.parse::<u64>().ok()) else { return say(&mut c, "411 Length Required", text, b"") };
             std::fs::create_dir_all(dir)?;
-            if room(dir).is_some_and(|r| r < size + (1 << 30)) { return say(&mut c, "507 Insufficient Storage", text, "На компьютере мало места".as_bytes()); }
+            if room(dir).is_some_and(|r| r < size.saturating_add(1 << 30)) { return say(&mut c, "507 Insufficient Storage", text, "На компьютере мало места".as_bytes()); }
             let name = clean(&unescape(&r[5..]));
             let part = dir.join(format!("{}.part", token()));
             let r = (|| -> std::io::Result<()> {
