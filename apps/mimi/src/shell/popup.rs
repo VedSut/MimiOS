@@ -3,7 +3,7 @@
 use super::with;
 use crate::gfx::{Img, Rgba, F};
 use crate::host::{self, Cursor, Spec, Ui, View};
-use crate::sys::{audio, net};
+use crate::sys::{audio, mixer, net};
 use crate::util::*;
 use crate::widgets::*;
 use windows_sys::Win32::Foundation::*;
@@ -30,6 +30,12 @@ pub struct Popup {
     schemes: Vec<crate::settings::sysopts::Scheme>,
     bright: f32,
     timer_text: TextEdit,
+    /// громкость программ, пока открыто окно звука
+    mixer: Option<mixer::Mixer>,
+    sc: Scroll,
+    ld: crate::icons::Loader,
+    /// под сколько программ подогнана высота окна
+    fit: usize,
 }
 
 const PAD: f32 = 16.0;
@@ -37,12 +43,35 @@ const PAD: f32 = 16.0;
 pub fn create() -> HWND {
     let mut sp = Spec::layered("MimiPopup");
     sp.noactivate = false;
+    host::create(sp, Box::new(blank(Kind::Calendar)))
+}
+
+fn blank(kind: Kind) -> Popup {
     let st = local_time();
-    host::create(sp, Box::new(Popup {
-        kind: Kind::Calendar, tray: Vec::new(), tray_img: Vec::new(), wifi: Vec::new(), has_wifi: false, devices: Vec::new(),
+    Popup {
+        kind, tray: Vec::new(), tray_img: Vec::new(), wifi: Vec::new(), has_wifi: false, devices: Vec::new(),
         pw: TextEdit { password: true, ..Default::default() }, pw_for: None, msg: String::new(), cal: (st.wYear as i32, st.wMonth as i32),
         shown_at: 0.0, vol: 0.5, muted: false, titles: Vec::new(), schemes: Vec::new(), bright: 0.5, timer_text: TextEdit::default(),
-    }))
+        mixer: None, sc: Scroll::default(), ld: crate::icons::Loader::new(std::ptr::null_mut()), fit: 0,
+    }
+}
+
+/// высота строки программы в окне звука
+const APP_H: f32 = 52.0;
+/// сколько добавляют к окну звука программы: больше пяти — прокрутка
+fn apps_h(n: usize) -> f32 { if n == 0 { 0.0 } else { 4.0 + n.min(5) as f32 * APP_H } }
+
+/// программ со звуком стало больше или меньше: низ окна на месте, двигается верх
+fn refit(n: usize) {
+    let h = with(|s| s.popup);
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(h, &mut rc); }
+    let s = host::dpi_scale(h);
+    let devs = host::with_view(h, |v| unsafe { &*(v as *mut dyn View as *mut Popup) }.devices.len()).unwrap_or(0);
+    // на низком экране список короче и прокручивается
+    let ph = (((size(&Kind::Vol, devs).1 + apps_h(n) + PAD * 2.0) * s) as i32).min(rc.bottom - primary_monitor().top);
+    host::place(h, rc.left, rc.bottom - ph, rc.right - rc.left, ph);
+    host::redraw(h);
 }
 
 fn size(k: &Kind, n: usize) -> (f32, f32) {
@@ -70,7 +99,7 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
             if let (Kind::Periph(a), Kind::Periph(b)) = (&p.kind, &kind) { return a == b; }
             std::mem::discriminant(&p.kind) == std::mem::discriminant(&kind)
         }).unwrap_or(false);
-        host::hide(h);
+        close();
         if same { return; }
     }
     super::start::hide();
@@ -99,6 +128,9 @@ pub fn open(kind: Kind, ax: i32, ay: i32) {
                 let (v, m) = audio::get().unwrap_or((0.0, true));
                 p.vol = v;
                 p.muted = m;
+                p.fit = 0;
+                p.sc.reset();
+                p.mixer = Some(mixer::Mixer::open(h as isize));
             }
             Kind::Calendar => {
                 let st = local_time();
@@ -145,6 +177,8 @@ pub fn close() {
     let h = with(|s| s.popup);
     host::hide(h);
     host::kill_timer(h, 7);
+    // вместе с окном кончается и опрос программ
+    host::with_view(h, |v| unsafe { &mut *(v as *mut dyn View as *mut Popup) }.mixer = None);
 }
 
 fn days_in(y: i32, m: i32) -> i32 {
@@ -313,7 +347,47 @@ impl Popup {
             }
             cy += 44.0;
         }
+        self.vol_apps(ui, x, cy, w, y + h - 56.0);
         if button(ui, x + 12.0, y + h - 50.0, w - 24.0, 38.0, "Настройки звука", Btn::Soft) { host::later(|| { close(); spawn_mimi(&["--settings", "sound"]); }); }
+    }
+
+    /// программы, у которых сейчас есть звук: от cy до bottom
+    fn vol_apps(&mut self, ui: &mut Ui, x: f32, cy: f32, w: f32, bottom: f32) {
+        use super::apps::{draw_icon, exe_key, IconSrc};
+        let p = ui.p;
+        let Some(m) = &mut self.mixer else { return };
+        // пока тянут ползунок, новости подождут
+        if ui.inp.active == 0 && m.pump() {
+            with(|s| for a in &mut m.list { if let Some(c) = s.apps.iter().find(|c| c.key == a.key && !c.has_args) { a.name = c.name.clone(); } });
+            m.list.sort_by_key(|a| (a.key == mixer::SYSTEM, a.name.to_lowercase()));
+        }
+        if ui.inp.released { ui.animate(); }
+        let n = m.list.len();
+        if n != self.fit { self.fit = n; host::later(move || refit(n)); }
+        let (top, lh) = (cy + 24.0, bottom - cy - 24.0);
+        // окно ещё не подросло под список
+        if n == 0 || lh < APP_H { return; }
+        label(ui.c, x + 16.0, cy + 14.0, "Программы", p.muted);
+        let off = scroll_begin(ui, 602, &mut self.sc, x, top, w - 2.0, lh);
+        self.ld.set_hwnd(ui.hwnd);
+        // строка, наполовину ушедшая под край, не ловит щелчки за пределами списка
+        let (used, seen) = (ui.inp.used, ui.inside(x, top, w, lh));
+        if !seen { ui.inp.used = true; }
+        let own = exe_key(&mimi_exe().to_string_lossy());
+        for (i, a) in m.list.clone().into_iter().enumerate() {
+            let ry = top + i as f32 * APP_H - off;
+            if ry + APP_H <= top || ry >= top + lh { continue; }
+            let src = if a.key == mixer::SYSTEM { IconSrc::Glyph(Ic::Bell) } else if a.key == own { IconSrc::Glyph(Ic::Paw) } else { IconSrc::Shell(a.path.clone()) };
+            draw_icon(ui.c, &mut self.ld, &src, &a.name, x + 14.0, ry + 11.0, 30.0, &p);
+            let mut v = a.vol;
+            ui.c.text_right(F::Bold, 12.5, x + w - 62.0, ry + 19.0, p.muted, &format!("{}%", (v * 100.0).round()));
+            ui.c.text_fit(F::Semi, 13.5, x + 56.0, ry + 19.0, w - 56.0 - 108.0, p.ink, &a.name);
+            if slider(ui, id(&a.key), x + 66.0, ry + 24.0, w - 66.0 - 72.0, &mut v) { m.set(&a.key, mixer::Set::Vol(v)); }
+            let quiet = a.muted || v < 0.005;
+            if icon_button(ui, x + w - 50.0, ry + 10.0, 34.0, if quiet { Ic::Mute } else { Ic::Speaker(2) }, if quiet { p.accent } else { p.ink }) { m.set(&a.key, mixer::Set::Mute(!a.muted)); ui.animate(); }
+        }
+        ui.inp.used = used || (seen && ui.inp.used);
+        scroll_end(ui, 602, &mut self.sc, x, top, w - 2.0, lh, n as f32 * APP_H);
     }
 
     fn calendar(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -628,8 +702,19 @@ mod tests {
                 let kind = Kind::Periph(id.into());
                 let (w, h) = size(&kind, v.len());
                 super::super::fake(v);
-                let mut p = Popup { kind, tray: Vec::new(), tray_img: Vec::new(), wifi: Vec::new(), has_wifi: false, devices: Vec::new(), pw: TextEdit::default(), pw_for: None, msg: String::new(), cal: (2026, 12), shown_at: 0.0, vol: 0.5, muted: false, titles: Vec::new(), schemes: Vec::new(), bright: 0.5, timer_text: TextEdit::default() };
+                let mut p = blank(kind);
                 host::snapshot(&mut p, w + PAD * 2.0, h + PAD * 2.0, 2.0, &format!("{dir}/charge{name}_{th}.png"), true, None);
+            }
+            super::super::fake(vec![]);
+            for n in [1, 3, 7] {
+                let list = [(r"C:\Windows\explorer.exe", "Проводник"), (r"C:\Windows\notepad.exe", "Программа с очень длинным названием, которое не помещается"), (r"C:\x\discord.exe", "Discord"), (r"C:\x\cs2.exe", "Counter-Strike 2"), (r"C:\x\a.exe", "Firefox"), (r"C:\x\b.exe", "Spotify"), (mixer::SYSTEM, "Звуки Windows")];
+                let app = |(i, (path, name)): (usize, (&str, &str))| mixer::App { key: path.to_lowercase(), path: path.into(), name: name.into(), vol: [1.0, 0.35, 0.6, 0.0][i % 4], muted: i % 3 == 1 };
+                let mut p = blank(Kind::Vol);
+                p.fit = n;
+                p.devices = ["Динамики (Realtek)", "Наушники (USB)"].iter().enumerate().map(|(i, d)| audio::Device { id: i.to_string(), name: d.to_string(), default: i == 0 }).collect();
+                p.mixer = Some(mixer::Mixer::fake(list.into_iter().enumerate().skip(7 - n).map(app).collect()));
+                let (w, h) = size(&Kind::Vol, 2);
+                host::snapshot(&mut p, w + PAD * 2.0, h + apps_h(n) + PAD * 2.0, 2.0, &format!("{dir}/vol{n}_{th}.png"), true, None);
             }
         }
     }

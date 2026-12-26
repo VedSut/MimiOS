@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 const PKEY_FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 
-fn enumerator() -> Option<IMMDeviceEnumerator> {
+pub(super) fn enumerator() -> Option<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
 }
 
