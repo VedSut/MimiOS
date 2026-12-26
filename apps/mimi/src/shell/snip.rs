@@ -213,12 +213,12 @@ fn finish(r: RECT) {
     let saved = crop.save_png(&path).is_ok();
     let copied = copy_image(&crop);
     if !saved {
-        super::notify::push(if copied { "Снимок только в буфере" } else { "Снимок не сохранился" }, "Не получилось записать файл в «Снимки экрана»: проверьте место на диске и доступ к папке.", "", None);
+        super::notify::here(if copied { "Снимок только в буфере" } else { "Снимок не сохранился" }, "Не получилось записать файл в «Снимки экрана»: проверьте место на диске и доступ к папке.", "", None);
         return;
     }
     let p = path.to_string_lossy().to_string();
     crate::sounds::play_any("snip");
-    super::notify::push("Снимок готов", if copied { "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint." } else { "Сохранён в «Снимки экрана», но буфер был занят. Нажмите, чтобы открыть в Paint." }, &format!("paint:{p}"), Some(&p));
+    super::notify::here("Снимок готов", if copied { "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint." } else { "Сохранён в «Снимки экрана», но буфер был занят. Нажмите, чтобы открыть в Paint." }, &format!("paint:{p}"), Some(&p));
     crate::pet::remark(["Щёлк! Красиво получилось.", "Сохранила снимок!", "Щёлк!"][rand_u32() as usize % 3], false);
 }
 

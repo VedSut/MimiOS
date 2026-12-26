@@ -39,6 +39,9 @@ class Store(ctx: Context) {
 
     /** на компьютере разрешена связь вне дома: только тогда телефон обращается к посреднику */
     var far: Boolean get() = p.getBoolean("far", false); set(v) = p.edit().putBoolean("far", v).apply()
+    /** показывать ли уведомления этого вида; вид — канал из Notes */
+    fun wants(kind: String) = p.getBoolean("note.$kind", true)
+    fun want(kind: String, on: Boolean) = p.edit().putBoolean("note.$kind", on).apply()
     var events: String get() = p.getString("events", "[]") ?: "[]"; set(v) = p.edit().putString("events", v).apply()
     var checked: Long get() = p.getLong("checked", 0); set(v) = p.edit().putLong("checked", v).apply()
     var fresh: String get() = p.getString("fresh", "") ?: ""; set(v) = p.edit().putString("fresh", v).apply()

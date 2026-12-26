@@ -96,7 +96,7 @@ pub fn replay_said(s: &str) {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             crate::sys::diary::mark("clip");
             stats::flash("Откат сохранён", &name, true);
-            super::notify::push("Откат сохранён", &name, &format!("open:{v}"), None);
+            super::notify::here("Откат сохранён", &name, &format!("open:{v}"), None);
         }
         "failed" => stats::flash("Откат не сохранился", v, false),
         "broken" => super::notify::push("Откаты не записываются", "Видеокарта не смогла начать запись. Проверь, стоит ли её драйвер.", "settings:drivers", None),

@@ -69,8 +69,14 @@ pub fn mark_read() { UNREAD.with(|u| u.set(0)); }
 pub fn clear() { HISTORY.with(|h| h.borrow_mut().clear()); UNREAD.with(|u| u.set(0)); }
 pub fn remove(id: u64) { HISTORY.with(|h| h.borrow_mut().retain(|n| n.id != id)); }
 
-/// показать уведомление (поток оболочки)
+/// показать уведомление здесь и на телефоне (поток оболочки)
 pub fn push(title: &str, body: &str, action: &str, image: Option<&str>) {
+    super::phone::note(title, body);
+    here(title, body, action, image);
+}
+
+/// только на компьютере: ответ на то, что человек сам сейчас здесь сделал
+pub fn here(title: &str, body: &str, action: &str, image: Option<&str>) {
     let st = local_time();
     let id = NEXT.with(|n| { let v = n.get(); n.set(v + 1); v });
     let note = Note { id, title: title.into(), body: body.into(), action: action.into(), image: image.map(|s| s.to_string()), time: format!("{:02}:{:02}", st.wHour, st.wMinute) };
@@ -78,7 +84,6 @@ pub fn push(title: &str, body: &str, action: &str, image: Option<&str>) {
     UNREAD.with(|u| u.set(u.get() + 1));
     let dock = super::try_with(|s| s.dock).unwrap_or(std::ptr::null_mut());
     if !dock.is_null() { host::redraw(dock); }
-    super::phone::note(title, body);
     if quiet() { return; }
     if flag("Voice", true) && flag("NoteSound", true) { crate::sounds::play("notify"); }
     let now = host::now();

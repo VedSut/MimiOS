@@ -110,5 +110,19 @@ class ScreensTest {
         assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, nm.getNotificationChannel(n.channelId).importance)
         Notes.guard(c, emptyList())
         assertTrue(nm.activeNotifications.isEmpty())
+        // выключенный вид пропадает из шторки и больше не приходит, остальные приходят
+        fun kinds() = nm.activeNotifications.map { it.notification.channelId }
+        Notes.note(c, "Таймер", "Прошло 25 минут")
+        Notes.want(c, "mimi", false)
+        Notes.note(c, "Таймер", "Прошло 25 минут")
+        Notes.files(c, listOf(PcFile(1, "Отчёт.docx", 1)))
+        assertEquals(listOf("files"), kinds())
+        Notes.want(c, "guard", false)
+        Notes.guard(c, listOf(quest))
+        assertEquals(listOf("files"), kinds())
+        Pc.quests.value = listOf(quest)
+        Notes.want(c, "guard", true)
+        assertEquals(setOf("files", "guard"), kinds().toSet())
+        Pc.quests.value = emptyList()
     }
 }

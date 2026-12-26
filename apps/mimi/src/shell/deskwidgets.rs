@@ -315,7 +315,7 @@ impl View for Widgets {
                 host::later(|| {
                     set_flag("Widgets", false);
                     sync();
-                    super::notify::push("Виджеты спрятаны", "Вернуть их можно в Mimi Settings, раздел «Возможности оболочки».", "", None);
+                    super::notify::here("Виджеты спрятаны", "Вернуть их можно в Mimi Settings, раздел «Возможности оболочки».", "", None);
                 });
             }
         }

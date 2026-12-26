@@ -206,6 +206,15 @@ fun Setup(app: App, fresh: kotlin.Pair<String, String>?, found: (kotlin.Pair<Str
                 if (!notes) { Line("Уведомления выключены", "Без них вопросы Guard не придут", Icons.Rounded.NotificationsOff); Button("Разрешить уведомления", Modifier.fillMaxWidth()) { if (Build.VERSION.SDK_INT >= 33) perm.launch(Manifest.permission.POST_NOTIFICATIONS) else c.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)) } }
                 if (!free) { Line("Android усыпляет Mimi", "Когда экран выключен, вопросы Guard могут опаздывать", Icons.Rounded.BatterySaver); Button("Не усыплять", Modifier.fillMaxWidth(), if (notes) Look.Main else Look.Soft) { runCatching { c.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + c.packageName))) } } }
             }
+            Head("Уведомления")
+            Card {
+                for (k in Notes.KINDS) {
+                    val ch = remember { c.getSystemService(android.app.NotificationManager::class.java).getNotificationChannel(k) }
+                    var on by remember { mutableStateOf(app.store.wants(k)) }
+                    Line(ch.name.toString(), ch.description) { Switch(on, ch.name.toString()) { on = !on; Notes.want(c, k, on) } }
+                }
+                T("Выключенное не появится в шторке. Вопросы Guard и сообщения останутся в «Событиях», файлы — в «Обмене».", 13.sp, M, pal.muted, Modifier.padding(top = 6.dp))
+            }
             Head("Компьютер")
             Card {
                 Line(app.store.pc?.name?.ifEmpty { null } ?: "Компьютер", app.store.pc?.let { "Последний адрес ${it.host}" } ?: "Не подключён", Icons.Rounded.Computer)
