@@ -15,7 +15,7 @@ const GAP: f32 = 12.0;
 const NOTES_MAX: usize = 6;
 
 #[derive(Clone, Default)]
-struct Weather { temp: String, feels: String, text: String, place: String, sym: String }
+pub struct Weather { temp: String, feels: String, text: String, place: String, sym: String }
 
 struct Note { text: String, done: bool }
 
@@ -81,7 +81,7 @@ fn create() {
     host::set_timer(h, 2, 30 * 60_000);
     host::set_timer(h, 3, 400);
     host::show(h, false);
-    unsafe { SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    unsafe { SetWindowPos(h, crate::sys::desktop::bottom(h), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     fetch(h);
 }
 
@@ -111,24 +111,26 @@ fn fetch(h: HWND) {
     slot.lock().unwrap().1 = true;
     let hw = h as isize;
     std::thread::spawn(move || {
-        // wttr.in сам определяет город; метрические единицы, подписи по-русски
-        let r = crate::sys::http::get_text("https://wttr.in/?format=%t|%f|%C|%l|%x&lang=ru&m", None);
-        if let Ok(t) = r {
-            let f: Vec<&str> = t.trim().split('|').collect();
-            if f.len() >= 5 && !t.contains('<') {
-                let clean = |s: &str| s.trim().trim_start_matches('+').replace("°C", "°");
-                let place = f[3].split(',').next().unwrap_or("").trim().to_string();
-                slot.lock().unwrap().0 = Some(Weather {
-                    temp: clean(f[0]), feels: clean(f[1]), text: f[2].trim().to_string(), place,
-                    sym: f[4].trim().to_string(),
-                });
-            }
-        }
+        if let Some(w) = load() { slot.lock().unwrap().0 = Some(w); }
         let fail = { let mut g = slot.lock().unwrap(); g.1 = false; g.0.is_none() };
         // без интернета при входе — ещё раз через минуту, а не через полчаса
         if fail { unsafe { PostMessageW(hw as HWND, MSG_REFETCH, 0, 0); } }
         host::redraw(hw as HWND);
     });
+}
+
+/// Спросить погоду; ждёт сеть, поэтому не из потока окна. О ней узнают и живые обои
+pub fn load() -> Option<Weather> {
+    crate::wall::asked();
+    // wttr.in сам определяет город; метрические единицы, подписи по-русски
+    let t = crate::sys::http::get_text("https://wttr.in/?format=%t|%f|%C|%l|%x&lang=ru&m", None).ok()?;
+    let f: Vec<&str> = t.trim().split('|').collect();
+    if f.len() < 5 || t.contains('<') { return None; }
+    let clean = |s: &str| s.trim().trim_start_matches('+').replace("°C", "°");
+    let place = f[3].split(',').next().unwrap_or("").trim().to_string();
+    let w = Weather { temp: clean(f[0]), feels: clean(f[1]), text: f[2].trim().to_string(), place, sym: f[4].trim().to_string() };
+    crate::wall::outside(kind(&w.text, &w.sym));
+    Some(w)
 }
 
 /// состояние по тексту (русскому или английскому, если перевода нет) и по символу wttr
@@ -336,14 +338,15 @@ impl View for Widgets {
             let fg = unsafe { GetForegroundWindow() };
             let desk = !fg.is_null() && (super::hook::class_is(fg, "WorkerW") || super::hook::class_is(fg, "Progman"));
             let want = desk || fg == hwnd;
-            if want != self.over {
+            // слой значков мог подняться над виджетами: Проводник переносит его, когда меняются или оживают обои
+            if want != self.over || (!want && crate::sys::desktop::sunk(hwnd)) {
                 self.over = want;
                 unsafe {
                     if want {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     } else {
-                        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        SetWindowPos(hwnd, crate::sys::desktop::bottom(hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     }
                 }
             }
@@ -361,7 +364,7 @@ impl View for Widgets {
         // всегда под окнами: при щелчке система поднимает окно — опускаем обратно
         if msg == WM_WINDOWPOSCHANGING {
             let wp = unsafe { &mut *(lp as *mut WINDOWPOS) };
-            if wp.flags & SWP_NOZORDER == 0 && !self.over { wp.hwndInsertAfter = HWND_BOTTOM; }
+            if wp.flags & SWP_NOZORDER == 0 && !self.over { wp.hwndInsertAfter = crate::sys::desktop::bottom(_hwnd); }
         }
         None
     }

@@ -62,7 +62,7 @@ impl Cfg {
 
 /// Какой Mimi.exe запущен: версия и время файла. После обновления процесс записи остаётся прежним,
 /// пока его не сменить, и по этой строке его видно. Читается один раз: потом под тем же именем лежит уже другой файл
-fn build() -> &'static str {
+pub(crate) fn build() -> &'static str {
     static B: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     B.get_or_init(|| {
         let t = std::fs::metadata(mimi_exe()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());

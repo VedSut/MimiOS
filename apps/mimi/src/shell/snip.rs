@@ -142,7 +142,7 @@ fn window_rects() -> Vec<RECT> {
     }).collect()
 }
 
-fn monitors() -> Vec<RECT> {
+pub(crate) fn monitors() -> Vec<RECT> {
     let mut v: Vec<RECT> = Vec::new();
     unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, rc: *mut RECT, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<RECT>)).push(*rc); 1 }
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut v as *mut Vec<RECT> as LPARAM); }

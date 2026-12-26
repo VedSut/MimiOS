@@ -222,6 +222,7 @@ fn watch(hwnd: HWND) {
     if a.top != was.top { set_top(hwnd, a.top); }
     if a.on != was.on { super::appbar_pos(hwnd, reserve(s)); }
     if (a.on, a.peek) != (was.on, was.peek) { host::redraw(hwnd); }
+    crate::wall::watch(with(|s| s.fullscreen), desk, &wins);
     // о программах на весь экран сообщает Проводник; пока он закрыт на время игры, смотрим сами
     if super::focus::desk::gone() {
         let fg = unsafe { GetForegroundWindow() };
@@ -653,7 +654,7 @@ impl View for Dock {
         match id {
             1 => {
                 super::hide_taskbar();
-                host::later(|| { super::focus::tick(); after_game(); });
+                host::later(|| { super::focus::tick(); after_game(); crate::wall::tick(); });
                 let a = super::poll_status();
                 let b = super::refresh_windows();
                 let t = super::tray::any();

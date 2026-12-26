@@ -32,6 +32,42 @@ pub fn listview() -> Option<(HWND, HWND)> {
     }
 }
 
+/// окно WorkerW, куда Проводник перенёс значки; None — они, как обычно, в Progman
+fn raised() -> Option<HWND> {
+    let top = unsafe { GetAncestor(listview()?.1, GA_ROOT) };
+    crate::shell::hook::class_is(top, "WorkerW").then_some(top)
+}
+
+/// За каким окном встать, чтобы оказаться под всеми окнами, но над значками: под слоем значков окно не увидит мыши
+pub fn bottom(me: HWND) -> HWND {
+    let Some(mut h) = raised() else { return HWND_BOTTOM };
+    unsafe {
+        loop {
+            h = GetWindow(h, GW_HWNDPREV);
+            if h.is_null() { return HWND_TOP; }
+            if h != me { return h; }
+        }
+    }
+}
+
+/// окно оказалось под слоем значков
+pub fn sunk(me: HWND) -> bool {
+    let Some(mut h) = raised() else { return false };
+    unsafe { while !h.is_null() { h = GetWindow(h, GW_HWNDNEXT); if h == me { return true; } } }
+    false
+}
+
+/// Слой между обычной картинкой и значками. Проводник создаёт его, когда готовится плавно сменить обои; просим о том же
+pub fn wall_layer() -> Option<HWND> {
+    unsafe {
+        let pm = FindWindowW(wide("Progman").as_ptr(), std::ptr::null());
+        if pm.is_null() { return None; }
+        for l in [0, 1] { SendMessageTimeoutW(pm, 0x052C, 0xD, l, SMTO_ABORTIFHUNG, 1000, std::ptr::null_mut()); }
+        let h = FindWindowExW(std::ptr::null_mut(), raised()?, wide("WorkerW").as_ptr(), std::ptr::null());
+        (!h.is_null()).then_some(h)
+    }
+}
+
 /// индекс значка под точкой экрана или -1 (пустое место)
 pub fn hit(lv: HWND, sx: i32, sy: i32) -> i32 {
     use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};

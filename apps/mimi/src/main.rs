@@ -9,6 +9,7 @@ mod icons;
 mod look;
 mod util;
 mod video;
+mod wall;
 mod widgets;
 mod admin;
 mod art;
@@ -68,6 +69,7 @@ fn main() {
         "--do" => greet::perform(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "--apply-look" => std::process::exit(settings::persona::apply_look(&args[1..])),
         "--replay" => replay::run(),
+        "--wall" => wall::run(),
         "--tour" => { util::shell_cmd("tour"); }
         "--admin" => std::process::exit(admin::run(&args[1..])),
         _ => util::log(&format!("unknown mode {mode}")),
