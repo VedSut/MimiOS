@@ -1,6 +1,9 @@
 //! Поиск Mimi: приложения, файлы и папки (свой индекс), настройки и команды, калькулятор, интернет.
+//! Просьбы словами («выключи через час») разбирает `say`.
 
 use super::apps::{App, IconSrc};
+use super::say::{self, Say};
+use super::wins::Win;
 use crate::util::*;
 use crate::widgets::Ic;
 use std::path::PathBuf;
@@ -8,26 +11,28 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Pick, Care(&'static str) }
+pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Pick, Care(&'static str), Say(Say) }
 
 #[derive(Clone, Debug)]
 pub enum Act { App(usize), Open(PathBuf), Cmd(Cmd), Copy(String), Web(String) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
-pub enum Section { Timer, Apps, Settings, Calc, Files, Web }
+pub enum Section { Say, Timer, Apps, Settings, Calc, Files, Web }
 
 impl Section {
     pub fn title(self) -> &'static str {
-        match self { Section::Timer => "Таймер", Section::Apps => "Приложения", Section::Settings => "Настройки и команды", Section::Calc => "Калькулятор", Section::Files => "Файлы и папки", Section::Web => "Интернет" }
+        match self { Section::Say => "Mimi", Section::Timer => "Таймер", Section::Apps => "Приложения", Section::Settings => "Настройки и команды", Section::Calc => "Калькулятор", Section::Files => "Файлы и папки", Section::Web => "Интернет" }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Hit { pub title: String, pub sub: String, pub icon: IconSrc, pub act: Act, pub section: Section, pub score: i32 }
 
-struct Entry { lc: String, path: PathBuf, dir: bool }
+/// at — когда файл изменён (для папки загрузок — появился), FILETIME
+struct Entry { lc: String, path: PathBuf, dir: bool, at: u64 }
 
-pub struct Engine { files: Arc<Mutex<Vec<Entry>>>, cmds: Vec<(String, String, Ic, Cmd)> }
+/// fresh — то, что лежит прямо в папках человека сейчас: полный список обновляется раз в 10 минут
+pub struct Engine { files: Arc<Mutex<Vec<Entry>>>, fresh: Arc<Mutex<Vec<Entry>>>, cmds: Vec<(String, String, Ic, Cmd)> }
 
 fn index_dir(dir: &std::path::Path, depth: u32, out: &mut Vec<Entry>, cap: usize) {
     if out.len() >= cap { return; }
@@ -43,7 +48,7 @@ fn index_dir(dir: &std::path::Path, depth: u32, out: &mut Vec<Entry>, cap: usize
         let dir = md.is_dir();
         if dir && matches!(name.to_lowercase().as_str(), "node_modules" | "target" | "__pycache__" | "appdata" | ".git" | "cache" | "temp" | "tmp") { continue; }
         let p = e.path();
-        out.push(Entry { lc: name.to_lowercase(), path: p.clone(), dir });
+        out.push(Entry { lc: name.to_lowercase(), path: p.clone(), dir, at: md.last_write_time() });
         if dir && depth > 0 && attr & 0x400 == 0 { index_dir(&p, depth - 1, out, cap); }
     }
 }
@@ -65,6 +70,61 @@ fn build_index() -> Vec<Entry> {
         }
     }
     out
+}
+
+/// начало сегодняшнего дня минус days суток, FILETIME
+fn day_start(days: u16) -> u64 {
+    use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    let mut t = local_time();
+    (t.wHour, t.wMinute, t.wSecond, t.wMilliseconds) = (0, 0, 0, 0);
+    let (mut u, mut f) = (t, windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
+    unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &t, &mut u); SystemTimeToFileTime(&u, &mut f); }
+    (((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64).saturating_sub(days as u64 * 864_000_000_000)
+}
+
+fn is_kind(kind: say::Kind, name: &str) -> bool {
+    use crate::files::fs;
+    let ext = fs::ext_of(name, false);
+    let e = ext.as_str();
+    match kind {
+        say::Kind::Any => !matches!(e, "tmp" | "log" | "part" | "crdownload" | "lnk"),
+        say::Kind::Photo => fs::is_image(e) && e != "ico",
+        say::Kind::Video => fs::is_video(e),
+        say::Kind::Docs => matches!(e, "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "xls" | "xlsx" | "ods" | "csv" | "ppt" | "pptx" | "odp" | "djvu" | "epub" | "fb2"),
+        say::Kind::Zip => matches!(e, "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso"),
+    }
+}
+
+/// сколько файлов показать на просьбу «найди … за …»
+const FOUND: usize = 30;
+
+/// файлы нужного вида за время [lo, hi), новые сверху
+fn pick<'a>(all: impl Iterator<Item = &'a Entry>, kind: say::Kind, lo: u64, hi: u64) -> Vec<&'a Entry> {
+    let mut v: Vec<&Entry> = all.filter(|e| !e.dir && e.at >= lo && e.at < hi && is_kind(kind, &e.lc)).collect();
+    v.sort_by(|a, b| b.at.cmp(&a.at).then(a.path.cmp(&b.path)));
+    v.dedup_by(|a, b| a.path == b.path);
+    v.truncate(FOUND);
+    v
+}
+
+fn file_icon(e: &Entry) -> IconSrc { if e.dir { IconSrc::Builtin("folder") } else { IconSrc::Shell(e.path.to_string_lossy().to_string()) } }
+
+fn file_hit(e: &Entry, sub: String, score: i32) -> Hit {
+    Hit { title: e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), sub, icon: file_icon(e), act: Act::Open(e.path.clone()), section: Section::Files, score }
+}
+
+fn folder_of(e: &Entry) -> String { e.path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default() }
+
+fn say_icon(s: &Say) -> Ic {
+    use super::remind::Power;
+    match s {
+        Say::Power(p, say::When::Now) => match p { Power::Off => Ic::Power, Power::Restart => Ic::Restart, Power::Sleep => Ic::Sleep, Power::Lock => Ic::Lock },
+        Say::Power(..) => Ic::Clock,
+        Say::Volume(say::Vol::Mute(true)) | Say::AppVolume(_, say::Vol::Mute(true)) => Ic::Mute,
+        Say::Volume(_) | Say::AppVolume(..) => Ic::Speaker(2),
+        Say::Files { .. } | Say::Show(_) => Ic::Search,
+        _ => Ic::Paw,
+    }
 }
 
 fn cmd_list() -> Vec<(String, String, Ic, Cmd)> {
@@ -117,26 +177,57 @@ impl Engine {
         let files = Arc::new(Mutex::new(Vec::new()));
         let f2 = files.clone();
         std::thread::spawn(move || loop {
-            let idx = build_index();
+            // тесты не читают папки человека
+            let idx = if cfg!(test) { Vec::new() } else { build_index() };
             // прежний список освобождаем уже без замка: поиск в это время не остался бы без файлов
             drop(f2.lock().map(|mut f| std::mem::replace(&mut *f, idx)));
             // первый список нужен скоро, а обновления раз в 10 минут не должны отбирать диск у игры
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
             std::thread::sleep(std::time::Duration::from_secs(600));
         });
-        Engine { files, cmds: cmd_list() }
+        Engine { files, fresh: Default::default(), cmds: cmd_list() }
     }
 
-    pub fn query(&self, q: &str, apps: &[App]) -> Vec<Hit> {
+    /// перечитать папки, где обычно появляются новые файлы (при открытии поиска)
+    pub fn freshen(&self) {
+        let fresh = self.fresh.clone();
+        std::thread::spawn(move || {
+            use std::os::windows::fs::MetadataExt;
+            let d = user_dirs();
+            let mut v = Vec::new();
+            index_dir(&d.downloads, 0, &mut v, 3000);
+            // у скачанного время изменения бывает с сайта: важнее, когда файл появился здесь
+            for e in &mut v { if let Ok(m) = std::fs::metadata(&e.path) { e.at = e.at.max(m.creation_time()); } }
+            for d in [d.desktop, d.documents, d.pictures, d.videos] { let cap = v.len() + 3000; index_dir(&d, 0, &mut v, cap); }
+            if let Ok(mut f) = fresh.lock() { *f = v; }
+        });
+    }
+
+    /// файлы на просьбу «найди … за …»: строка Mimi и сами файлы
+    fn found(&self, s: &Say, hits: &mut Vec<Hit>) {
+        let Say::Files { kind, from, to, got } = s else { return };
+        let (lo, hi) = (day_start(*from), if *to == 0 { u64::MAX } else { day_start(*to - 1) });
+        let (Ok(fresh), Ok(files)) = (self.fresh.try_lock(), self.files.try_lock()) else { return };
+        let dl = got.then(|| user_dirs().downloads);
+        let v = match &dl { Some(d) => pick(fresh.iter().filter(|e| e.path.starts_with(d)), *kind, lo, hi), None => pick(fresh.iter().chain(files.iter()), *kind, lo, hi) };
+        let (title, sub, act) = match v.first() {
+            Some(e) => (format!("Mimi: нашла {}", s.title()), format!("{}. Enter — показать самый новый в папке", if v.len() == FOUND { format!("{FOUND} самых новых") } else { plural(v.len(), "файл", "файла", "файлов") }), Say::Show(e.path.to_string_lossy().to_string())),
+            None => (format!("Mimi: не нашла {}", s.title()), "Новые файлы вне основных папок появляются в поиске в течение 10 минут".into(), s.clone()),
+        };
+        hits.push(Hit { title, sub, icon: IconSrc::Glyph(say_icon(s)), act: Act::Cmd(Cmd::Say(act)), section: Section::Say, score: 120 });
+        for (i, e) in v.into_iter().enumerate() { hits.push(file_hit(e, format!("{} · {}", fmt_filetime(e.at), folder_of(e)), 100 - i as i32)); }
+    }
+
+    pub fn query(&self, q: &str, apps: &[App], wins: &[Win]) -> Vec<Hit> {
         let q = q.trim();
         if q.is_empty() { return Vec::new(); }
-        let mut hits = self.run(q, apps);
+        let mut hits = self.run(q, apps, wins);
         let strong = hits.iter().any(|h| h.score >= 60 && h.section != Section::Web);
         if !strong {
             // набрано не в той раскладке
             let alt = swap_layout(q);
             if alt != q {
-                let mut more = self.run(&alt, apps);
+                let mut more = self.run(&alt, apps, wins);
                 more.retain(|h| h.section != Section::Web && h.section != Section::Calc);
                 for h in &mut more { h.score -= 5; }
                 hits.extend(more);
@@ -146,17 +237,23 @@ impl Engine {
         // ограничения по разделам
         let mut out = Vec::new();
         let mut cnt = std::collections::HashMap::new();
+        let asked = hits.iter().any(|h| matches!(h.act, Act::Cmd(Cmd::Say(Say::Show(_)))));
         for h in hits {
             let n = cnt.entry(h.section).or_insert(0);
-            let lim = match h.section { Section::Apps => 6, Section::Files => 7, Section::Settings => 5, _ => 2 };
+            let lim = match h.section { Section::Apps => 6, Section::Files if asked => FOUND, Section::Files => 7, Section::Settings => 5, _ => 2 };
             if *n < lim && !out.iter().any(|o: &Hit| o.title == h.title && o.section == h.section) { *n += 1; out.push(h); }
         }
         out
     }
 
-    fn run(&self, q: &str, apps: &[App]) -> Vec<Hit> {
+    fn run(&self, q: &str, apps: &[App], wins: &[Win]) -> Vec<Hit> {
         let ql = q.to_lowercase();
         let mut hits = Vec::new();
+        match say::parse(q, &say::progs(apps, wins)) {
+            Some(s @ Say::Files { .. }) => self.found(&s, &mut hits),
+            Some(s) => hits.push(Hit { title: format!("Mimi: {}", s.title()), sub: s.hint().into(), icon: IconSrc::Glyph(say_icon(&s)), act: Act::Cmd(Cmd::Say(s)), section: Section::Say, score: 120 }),
+            None => {}
+        }
         match super::remind::parse(q) {
             Some(super::remind::Parsed::In(secs, text)) => {
                 let title = if text.is_empty() { format!("Таймер на {}", super::remind::fmt_dur(secs)) } else { format!("Напомнить: {text}") };
@@ -193,12 +290,7 @@ impl Engine {
                 }
                 fh.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.lc.len().cmp(&b.1.lc.len())));
                 for (sc, e) in fh.into_iter().take(12) {
-                    let name = e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    let parent = e.path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                    let ext = e.path.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    let icon = if e.dir { IconSrc::Builtin("folder") } else { IconSrc::Shell(e.path.to_string_lossy().to_string()) };
-                    let _ = ext;
-                    hits.push(Hit { title: name, sub: parent, icon, act: Act::Open(e.path.clone()), section: Section::Files, score: sc });
+                    hits.push(file_hit(e, folder_of(e), sc));
                 }
             }
         }
@@ -329,4 +421,39 @@ pub fn fmt_num(v: f64) -> String {
     let s = format!("{:.10}", v);
     let s = s.trim_end_matches('0').trim_end_matches('.');
     s.replace('.', ",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::remind::Power;
+
+    fn entry(path: &str, at: u64) -> Entry { let p = PathBuf::from(path); Entry { lc: p.file_name().unwrap().to_string_lossy().to_lowercase(), path: p, dir: false, at } }
+
+    fn engine(files: Vec<Entry>) -> Engine { Engine { files: Arc::new(Mutex::new(files)), fresh: Default::default(), cmds: cmd_list() } }
+
+    #[test]
+    fn files_by_time_and_kind() {
+        let (now, day) = (day_start(0), 864_000_000_000);
+        let e = engine(vec![entry(r"C:\a\Старое.jpg", now - 9 * day), entry(r"C:\a\Вчера.jpg", now - 5), entry(r"C:\a\Сегодня.jpg", now + 5), entry(r"C:\a\Сегодня.pdf", now + 6), entry(r"C:\a\x.tmp", now + 7)]);
+        // тот же файл из свежего списка второй раз не показывается
+        *e.fresh.lock().unwrap() = vec![entry(r"C:\a\Сегодня.jpg", now + 5)];
+        let names = |q: &str| e.query(q, &[], &[]).into_iter().filter(|h| h.section == Section::Files).map(|h| h.title).collect::<Vec<_>>();
+        assert_eq!(names("найди фото за неделю"), ["Сегодня.jpg", "Вчера.jpg"]);
+        assert_eq!(names("найди вчерашний файл"), ["Вчера.jpg"]);
+        assert_eq!(names("найди файлы за сегодня"), ["Сегодня.pdf", "Сегодня.jpg"]);
+        let none = e.query("найди архивы за неделю", &[], &[]);
+        assert!(none[0].title.starts_with("Mimi: не нашла архивы"), "{}", none[0].title);
+    }
+
+    #[test]
+    fn phrase_is_first_and_the_rest_stays() {
+        let e = engine(vec![entry(r"C:\a\Громкость.mp3", 1), entry(r"C:\a\тише воды.txt", 1)]);
+        let first = |q: &str| e.query(q, &[], &[]).into_iter().next().map(|h| h.act);
+        assert!(matches!(first("выключи компьютер через час"), Some(Act::Cmd(Cmd::Say(Say::Power(Power::Off, say::When::In(3600)))))));
+        // набрано не в той раскладке
+        assert!(matches!(first("dsrk.xb pder"), Some(Act::Cmd(Cmd::Say(Say::Volume(say::Vol::Mute(true)))))));
+        assert!(matches!(first("Громкость.mp3"), Some(Act::Open(_))) && matches!(first("тише воды"), Some(Act::Open(_))));
+        assert!(matches!(first("таймер 10 минут"), Some(Act::Cmd(Cmd::Timer(600, _)))) && matches!(first("пипетка"), Some(Act::Cmd(Cmd::Pick))));
+    }
 }

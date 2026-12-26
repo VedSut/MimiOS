@@ -29,7 +29,7 @@ const W: f32 = 372.0;
 const PAD: f32 = 16.0;
 const LIFE: f64 = 6.5;
 
-struct Shown { note: Note, born: f64, dying: Option<f64>, h: f32 }
+struct Shown { note: Note, born: f64, dying: Option<f64>, h: f32, life: f64 }
 
 pub struct Toasts {
     shown: Vec<Shown>,
@@ -76,7 +76,18 @@ pub fn push(title: &str, body: &str, action: &str, image: Option<&str>) {
 }
 
 /// только на компьютере: ответ на то, что человек сам сейчас здесь сделал
-pub fn here(title: &str, body: &str, action: &str, image: Option<&str>) {
+pub fn here(title: &str, body: &str, action: &str, image: Option<&str>) { card(title, body, action, image, quiet(), LIFE); }
+
+/// показать и в игре, и в режиме «Не беспокоить»: о том, что вот-вот случится с компьютером. secs — сколько висит
+pub fn urgent(title: &str, body: &str, action: &str, secs: f64) { card(title, body, action, None, false, secs); }
+
+/// убрать карточки, которые больше ни о чём
+pub fn dismiss(action: &str) {
+    HISTORY.with(|h| h.borrow_mut().retain(|n| n.action != action));
+    with_t(|t| for s in &mut t.shown { if s.note.action == action && s.dying.is_none() { s.dying = Some(host::now()); } });
+}
+
+fn card(title: &str, body: &str, action: &str, image: Option<&str>, silent: bool, life: f64) {
     let st = local_time();
     let id = NEXT.with(|n| { let v = n.get(); n.set(v + 1); v });
     let note = Note { id, title: title.into(), body: body.into(), action: action.into(), image: image.map(|s| s.to_string()), time: format!("{:02}:{:02}", st.wHour, st.wMinute) };
@@ -84,17 +95,17 @@ pub fn here(title: &str, body: &str, action: &str, image: Option<&str>) {
     UNREAD.with(|u| u.set(u.get() + 1));
     let dock = super::try_with(|s| s.dock).unwrap_or(std::ptr::null_mut());
     if !dock.is_null() { host::redraw(dock); }
-    if quiet() { return; }
+    if silent { return; }
     if flag("Voice", true) && flag("NoteSound", true) { crate::sounds::play("notify"); }
     let now = host::now();
     with_t(|t| {
         if let Some(path) = &note.image {
             if let Some(img) = thumb(path, 112) { t.imgs.insert(note.id, Rc::new(img)); }
         }
-        t.shown.push(Shown { note, born: now, dying: None, h: 0.0 });
+        t.shown.push(Shown { note, born: now, dying: None, h: 0.0, life });
         // не больше трёх сразу
         let alive = t.shown.iter().filter(|s| s.dying.is_none()).count();
-        if alive > 3 { if let Some(s) = t.shown.iter_mut().find(|s| s.dying.is_none()) { s.dying = Some(now); } }
+        if alive > 3 { if let Some(s) = t.shown.iter_mut().find(|s| s.dying.is_none() && s.life <= LIFE) { s.dying = Some(now); } }
     });
     relayout();
 }
@@ -144,6 +155,7 @@ pub fn run_action(a: &str) {
         "care" => { spawn_mimi(&["--care", v]); }
         "focus" => super::focus::bring_back(),
         "color" => super::pick::copy(v),
+        super::remind::KEEP_ON => super::say::run(&super::say::Say::KeepOn),
         "store" => { spawn_mimi(&["--store", v]); }
         "url" => { shell_open(v, None, None, None); }
         "paint" => { shell_open("mspaint.exe", Some(&format!("\"{v}\"")), None, None); }
@@ -226,7 +238,7 @@ impl View for Toasts {
         let now = host::now();
         let mut changed = false;
         if self.paused_at.is_none() {
-            for s in self.shown.iter_mut() { if s.dying.is_none() && now - s.born > LIFE { s.dying = Some(now); } }
+            for s in self.shown.iter_mut() { if s.dying.is_none() && now - s.born > s.life { s.dying = Some(now); } }
         }
         let before = self.shown.len();
         self.shown.retain(|s| s.dying.map(|d| now - d < 0.22).unwrap_or(true));

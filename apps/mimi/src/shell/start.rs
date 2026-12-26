@@ -45,8 +45,11 @@ const PAD: f32 = 22.0; // поле для тени
 pub fn create() -> HWND {
     let mut sp = Spec::layered("MimiStart");
     sp.noactivate = false;
-    let avatar = load_avatar();
-    let v = Start {
+    host::create(sp, Box::new(blank()))
+}
+
+fn blank() -> Start {
+    Start {
         mode: Mode::Start,
         page: Page::Home,
         q: TextEdit::default(),
@@ -58,12 +61,11 @@ pub fn create() -> HWND {
         menu_app: None,
         press: None,
         head: Rc::new(Img::png(include_bytes!("../../assets/img/mimi_head.png"))),
-        avatar,
+        avatar: load_avatar(),
         shown_at: 0.0,
         want_h: 0.0,
         recent: Vec::new(),
-    };
-    host::create(sp, Box::new(v))
+    }
 }
 
 /// размеры и место окна в физических пикселях
@@ -110,6 +112,7 @@ pub fn toggle(mode: Mode) {
         st.sc.reset();
         st.menu.open = false;
         st.want_h = 72.0;
+        with(|s| s.engine.freshen());
         if mode == Mode::Start { st.recent = crate::files::fs::recent(6); }
         // список файлов читается не мгновенно: отсчёт появления — после него
         st.shown_at = host::now();
@@ -188,7 +191,7 @@ impl Start {
         if ui.inp.focus != 77 { ui.inp.focus = 77; }
         if r.changed {
             let q = self.q.text.clone();
-            self.hits = with(|s| s.engine.query(&q, &s.apps));
+            self.hits = with(|s| s.engine.query(&q, &s.apps, &s.wins));
             self.sel = 0;
             self.sc.reset();
         }
@@ -472,6 +475,29 @@ impl View for Start {
                 let h = with(|s| s.start);
                 if host::with_view(h, |v| unsafe { &*(v as *mut dyn View as *mut Start) }.shown_at == at).unwrap_or(false) { hide(); }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// картинки для глаз: MIMI_SHOTS=папка
+    #[test]
+    fn shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        for (dark, th) in [(false, "light"), (true, "dark")] {
+            host::set_dark(dark);
+            super::super::fake(vec![]);
+            for (n, q) in ["выключи компьютер через час", "сделай тише", "найди архивы за 1 день"].into_iter().enumerate() {
+                let mut v = blank();
+                v.mode = Mode::Search;
+                v.q.set(q);
+                v.hits = with(|s| s.engine.query(q, &s.apps, &s.wins));
+                v.hits.retain(|h| h.section != super::super::search::Section::Files);
+                host::snapshot(&mut v, 680.0 + PAD * 2.0, 290.0 + PAD * 2.0, 2.0, &format!("{dir}/say{n}_{th}.png"), true, None);
+            }
         }
     }
 }
