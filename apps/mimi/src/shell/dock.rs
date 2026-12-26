@@ -320,9 +320,13 @@ impl Dock {
                         let app = s.apps.iter().find(|a| a.key == w.key);
                         let name = app.map(|a| a.name.clone()).unwrap_or_else(|| {
                             let stem = std::path::Path::new(&w.exe).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-                            if w.key.starts_with("uwp:") || stem.is_empty() { w.title.clone() } else { title_case(&stem) }
+                            match w.key.as_str() {
+                                "win:MimiDraw" => "Правка снимков".into(),
+                                "win:MimiClip" => "Обрезка видео".into(),
+                                k => if k.starts_with("uwp:") || stem.is_empty() { w.title.clone() } else { title_case(&stem) }
+                            }
                         });
-                        let icon = if let Some(m) = MimiApp::from_key(&w.key) { IconSrc::Mimi(m) } else if w.key.starts_with("uwp:") || w.exe.is_empty() { IconSrc::Glyph(Ic::Apps) } else { IconSrc::Shell(w.exe.clone()) };
+                        let icon = if let Some(m) = MimiApp::from_key(&w.key) { IconSrc::Mimi(m) } else if w.key == "win:MimiDraw" { IconSrc::Glyph(Ic::Pencil) } else if w.key == "win:MimiClip" { IconSrc::Glyph(Ic::Cut) } else if w.key.starts_with("uwp:") || w.exe.is_empty() { IconSrc::Glyph(Ic::Apps) } else { IconSrc::Shell(w.exe.clone()) };
                         out.push(AppItem { key: w.key.clone(), name, icon, wins: Vec::new(), pinned: false, active: false, flash: false, drop: false });
                         out.len() - 1
                     }
@@ -517,7 +521,7 @@ impl View for Dock {
                 Kind::App(i) => {
                     let it = &items[*i];
                     if it.drop { ui.c.rrect_stroke(ix + 2.5, py + PAD + 2.5, iw - 5.0, PILL_H - PAD * 2.0 - 5.0, 17.0, 2.0, p.glow); }
-                    if hov && ui.inp.pressed && !it.key.starts_with("uwp:") { self.press = Some(super::drag::Item { key: it.key.clone(), name: it.name.clone(), icon: it.icon.clone() }); }
+                    if hov && ui.inp.pressed && !it.key.starts_with("uwp:") && !it.key.starts_with("win:") { self.press = Some(super::drag::Item { key: it.key.clone(), name: it.name.clone(), icon: it.icon.clone() }); }
                     // открытое сейчас окно обведено, остальные запущенные отмечены точкой
                     if it.active { let up = g * 0.9; ui.c.rrect_stroke(ix + 2.5, py + PAD + 2.5 - up, iw - 5.0, PILL_H - PAD * 2.0 - 5.0 + up, 17.0, 2.5, p.glow); }
                     // запуск: значок подпрыгивает, пока не откроется окно

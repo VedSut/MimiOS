@@ -77,6 +77,9 @@ pub fn list() -> Vec<Win> {
         let class = class_of(h);
         let key = if let Some(m) = super::apps::MimiApp::from_class(&class) {
             m.key().to_string()
+        } else if class == "MimiDraw" || class == "MimiClip" {
+            // окна самой Mimi.exe, которые закрепить нельзя: без картинки или видео они пустые
+            format!("win:{class}")
         } else if exe.to_lowercase().ends_with("applicationframehost.exe") {
             format!("uwp:{}", title_of(h))
         } else {

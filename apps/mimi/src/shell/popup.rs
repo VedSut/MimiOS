@@ -76,6 +76,8 @@ fn refit(n: usize) {
 
 fn size(k: &Kind, n: usize) -> (f32, f32) {
     match k {
+        // только окна и «Закрыть»: см. app_menu
+        Kind::AppMenu { key, wins, .. } if key.starts_with("win:") => (300.0, 16.0 + (wins.len().min(8) as f32) * 42.0 + 12.0 + 40.0),
         Kind::AppMenu { wins, .. } => (300.0, 16.0 + (wins.len().min(8) as f32) * 42.0 + if wins.is_empty() { 0.0 } else { 12.0 } + 3.0 * 40.0 + if wins.is_empty() { 0.0 } else { 40.0 }),
         Kind::Tray => (316.0, 64.0 + (((n.max(1) + 5) / 6) as f32) * 50.0),
         // без Wi-Fi — только карточка подключения и кнопка; с Wi-Fi — по числу сетей
@@ -206,6 +208,8 @@ impl Popup {
             cy += 42.0;
         }
         if !wins.is_empty() { ui.c.rect(x + 16.0, cy + 5.0, w - 32.0, 1.0, p.line); cy += 12.0; }
+        // окна без своего ярлыка («Правка снимков») запускать и закреплять нечем
+        if !key.starts_with("win:") {
         let app = with(|s| s.apps.iter().find(|a| a.key == key).cloned());
         let name = app.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "Новое окно".into());
         if row_button(ui, x + 8.0, cy, w - 16.0, 40.0, Some(Ic::Plus), &format!("Открыть: {name}"), false) {
@@ -222,6 +226,7 @@ impl Popup {
             });
         }
         cy += 40.0;
+        }
         if !wins.is_empty() {
             let label = if wins.len() > 1 { "Закрыть все окна" } else { "Закрыть окно" };
             if row_button(ui, x + 8.0, cy, w - 16.0, 40.0, Some(Ic::Close), label, false) {

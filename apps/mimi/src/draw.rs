@@ -875,7 +875,9 @@ pub fn run_pin(args: &[String]) {
     host::init_process();
     let Some(p) = args.first().filter(|a| !a.is_empty()) else { return };
     let src = Source::new(PathBuf::from(p));
-    match load(&src.path) {
+    // в своём потоке: в главном COM однопоточный, и ожидание распаковщика не кончилось бы никогда
+    let path = src.path.clone();
+    match std::thread::spawn(move || load(&path)).join().unwrap_or_else(|_| Err("Не получилось прочитать картинку".into())) {
         Ok(pm) => pin(pm, src),
         Err(e) => { notify("Картинка не закрепилась", &e, "", None); return; }
     }
