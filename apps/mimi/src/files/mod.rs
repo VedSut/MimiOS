@@ -2,6 +2,7 @@
 
 pub mod fs;
 pub mod native;
+mod peek;
 
 use crate::art::{self, Pose};
 use crate::gfx::{Rgba, F};
@@ -100,6 +101,8 @@ pub struct Files {
     reveal: bool,
     theme_msg: u32,
     bin_full: bool,
+    /// открыт быстрый просмотр
+    peek: Option<peek::Peek>,
 }
 
 pub fn run(args: &[String]) {
@@ -130,7 +133,7 @@ pub fn run(args: &[String]) {
         path_edit: None, search: TextEdit::default(), rename: None, menu: Menu::default(), ctx: Ctx::Blank, toast: None, confirm: None, mtime: 0, nav_at: 0.0,
         drives: fs::drives(), drives_at: host::now(), pins: reg_multi(HKCU, MIMI_KEY, "FilesPins").into_iter().map(PathBuf::from).collect(),
         drop: drop.clone(), band: None, band_base: Vec::new(), drag_from: None, defer_single: None, typeahead: (String::new(), 0.0), job: None, recent: None,
-        rects: Vec::new(), select_after: select, reveal: false, theme_msg: theme_msg(), bin_full: !fs::bin_is_empty(),
+        rects: Vec::new(), select_after: select, reveal: false, theme_msg: theme_msg(), bin_full: !fs::bin_is_empty(), peek: None,
     };
     let hwnd = host::create(Spec::app("MimiFiles", "Mimi Files", w, h), Box::new(f));
     {
@@ -317,6 +320,19 @@ impl Files {
         open_away(e.path, dir);
     }
 
+    /// быстрый просмотр: d — на сколько файлов сдвинуться
+    fn look(&mut self, d: isize) {
+        if matches!(self.loc, Loc::Bin | Loc::Home) || self.items.is_empty() { return; }
+        let from = if self.sel.get(self.cur) == Some(&true) { Some(self.cur) } else { self.sel.iter().position(|s| *s) };
+        let i = if let Some(c) = from { (c as isize + d).clamp(0, self.items.len() as isize - 1) as usize } else { 0 };
+        if self.peek.as_ref().is_some_and(|p| p.path == self.items[i].path) { return; }
+        self.select_only(i);
+        self.reveal = true;
+        // прошлое видео замолкает раньше, чем начнётся новое
+        self.peek = None;
+        self.peek = Some(peek::Peek::open(&self.items[i], self.hwnd));
+    }
+
     fn open_selected(&mut self) {
         let s = self.selected();
         if s.len() == 1 { self.open_entry(s[0], false); return; }
@@ -458,6 +474,7 @@ impl Files {
         let mut items = vec![MenuItem::new("Открыть", Some(Ic::External))];
         if dir { items.push(MenuItem::new("Открыть в новом окне", Some(Ic::Plus))); items.push(MenuItem::new(if pinned { "Убрать из избранного" } else { "В избранное" }, Some(Ic::Star))); }
         else { items.push(MenuItem::new("Открыть с помощью…", Some(Ic::Apps)).off(!one)); }
+        if one && !dir { items.push(MenuItem::new("Быстрый просмотр", Some(Ic::Eye)).hint("Пробел")); }
         if exe { items.push(MenuItem::new("От имени администратора", Some(Ic::Shield))); }
         if crate::room::fits(&paths) { items.push(MenuItem::new("Открыть в комнате Mimi", Some(Ic::Lock))); }
         if crate::sys::virustotal::fits(&paths) { items.push(MenuItem::new("Проверить на VirusTotal", Some(Ic::VirusTotal))); }
@@ -511,6 +528,7 @@ impl Files {
                     "В избранное" | "Убрать из избранного" => self.pin_toggle(paths[0].clone()),
                     "Открыть с помощью…" => fs::open_with(&paths[0]),
                     "От имени администратора" => { shell_open(&paths[0].to_string_lossy(), None, Some("runas"), None); }
+                    "Быстрый просмотр" => self.look(0),
                     "Открыть в комнате Mimi" => crate::room::ask(&paths[0]),
                     "Проверить на VirusTotal" => { crate::sys::virustotal::check(&paths); self.toast("Проверяю, отчёт откроется в браузере"); }
                     "Вырезать" => self.copy(true),
@@ -1148,6 +1166,8 @@ impl Files {
                 self.reveal = true;
             }
         }
+        // пробел внутри набираемого имени — часть имени
+        if host::now() - self.typeahead.1 > 1.0 && ui.key(VK_SPACE) { ui.inp.chars.clear(); self.look(0); return; }
         // поиск по первым буквам
         let chars: Vec<char> = ui.inp.chars.drain(..).filter(|c| !c.is_control()).collect();
         if !chars.is_empty() {
@@ -1238,6 +1258,20 @@ impl View for Files {
             d.scale = ui.c.s;
             if d.changed { d.changed = false; drop(d); self.reload(); }
         }
+        if let Some(pk) = &mut self.peek {
+            chrome(ui, 0.0);
+            match pk.frame(ui, &mut self.ld) {
+                peek::Do::Stay => {}
+                peek::Do::Step(d) => { self.look(d); ui.animate(); }
+                act => {
+                    let path = pk.path.clone();
+                    self.peek = None;
+                    if act == peek::Do::Open { if let Some(i) = self.items.iter().position(|e| e.path == path) { self.open_entry(i, false); } }
+                    ui.animate();
+                }
+            }
+            return;
+        }
         chrome(ui, SIDE);
         self.toolbar(ui);
         self.sidebar(ui);
@@ -1273,7 +1307,11 @@ impl View for Files {
         if self.confirm.is_none() && !self.menu.open { self.keys(ui); }
     }
 
-    fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
+    fn timer(&mut self, hwnd: HWND, id: usize) -> bool {
+        if id == peek::TIMER {
+            if self.peek.is_none() { host::kill_timer(hwnd, id); }
+            return self.peek.as_mut().is_some_and(|p| p.tick(hwnd));
+        }
         if id != 1 { return false; }
         if let Loc::Dir(d) = &self.loc {
             if self.rename.is_none() && fs::dir_mtime(d) != self.mtime { self.reload(); return true; }
@@ -1288,6 +1326,11 @@ impl View for Files {
         if let Some(r) = native::menu_message(msg, wp, lp) { return Some(r); }
         if msg == self.theme_msg && msg != 0 {
             host::set_dark(theme_dark());
+            host::later(move || host::redraw(hwnd));
+            return Some(0);
+        }
+        if msg == peek::MSG_VIDEO {
+            if let Some(p) = &mut self.peek { p.video_said(wp); }
             host::later(move || host::redraw(hwnd));
             return Some(0);
         }

@@ -1,6 +1,6 @@
 //! Mimi Terminal: PowerShell и командная строка во вкладках.
 
-mod font;
+pub mod font;
 mod pty;
 pub mod vt;
 

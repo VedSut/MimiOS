@@ -115,14 +115,16 @@ pub fn draw(c: &mut Canvas, ch: char, bold: bool, px: f32, x: i32, y: i32, wide:
             })
         });
         let Some(g) = g else { return };
-        let (pw, ph) = (c.pw() as i32, c.ph() as i32);
+        let pw = c.pw() as i32;
+        let (x0, y0, x1, y1) = c.clip_rect_phys();
+        let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(pw), y1.min(c.ph() as i32));
         let d = c.pm.data_mut();
         for gy in 0..g.h {
             let yy = y + g.oy + gy;
-            if yy < 0 || yy >= ph { continue; }
+            if yy < y0 || yy >= y1 { continue; }
             for gx in 0..g.w {
                 let xx = x + g.ox + gx;
-                if xx < 0 || xx >= pw { continue; }
+                if xx < x0 || xx >= x1 { continue; }
                 let a = g.cov[(gy * g.w + gx) as usize] as u32 * col.3 as u32 / 255;
                 if a == 0 { continue; }
                 let i = ((yy * pw + xx) * 4) as usize;
