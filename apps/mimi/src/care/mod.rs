@@ -99,8 +99,7 @@ fn head(w: Option<wear::Wear>) -> Option<Img> {
 
 fn newest_clip(from: u32) -> Option<PathBuf> {
     let old = std::time::Duration::from_secs(diary::today().saturating_sub(from) as u64 * 86400 + 86400);
-    std::fs::read_dir(crate::replay::cfg().dir).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).filter(|(t, _)| t.elapsed().map(|a| a < old).unwrap_or(true)).max().map(|x| x.1)
+    crate::shell::clips::newest(std::path::Path::new(&crate::replay::cfg().dir)).filter(|p| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |a| a < old)))
 }
 
 impl Care {

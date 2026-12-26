@@ -31,6 +31,9 @@ struct Look { dur: Option<f64>, img: Option<Rc<Img>> }
 
 enum News { List(Vec<Clip>), Look(PathBuf, Option<f64>, Option<Raw>), Busy(PathBuf) }
 
+/// самое новое видео в папке откатов
+pub fn newest(dir: &Path) -> Option<PathBuf> { recent(dir, 1).pop().map(|c| c.path) }
+
 /// новые первыми: сама папка и папки игр в ней
 fn recent(dir: &Path, most: usize) -> Vec<Clip> {
     use std::os::windows::fs::MetadataExt;
@@ -177,7 +180,7 @@ impl Shelf {
         let Some(list) = &self.list else { return };
         if list.is_empty() {
             icon(ui.c, Ic::Video, x + w / 2.0 - 13.0, y + h / 2.0 - 26.0, 26.0, p.muted);
-            ui.c.text_center(F::Bold, 14.5, x + w / 2.0, y + h / 2.0 + 24.0, p.ink, "Здесь появятся твои видео");
+            ui.c.text_center(F::Bold, 14.5, x + w / 2.0, y + h / 2.0 + 24.0, p.ink, "Здесь появятся ваши видео");
             ui.c.text_center(F::Semi, 12.5, x + w / 2.0, y + h / 2.0 + 44.0, p.muted, "Win+Alt+R записывает экран, Win+Alt+G сохраняет последние минуты игры");
             return;
         }
