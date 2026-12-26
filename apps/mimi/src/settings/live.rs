@@ -21,6 +21,8 @@ impl Settings {
         let gh = hk + match c.kind { Kind::Off => 0.0, Kind::Weather => hs + ROW, Kind::Video => ROW * 2.0 };
         group(ui, x, y, w, gh);
         let say = match c.kind { Kind::Off => "Погода поверх картинки или видео вместо неё", Kind::Weather => "Поверх картинки. В игре выключаются сами", Kind::Video => "Без звука, по кругу. В игре выключаются сами" };
+        let eco = c.kind != Kind::Off && crate::sys::schemes::active().is_some_and(|g| crate::sys::schemes::same(&g, &crate::sys::schemes::ECO));
+        let say = if eco { "Сейчас стоят: включена схема «MimiOS Экономия»" } else { say };
         let cur = KINDS.iter().position(|k| k.2 == c.kind).unwrap_or(0);
         if let (_, Some(i)) = choice(ui, x, y, w, "Живые обои", say, &kinds, cur) {
             save("LiveWall", KINDS[i].1);
