@@ -282,7 +282,7 @@ impl Eyes {
 }
 
 /// (номер, родитель, имя файла)
-fn list() -> Option<Vec<(u32, u32, String)>> {
+pub fn list() -> Option<Vec<(u32, u32, String)>> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     let mut v = Vec::new();
     unsafe {
