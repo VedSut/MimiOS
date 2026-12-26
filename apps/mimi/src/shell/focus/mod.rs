@@ -97,7 +97,7 @@ pub fn tick() {
 }
 
 /// Окно занимает весь экран. Развёрнутое не в счёт: док уступает ему место, и Windows принимает за игру обычную программу со своей рамкой
-pub(super) fn fills(h: HWND) -> bool {
+pub(crate) fn fills(h: HWND) -> bool {
     let m = monitor_rect(h, false);
     unsafe {
         let mut r: RECT = std::mem::zeroed();

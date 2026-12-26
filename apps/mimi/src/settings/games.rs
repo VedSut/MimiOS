@@ -11,14 +11,14 @@ fn mbps(v: f32) -> u32 { (replay::MIN_MBPS as f32 + v * (replay::MAX_MBPS - repl
 fn save(key: &str, v: &str) { set_setting(key, v); broadcast_settings(); }
 
 /// строка с переключателем
-fn switch(ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, d: &str, key: &str, def: bool) {
+pub(super) fn switch(ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, d: &str, key: &str, def: bool) {
     row_text(ui, x, y, w, ROW, t, d, 90.0);
     let on = flag(key, def);
     if toggle(ui, x + w - 64.0, y + 22.0, on) { set_flag(key, !on); broadcast_settings(); }
 }
 
 /// строка с выбором справа; если не помещается — выбор под подписью. Возвращает высоту
-fn choice(ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, d: &str, items: &[&str], sel: usize) -> (f32, Option<usize>) {
+pub(super) fn choice(ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, d: &str, items: &[&str], sel: usize) -> (f32, Option<usize>) {
     let sw = items.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).sum::<f32>() + 8.0;
     if sw < w - 270.0 {
         row_text(ui, x, y, w, ROW, t, d, sw + 40.0);
@@ -30,7 +30,7 @@ fn choice(ui: &mut Ui, x: f32, y: f32, w: f32, t: &str, d: &str, items: &[&str],
 }
 
 /// высота той же строки заранее: карточка рисуется раньше содержимого
-fn choice_h(ui: &Ui, w: f32, items: &[&str]) -> f32 {
+pub(super) fn choice_h(ui: &Ui, w: f32, items: &[&str]) -> f32 {
     if items.iter().map(|s| ui.c.text_width(F::Bold, 13.5, s) + 32.0).sum::<f32>() + 8.0 < w - 270.0 { ROW } else { ROW + 48.0 }
 }
 

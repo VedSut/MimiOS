@@ -6,6 +6,7 @@ mod autoruns;
 mod focus;
 mod games;
 mod guard;
+mod live;
 mod pages2;
 mod power;
 mod profiles;
@@ -580,6 +581,7 @@ impl Settings {
         }
         y += ROW * 5.0 + 28.0;
         y = self.font_group(ui, x, y, w);
+        y = self.live_group(ui, x, y, w, &crate::wall::cfg());
         y = self.rotate_group(ui, x, y, w);
         self.persona_group(ui, x, y, w)
     }

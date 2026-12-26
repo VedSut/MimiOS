@@ -288,6 +288,7 @@ pub fn on_settings_changed() {
     guard::sync();
     phone::sync();
     deskwidgets::sync();
+    crate::wall::sync();
     let pet = with(|s| s.pet);
     let want = flag("Pet", true);
     if want && pet.is_null() {
@@ -370,6 +371,7 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
         c if c.starts_with("phone-give:") => phone::give(&c[11..]),
         "night" => crate::sys::quick::sync_night(true),
         c if c.starts_with("say:") => say::answer(&c[4..]),
+        c if c.starts_with("wall:") => crate::wall::said(&c[5..]),
         c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),
         _ => {}
     });
@@ -541,6 +543,7 @@ pub fn run() {
     crate::room::tidy();
     crate::sys::update::background_check();
     deskwidgets::sync();
+    crate::wall::sync();
     // программы, которые не встали при первом входе (не было интернета)
     if setting("StorePending").map(|s| !s.trim().is_empty()).unwrap_or(false) {
         std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(120)); spawn_mimi(&["--store-pending"]); });
