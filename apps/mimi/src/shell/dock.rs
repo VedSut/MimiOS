@@ -710,6 +710,7 @@ impl View for Dock {
             hook::MSG_VOLUME => { host::later(move || super::osd::volume(wp)); Some(0) }
             hook::MSG_GAME => { host::later(super::gamebar::toggle); Some(0) }
             hook::MSG_REPLAY => { host::later(super::gamebar::save_replay); Some(0) }
+            hook::MSG_RECORD => { host::later(super::gamebar::record); Some(0) }
             hook::MSG_STATS => { host::later(super::stats::toggle); Some(0) }
             hook::MSG_CLIP => { host::later(super::clip::toggle); Some(0) }
             hook::MSG_EMOJI => { host::later(super::emoji::toggle); Some(0) }

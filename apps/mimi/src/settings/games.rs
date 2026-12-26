@@ -42,8 +42,11 @@ impl Settings {
         y += self.title(ui, x, y, w, "Игры", "Что закрыть и какое питание включить на время игры, показатели и видео лучших моментов.");
 
         y = group_title(ui, x, y, "Игровая панель");
-        group(ui, x, y, w, ROW);
-        switch(ui, x, y, w, "Игровая панель", "Win+G: нагрузка, громкость, показатели и откаты", "GamePanel", true);
+        group(ui, x, y, w, ROW * 2.0);
+        switch(ui, x, y, w, "Игровая панель", "Win+G: последние видео, запись, нагрузка, громкость и показатели", "GamePanel", true);
+        y += ROW;
+        hairline(ui, x, y, w);
+        row_text(ui, x, y, w, ROW, "Запись экрана", "Win+Alt+R начинает и заканчивает. Качество, звук и папка — как у откатов", 20.0);
         y += ROW + 28.0;
 
         y = self.focus_group(ui, x, y, w);

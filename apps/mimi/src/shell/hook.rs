@@ -31,6 +31,8 @@ pub const MSG_RUN: u32 = WM_APP + 31;
 /// Win+Alt+G — сохранить откат, Win+Alt+F — показатели поверх игры
 pub const MSG_REPLAY: u32 = WM_APP + 34;
 pub const MSG_STATS: u32 = WM_APP + 35;
+/// Win+Alt+R — начать или закончить запись экрана
+pub const MSG_RECORD: u32 = WM_APP + 44;
 /// Win+точка и Win+; — панель эмодзи
 pub const MSG_EMOJI: u32 = WM_APP + 36;
 pub static EMOJI_ON: AtomicBool = AtomicBool::new(true);
@@ -119,6 +121,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let alt = k.flags & LLKHF_ALTDOWN != 0 || held(VK_MENU);
             match vk {
                 0x47 if alt => { post(MSG_REPLAY); return 1; }  // Win+Alt+G
+                0x52 if alt => { post(MSG_RECORD); return 1; }  // Win+Alt+R
                 0x46 if alt => { if !repeat { post(MSG_STATS); } return 1; } // Win+Alt+F
                 0x45 => { post(MSG_FILES); return 1; }      // E
                 0x49 => { post(MSG_SETTINGS); return 1; }   // I

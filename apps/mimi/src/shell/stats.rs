@@ -1,5 +1,5 @@
 //! Показатели поверх игры: FPS, видеокарта, процессор, память. Win+Alt+F показывает и прячет.
-//! Здесь же короткая карточка вверху экрана: «Откат сохранён» видно и в игре, где обычные уведомления молчат.
+//! Здесь же короткая карточка вверху экрана: «Откат сохранён» видно и в игре, где обычные уведомления молчат, и знак идущей записи.
 
 use super::with;
 use crate::gfx::{Canvas, Rgba, F};
@@ -35,6 +35,7 @@ impl Meter {
 thread_local! {
     static WIN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static FLASH: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    static REC: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static GAME: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
     static PANEL: Cell<bool> = const { Cell::new(false) };
 }
@@ -66,11 +67,16 @@ fn through(h: HWND) { unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPt
 pub fn create() {
     let h = host::create(Spec::layered("MimiStats"), Box::new(Stats { m: Meter::new(), items: Vec::new(), row: false }));
     let f = host::create(Spec::layered("MimiFlash"), Box::new(Flash { title: String::new(), body: String::new(), ok: true, born: 0.0 }));
-    through(h);
-    through(f);
+    let r = host::create(Spec::layered("MimiRec"), Box::new(Rec { secs: 0, lost: 0 }));
+    for h in [h, f, r] { through(h); }
+    // знак записи нужен человеку, а не видео
+    unsafe { SetWindowDisplayAffinity(r, WDA_EXCLUDEFROMCAPTURE); }
+    REC.with(|w| w.set(r));
     WIN.with(|w| w.set(h));
     FLASH.with(|w| w.set(f));
     sync();
+    // оболочку перезапустили посреди записи
+    if crate::replay::recording().is_some() { recording(true); }
 }
 
 pub fn sync() {
@@ -170,6 +176,52 @@ impl View for Stats {
     fn timer(&mut self, _hwnd: HWND, id: usize) -> bool { if id == 1 { host::later(|| if on() { tick() }); } false }
 }
 
+// ------------------------------------------------------------------ знак записи
+
+const RW: f32 = 104.0;
+const RH2: f32 = 36.0;
+
+/// lost — сколько секунд подряд процесс записи не отвечает
+struct Rec { secs: u32, lost: u32 }
+
+/// показать или убрать знак записи
+pub fn recording(on: bool) {
+    let h = REC.with(|w| w.get());
+    if h.is_null() { return; }
+    if !on { host::kill_timer(h, 1); host::hide(h); return; }
+    host::with_view(h, |v| { let r = unsafe { &mut *(v as *mut dyn View as *mut Rec) }; *r = Rec { secs: 0, lost: 0 }; });
+    let (m, s) = (primary_monitor(), host::dpi_scale(h));
+    let (w, hh, gap) = ((RW * s) as i32, (RH2 * s) as i32, (12.0 * s) as i32);
+    // показатели в том же углу: уходим в другой
+    let left = crate::shell::stats::on() && setting("StatCorner").as_deref() == Some("tr");
+    unsafe { SetWindowPos(h, HWND_TOPMOST, if left { m.left + gap } else { m.right - w - gap }, m.top + gap, w, hh, SWP_NOACTIVATE); }
+    host::show(h, false);
+    host::set_timer(h, 1, 1000);
+}
+
+impl View for Rec {
+    fn dismiss(&mut self, _hwnd: HWND) {}
+    fn frame(&mut self, ui: &mut Ui) {
+        let base = ui.p;
+        let bg = base.dock().0;
+        ui.c.rrect(0.0, 0.0, ui.w, ui.h, 14.0, Rgba(bg.0, bg.1, bg.2, 215));
+        ui.c.circle(22.0, ui.h / 2.0, 6.0, Rgba::rgb(235, 87, 87));
+        ui.c.text(F::Extra, 14.0, 38.0, 23.0, base.on_cocoa().ink, &crate::clipcut::clock(self.secs as f64));
+    }
+    fn timer(&mut self, _hwnd: HWND, id: usize) -> bool {
+        if id != 1 { return false; }
+        let was = self.secs;
+        match crate::replay::recording() { Some(s) => { self.secs = s.max(was); self.lost = 0; } None => self.lost += 1 }
+        if self.lost == 3 {
+            host::later(|| {
+                recording(false);
+                if !crate::replay::alive() { flash("Запись прервалась", "Что успело записаться, лежит в папке с видео", false); crate::replay::sync(); }
+            });
+        }
+        self.secs != was
+    }
+}
+
 // ------------------------------------------------------------------ карточка вверху экрана
 
 const FW: f32 = 380.0;
@@ -183,7 +235,10 @@ pub fn flash(title: &str, body: &str, ok: bool) {
     host::with_view(h, |v| { let f = unsafe { &mut *(v as *mut dyn View as *mut Flash) }; *f = Flash { title: title.into(), body: body.into(), ok, born: host::now() }; });
     let (m, s) = (primary_monitor(), host::dpi_scale(h));
     let (w, hh) = (((FW + FP * 2.0) * s) as i32, ((FH + FP * 2.0) * s) as i32);
-    unsafe { SetWindowPos(h, HWND_TOPMOST, m.left + (m.right - m.left - w) / 2, m.top, w, hh, SWP_NOACTIVATE); }
+    unsafe {
+        SetWindowDisplayAffinity(h, if flag("Replay", false) || host::visible(REC.with(|w| w.get())) { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        SetWindowPos(h, HWND_TOPMOST, m.left + (m.right - m.left - w) / 2, m.top, w, hh, SWP_NOACTIVATE);
+    }
     host::show(h, false);
     host::set_timer(h, 2, (SHOWN * 1000.0) as u32 + 60);
 }
@@ -235,6 +290,7 @@ mod tests {
             let (w, h) = measure(&it, row);
             host::snapshot(&mut Stats { m: Meter::new(), items: it.clone(), row }, w, h, 1.25, &format!("{dir}/stats_{row}.png"), true, None);
         }
+        host::snapshot(&mut Rec { secs: 83, lost: 0 }, RW, RH2, 1.25, &format!("{dir}/rec.png"), true, None);
         host::snapshot(&mut Flash { title: "Откат сохранён".into(), body: "Игра 2026-12-23 03-10-22.mp4".into(), ok: true, born: host::now() - 1.0 }, FW + FP * 2.0, FH + FP * 2.0, 1.25, &format!("{dir}/flash.png"), true, None);
     }
 }
