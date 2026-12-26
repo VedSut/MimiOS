@@ -477,6 +477,7 @@ impl Files {
         if one && !dir { items.push(MenuItem::new("Быстрый просмотр", Some(Ic::Eye)).hint("Пробел")); }
         if exe { items.push(MenuItem::new("От имени администратора", Some(Ic::Shield))); }
         if crate::room::fits(&paths) { items.push(MenuItem::new("Открыть в комнате Mimi", Some(Ic::Lock))); }
+        if crate::draw::fits(&paths) { items.push(MenuItem::new("Дорисовать", Some(Ic::Pencil))); }
         if crate::sys::virustotal::fits(&paths) { items.push(MenuItem::new("Проверить на VirusTotal", Some(Ic::VirusTotal))); }
         items.push(MenuItem::new("Вырезать", Some(Ic::Cut)).sep().hint("Ctrl+X"));
         items.push(MenuItem::new("Копировать", Some(Ic::Copy)).hint("Ctrl+C"));
@@ -530,6 +531,7 @@ impl Files {
                     "От имени администратора" => { shell_open(&paths[0].to_string_lossy(), None, Some("runas"), None); }
                     "Быстрый просмотр" => self.look(0),
                     "Открыть в комнате Mimi" => crate::room::ask(&paths[0]),
+                    "Дорисовать" => crate::draw::open_file(&paths[0]),
                     "Проверить на VirusTotal" => { crate::sys::virustotal::check(&paths); self.toast("Проверяю, отчёт откроется в браузере"); }
                     "Вырезать" => self.copy(true),
                     "Копировать" => self.copy(false),

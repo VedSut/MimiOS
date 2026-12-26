@@ -19,7 +19,7 @@ pub struct Note {
     pub id: u64,
     pub title: String,
     pub body: String,
-    /// что сделать по щелчку: files:путь, open:путь, settings:страница, store, url:адрес
+    /// что сделать по щелчку: files:путь, open:путь, settings:страница, store, url:адрес, draw:картинка (на карточке есть и «Закрепить»)
     pub action: String,
     pub image: Option<String>,
     pub time: String,
@@ -145,7 +145,8 @@ pub fn run_action(a: &str) {
         "focus" => super::focus::bring_back(),
         "store" => { spawn_mimi(&["--store", v]); }
         "url" => { shell_open(v, None, None, None); }
-        "paint" => { shell_open("mspaint.exe", Some(&format!("\"{v}\"")), None, None); }
+        "draw" => { spawn_mimi(&["--draw", v]); }
+        "pin" => { spawn_mimi(&["--pin", v]); }
         _ => {}
     }
 }
@@ -157,6 +158,7 @@ impl View for Toasts {
         self.hover = ui.inside(0.0, 0.0, ui.w, ui.h) && ui.inp.mx > PAD;
         let mut y = ui.h - PAD;
         let mut act: Option<(u64, bool)> = None;
+        let mut pin: Option<String> = None;
         // снизу вверх: новые ближе к доку
         for s in self.shown.iter().rev() {
             let age = (now - s.born) as f32;
@@ -186,10 +188,19 @@ impl View for Toasts {
             }
             let tw = x + W - 16.0 - tx - if hov { 26.0 } else { 0.0 };
             ui.c.text_fit(F::Extra, 14.5, tx, top + 30.0, tw, al(p.ink), &s.note.title);
-            let lines = ui.c.wrap(F::Medium, 13.0, &s.note.body, x + W - 16.0 - tx);
+            let shot = s.note.action.strip_prefix("draw:");
+            let bw = x + W - 16.0 - tx - if shot.is_some() { 26.0 } else { 0.0 };
+            let lines = ui.c.wrap(F::Medium, 13.0, &s.note.body, bw);
             for (i, l) in lines.iter().take(2).enumerate() {
-                let l = if i == 1 && lines.len() > 2 { ui.c.ellipsize(F::Medium, 13.0, &(l.clone() + " …"), x + W - 16.0 - tx) } else { l.clone() };
+                let l = if i == 1 && lines.len() > 2 { ui.c.ellipsize(F::Medium, 13.0, &(l.clone() + " …"), bw) } else { l.clone() };
                 ui.c.text(F::Medium, 13.0, tx, top + 50.0 + i as f32 * 18.0, al(p.muted), &l);
+            }
+            if let Some(path) = shot {
+                // снимок можно сразу оставить на виду
+                let (bx, by) = (x + W - 40.0, top + s.h - 40.0);
+                if ui.hover(bx, by, 30.0, 30.0) { ui.c.rrect(bx, by, 30.0, 30.0, 10.0, p.hover); }
+                icon(ui.c, Ic::Pin, bx + 6.0, by + 6.0, 18.0, al(p.accent));
+                if ui.clicked(bx, by, 30.0, 30.0) { act = Some((s.note.id, true)); pin = Some(format!("pin:{path}")); }
             }
             if hov {
                 ui.cursor(Cursor::Hand);
@@ -202,6 +213,7 @@ impl View for Toasts {
             if ui.clicked(x, top, W, s.h) { act = Some((s.note.id, false)); }
             y = top - 10.0;
         }
+        if let Some(a) = pin { host::later(move || run_action(&a)); }
         if let Some((id, close)) = act {
             if let Some(s) = self.shown.iter_mut().find(|s| s.note.id == id) {
                 s.dying = Some(now);
@@ -248,4 +260,24 @@ pub fn from_copydata(lp: LPARAM) -> bool {
     let (t, b, a, i) = (t.to_string(), b.to_string(), a.to_string(), i.to_string());
     host::later(move || push(&t, &b, &a, if i.is_empty() { None } else { Some(&i) }));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// карточка снимка с «Закрепить»: MIMI_SHOTS=папка
+    #[test]
+    fn note_shots() {
+        let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
+        let note = |id, body: &str, action: &str| Shown { note: Note { id, title: "Снимок готов".into(), body: body.into(), action: action.into(), image: None, time: String::new() }, born: host::now() - 3.0, dying: None, h: 0.0 };
+        let mut pm = tiny_skia::Pixmap::new(112, 63).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(120, 160, 200, 255));
+        let mut t = Toasts { shown: vec![note(1, "Сохранён, но буфер был занят. Нажмите, чтобы дорисовать.", "draw:x"), note(2, "Скопирован и сохранён. Нажмите, чтобы дорисовать.", "draw:x")], imgs: [(1, Rc::new(Img::new(pm.clone()))), (2, Rc::new(Img::new(pm)))].into(), hover: false, paused_at: None };
+        for s in &mut t.shown { s.h = card_h(&s.note, true); }
+        for dark in [false, true] {
+            host::set_dark(dark);
+            host::snapshot(&mut t, W + PAD * 2.0, 240.0, 1.25, &format!("{dir}/note_{}.png", if dark { "dark" } else { "light" }), true, Some((W - 6.0, 200.0)));
+        }
+    }
 }

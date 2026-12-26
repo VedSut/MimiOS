@@ -14,6 +14,7 @@ mod admin;
 mod art;
 mod care;
 mod dialogs;
+mod draw;
 mod files;
 mod monitor;
 mod settings;
@@ -53,6 +54,8 @@ fn main() {
         "--virustotal" => sys::virustotal::run(&args[1..]),
         "--care" => care::run(&args[1..]),
         "--phone-link" => std::process::exit(link::server::run()),
+        "--draw" => draw::run(&args[1..]),
+        "--pin" => draw::run_pin(&args[1..]),
         "--store" => store::run(&args[1..]),
         "--room" => room::run(&args[1..]),
         "--room-ui" => room::run_panel(&args[1..]),
