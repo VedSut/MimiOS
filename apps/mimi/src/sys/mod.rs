@@ -1,5 +1,6 @@
 //! Системные службы, общие для оболочки, Mimi Settings и Mimi Monitor.
 pub mod audio;
+pub mod mixer;
 pub mod net;
 pub mod power;
 pub mod periph;

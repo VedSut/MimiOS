@@ -17,10 +17,12 @@ pub mod notify;
 pub mod osd;
 pub mod overview;
 pub mod phone;
+pub mod pick;
 pub mod popup;
 pub mod preview;
 pub mod remind;
 pub mod run;
+pub mod say;
 pub mod search;
 pub mod snap;
 pub mod snip;
@@ -367,6 +369,7 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
         "phone" => phone::open(),
         c if c.starts_with("phone-give:") => phone::give(&c[11..]),
         "night" => crate::sys::quick::sync_night(true),
+        c if c.starts_with("say:") => say::answer(&c[4..]),
         c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),
         _ => {}
     });
@@ -394,6 +397,8 @@ pub fn run_cmd(c: &search::Cmd) {
         Cmd::Pomodoro => remind::pomodoro(),
         Cmd::Store => { spawn_mimi(&["--store"]); }
         Cmd::Tour => tour::start(),
+        Cmd::Pick => pick::start(),
+        Cmd::Say(s) => say::run(s),
         Cmd::Care(t) => { spawn_mimi(&["--care", t]); }
     }
 }
@@ -499,6 +504,7 @@ pub fn run() {
     notify::create();
     switcher::create();
     snip::create();
+    pick::create();
     snap::create();
     foreign::create();
     overview::create();

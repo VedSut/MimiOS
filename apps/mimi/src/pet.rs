@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WIN_W: f32 = 270.0;
-const WIN_H: f32 = 290.0 + LOW;
+const WIN_H: f32 = 326.0 + LOW;
 /// запас под ногами: на боку окна тело висит ниже точки опоры
 const LOW: f32 = 64.0;
 /// единица рисунка на четвереньках против стоящей Mimi
@@ -1459,7 +1459,8 @@ impl View for Pet {
         if ui.rclicked(body.0, body.1, body.2, body.3) {
             let (mx, my) = (ui.inp.mx, ui.inp.my);
             let sitting = matches!(self.state, State::Sit { .. });
-            self.menu.show((mx - 100.0).clamp(vis_l, (vis_r - 230.0).max(vis_l)), (my - 226.0).max(4.0), vec![
+            self.menu.show((mx - 100.0).clamp(vis_l, (vis_r - 230.0).max(vis_l)), (my - 262.0).max(4.0), vec![
+                MenuItem::new("Сказать Mimi…", Some(Ic::Pencil)).hint("Win+S"),
                 MenuItem::new("Скажи что-нибудь", Some(Ic::Heart)),
                 MenuItem::new("Угостить косточкой", Some(Ic::Paw)),
                 MenuItem::new("Займись чем-нибудь", Some(Ic::Star)),
@@ -1473,17 +1474,18 @@ impl View for Pet {
         if self.menu.open { ui.overlay(0.0, 0.0, ui.w, ui.h); }
         if let Some(i) = menu(ui, &mut self.menu) {
             match i {
-                0 => { let (v, t) = chat_line(); self.say(t, v); }
-                1 => { self.act(State::Eat { t0: nowd }); self.say("Ура, косточка!", None); }
-                2 => { let (what, secs) = pastime(local_time().wHour, rand_u32()); self.play(what, nowd, secs); }
-                3 => {
+                0 => host::later(|| crate::shell::start::toggle(crate::shell::start::Mode::Search)),
+                1 => { let (v, t) = chat_line(); self.say(t, v); }
+                2 => { self.act(State::Eat { t0: nowd }); self.say("Ура, косточка!", None); }
+                3 => { let (what, secs) = pastime(local_time().wHour, rand_u32()); self.play(what, nowd, secs); }
+                4 => {
                     let mut rc: RECT = unsafe { std::mem::zeroed() };
                     unsafe { GetWindowRect(ui.hwnd, &mut rc); }
                     let (ax, ay) = (((rc.left + rc.right) / 2), rc.top + ((body.1 - 10.0) * s) as i32);
                     host::later(move || crate::shell::popup::open(crate::shell::popup::Kind::Timer, ax, ay.max(300)));
                 }
-                4 => { self.state = if matches!(self.state, State::Sit { .. }) { State::Idle } else { State::Sit { until: nowd + 60.0 } }; }
-                5 => {
+                5 => { self.state = if matches!(self.state, State::Sit { .. }) { State::Idle } else { State::Sit { until: nowd + 60.0 } }; }
+                6 => {
                     if self.seated() || self.on.is_some() { self.leave_dock(); }
                     else if let Some((l, _, r)) = crate::shell::dock::pill_screen() {
                         let to = (r - 46.0 * self.scale).max(l + 46.0 * self.scale);
@@ -1492,7 +1494,7 @@ impl View for Pet {
                         self.state = State::Walk { to };
                     }
                 }
-                6 => { spawn_mimi(&["--settings", "mimi"]); }
+                7 => { spawn_mimi(&["--settings", "mimi"]); }
                 _ => {
                     set_flag("Pet", false);
                     let h = ui.hwnd;

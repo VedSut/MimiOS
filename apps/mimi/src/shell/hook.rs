@@ -1,6 +1,7 @@
 //! Горячие клавиши оболочки через низкоуровневый перехват клавиатуры:
 //! Win — Пуск, Alt+Пробел и Win+S — поиск, Win+E — Mimi Files, Win+I — Mimi Settings, Ctrl+Esc — Пуск,
-//! Alt+Tab — свой переключатель окон, Win+V — история буфера, Win+точка — эмодзи, Win+Shift+S и Print Screen — снимок экрана.
+//! Alt+Tab — свой переключатель окон, Win+V — история буфера, Win+точка — эмодзи, Win+Shift+S и Print Screen — снимок экрана,
+//! Win+Shift+C — пипетка.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::*;
@@ -34,6 +35,9 @@ pub const MSG_STATS: u32 = WM_APP + 35;
 /// Win+точка и Win+; — панель эмодзи
 pub const MSG_EMOJI: u32 = WM_APP + 36;
 pub static EMOJI_ON: AtomicBool = AtomicBool::new(true);
+/// Win+Shift+C — пипетка
+pub const MSG_PICK: u32 = WM_APP + 37;
+pub static PICK_ON: AtomicBool = AtomicBool::new(true);
 pub const MSG_OVERVIEW: u32 = WM_APP + 32;
 /// wParam: 0 — без звука, 1 — тише, 2 — громче
 pub const MSG_VOLUME: u32 = WM_APP + 33;
@@ -71,6 +75,7 @@ pub fn load_flags() {
     GAME_ON.store(flag("GamePanel", true), Ordering::Relaxed);
     RUN_ON.store(flag("RunBox", true), Ordering::Relaxed);
     EMOJI_ON.store(flag("EmojiPanel", true), Ordering::Relaxed);
+    PICK_ON.store(flag("ColorPicker", true), Ordering::Relaxed);
     OVERVIEW_ON.store(flag("Overview", true), Ordering::Relaxed);
     OSD_ON.store(flag("VolumePanel", true), Ordering::Relaxed);
 }
@@ -126,6 +131,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 0x52 if !shift && RUN_ON.load(Ordering::Relaxed) => { post(MSG_RUN); return 1; } // R
                 VK_TAB if OVERVIEW_ON.load(Ordering::Relaxed) => { post(MSG_OVERVIEW); return 1; }
                 0x53 if shift => { post(MSG_SNIP); return 1; }  // Win+Shift+S
+                0x43 if shift && !alt && PICK_ON.load(Ordering::Relaxed) => { if !repeat { post(MSG_PICK); } return 1; } // Win+Shift+C
                 0x53 | 0x51 if !shift => { post(MSG_SEARCH); return 1; }
                 0x56 if !shift && CLIP_ON.load(Ordering::Relaxed) => { post(MSG_CLIP); return 1; } // V
                 VK_OEM_PERIOD | VK_OEM_1 if !shift && !alt && EMOJI_ON.load(Ordering::Relaxed) => { if !repeat { post(MSG_EMOJI); } return 1; }
