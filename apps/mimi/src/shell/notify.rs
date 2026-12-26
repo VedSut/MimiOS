@@ -186,7 +186,7 @@ impl View for Toasts {
             ui.c.rrect_stroke(x + 0.5, top + 0.5, W - 1.0, s.h - 1.0, 24.0, 1.0, if p.dark { Rgba(255, 255, 255, (20.0 * a) as u8) } else { Rgba(74, 47, 40, (24.0 * a) as u8) });
             let hov = ui.hover(x, top, W, s.h);
             // слева — картинка (снимок) или голова Mimi
-            let mut tx;
+            let tx;
             if let Some(img) = self.imgs.get(&s.note.id) {
                 let (iw, ih) = (img.w() as f32, img.h() as f32);
                 let k = (88.0 / iw).min((s.h - 24.0) / ih);
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn note_shots() {
         let Ok(dir) = std::env::var("MIMI_SHOTS") else { return };
-        let note = |id, body: &str, action: &str| Shown { note: Note { id, title: "Снимок готов".into(), body: body.into(), action: action.into(), image: None, time: String::new() }, born: host::now() - 3.0, dying: None, h: 0.0 };
+        let note = |id, body: &str, action: &str| Shown { note: Note { id, title: "Снимок готов".into(), body: body.into(), action: action.into(), image: None, time: String::new() }, born: host::now() - 3.0, dying: None, h: 0.0, life: LIFE };
         let mut pm = tiny_skia::Pixmap::new(112, 63).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(120, 160, 200, 255));
         let mut t = Toasts { shown: vec![note(1, "Сохранён, но буфер был занят. Нажмите, чтобы дорисовать.", "draw:x"), note(2, "Скопирован и сохранён. Нажмите, чтобы дорисовать.", "draw:x")], imgs: [(1, Rc::new(Img::new(pm.clone()))), (2, Rc::new(Img::new(pm)))].into(), hover: false, paused_at: None };

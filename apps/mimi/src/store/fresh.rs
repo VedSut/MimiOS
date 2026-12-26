@@ -38,12 +38,19 @@ fn same_line(e: &Entry, a: &str, b: &str) -> bool {
     (0..line(e)).all(|i| a.0.get(i).unwrap_or(&0) == b.0.get(i).unwrap_or(&0))
 }
 
+/// Python пишет себя в личный список программ, даже когда поставлен для всех: такую копию выдаёт папка
+fn python_for_all(e: &Entry, name: &str) -> bool {
+    if e.name != "Python" { return false; }
+    let Some((v, _)) = name.split(' ').find_map(|w| if w.contains('.') { parse(w) } else { None }) else { return false };
+    file_exists(&expand_env(&format!(r"%ProgramFiles%\Python{}{}\python.exe", v[0], v.get(1).unwrap_or(&0))))
+}
+
 /// Номера установленных копий, которые наш установщик заменит. Поставленная только для себя, 32-битная
 /// или из пакета другого вида осталась бы рядом с новой
 fn versions(e: &Entry, inst: &[Installed]) -> Vec<String> {
     let mine: Vec<&Installed> = inst.iter().filter(|i| {
         let u = i.uninstall.to_lowercase();
-        hit(e, &i.name) && !u.contains(r"\appdata\") && !u.contains("(x86)") && u.contains("msiexec") == matches!(e.kind, Kind::Msi)
+        hit(e, &i.name) && (!u.contains(r"\appdata\") || python_for_all(e, &i.name)) && !u.contains("(x86)") && u.contains("msiexec") == matches!(e.kind, Kind::Msi)
     }).collect();
     // «Git» и «Git LFS»: точное имя важнее
     let exact = |i: &Installed| e.detect.iter().any(|d| d.eq_ignore_ascii_case(&i.name));
@@ -198,7 +205,7 @@ mod tests {
         let all = r"C:\ProgramData\Package Cache\{1}\python-amd64.exe /uninstall";
         assert_eq!(old("Python", &[py("3.12.9", all), py("3.14.1", all)], "3.14.2").as_deref(), Some("3.14.1"));
         assert_eq!(old("Python", &[py("3.12.9", all)], "3.14.2"), None);
-        assert_eq!(old("Python", &[py("3.14.1", r"C:\Users\a\AppData\Local\Package Cache\{1}\python-amd64.exe /uninstall")], "3.14.2"), None);
+        assert_eq!(old("Python", &[py("3.98.1", r"C:\Users\a\AppData\Local\Package Cache\{1}\python-amd64.exe /uninstall")], "3.98.2"), None);
         assert_eq!(old("Java", &[app("Eclipse Temurin JDK with Hotspot 25.0.4+7 (x64)", "25.0.4.7", "MsiExec.exe /I{1}")], "25.0.5.1+2").as_deref(), Some("25.0.4+7"));
         assert_eq!(old(".NET SDK", &[app("Microsoft .NET SDK 10.0.105 (x64)", "10.1.5", all)], "10.0.405").as_deref(), Some("10.0.105"));
         // без номера в списке сравнивать нечего
