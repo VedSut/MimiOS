@@ -477,9 +477,9 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
 
 /// запустить ещё одно приложение MimiOS. Настройки, магазин и монитор получают права оболочки и ничего не спрашивают;
 /// Файлы и Терминал — обычные: из них запускают чужие программы и команды. Mimi Care тоже: она принимает файлы из сети.
-/// Рисование на снимках и живые обои разбирают чужие картинки и видео, поэтому и они без высших прав
+/// Рисование на снимках, обрезка видео и живые обои разбирают чужие картинки и видео, поэтому и они без высших прав
 pub fn spawn_mimi(args: &[&str]) -> bool {
-    if matches!(args.first(), Some(&"--files" | &"--terminal" | &"--care" | &"--virustotal" | &"--draw" | &"--pin" | &"--wall")) && is_admin() {
+    if matches!(args.first(), Some(&"--files" | &"--terminal" | &"--care" | &"--virustotal" | &"--draw" | &"--pin" | &"--clip" | &"--wall")) && is_admin() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
         let line = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
         return match spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { Some(h) => { unsafe { CloseHandle(h); } true } None => false };

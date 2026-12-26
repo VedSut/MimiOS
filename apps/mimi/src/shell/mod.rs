@@ -11,6 +11,7 @@ pub mod foreign;
 pub mod stats;
 pub mod hook;
 pub mod gamebar;
+pub mod clips;
 pub mod guard;
 pub mod media;
 pub mod notify;

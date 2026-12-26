@@ -194,7 +194,9 @@ mod tests {
     #[ignore]
     fn plays_a_file() {
         let path = std::env::var("MIMI_VIDEO").expect("MIMI_VIDEO");
+        let t = std::time::Instant::now();
         let mut p = Player::open(&path, std::ptr::null_mut(), 0).expect("open");
+        println!("открытие {:.0} мс", t.elapsed().as_secs_f64() * 1000.0);
         p.mute(true);
         p.play();
         let t = std::time::Instant::now();

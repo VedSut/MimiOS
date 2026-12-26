@@ -150,6 +150,7 @@ pub fn run_action(a: &str) {
     let (k, v) = a.split_once(':').unwrap_or((a, ""));
     match k {
         "files" => { spawn_mimi(&["--files", v]); }
+        "clip" => { spawn_mimi(&["--clip", v]); }
         "open" => { shell_open(v, None, None, None); }
         "settings" => { spawn_mimi(&["--settings", v]); }
         "care" => { spawn_mimi(&["--care", v]); }
