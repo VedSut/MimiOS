@@ -7,10 +7,11 @@ pub fn run(args: &[String]) -> i32 {
     let op = args.first().map(|s| s.as_str()).unwrap_or("");
     match op {
         "features" => {
+            let mut code = 0;
             for a in &args[1..] {
-                if let Some((id, v)) = a.split_once('=') { crate::settings::features::admin_apply(id, v == "on"); }
+                if let Some((id, v)) = a.split_once('=') { if !crate::settings::features::admin_apply(id, v == "on") { code = 3; } }
             }
-            0
+            code
         }
         "approve" => {
             let (Some(src), Some(name), Some(v)) = (args.get(1), args.get(2), args.get(3)) else { return 2 };

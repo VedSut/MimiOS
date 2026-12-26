@@ -88,7 +88,7 @@ fn ddc_monitors() -> Vec<windows_sys::Win32::Devices::Display::PHYSICAL_MONITOR>
     out
 }
 
-fn wmi_capture(cmd: &str) -> Option<String> {
+pub fn clean_powershell(cmd: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // оболочка работает с высшими правами, а среду и папку модулей может подменить любая программа человека:
     // среда своя, модули не загружаются вовсе
@@ -116,7 +116,7 @@ fn read_brightness() -> Option<(u32, u8)> {
     if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
     if res.is_some() { return res; }
     // экран ноутбука
-    let out = wmi_capture("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightness').Get()){[Console]::Write($o.CurrentBrightness);break}")?;
+    let out = clean_powershell("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightness').Get()){[Console]::Write($o.CurrentBrightness);break}")?;
     out.trim().parse::<u32>().ok().map(|v| (v.min(100), 2u8))
 }
 
@@ -137,7 +137,7 @@ pub fn set_brightness(v: u32) {
                 }
                 if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
             }
-            Some(2) => { let _ = wmi_capture(&format!("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightnessMethods').Get()){{[void]$o.InvokeMethod('WmiSetBrightness',[object[]]@([uint32]0,[byte]{v}))}}")); }
+            Some(2) => { let _ = clean_powershell(&format!("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightnessMethods').Get()){{[void]$o.InvokeMethod('WmiSetBrightness',[object[]]@([uint32]0,[byte]{v}))}}")); }
             _ => {}
         }
     });
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn powershell_is_clean() {
         std::env::set_var("COR_ENABLE_PROFILING", "1");
-        let r = super::wmi_capture("[Console]::Write([Environment]::GetEnvironmentVariable('COR_ENABLE_PROFILING') + '|' + [System.Management.ManagementObjectSearcher]::new('SELECT * FROM Win32_OperatingSystem').Get().Count)");
+        let r = super::clean_powershell("[Console]::Write([Environment]::GetEnvironmentVariable('COR_ENABLE_PROFILING') + '|' + [System.Management.ManagementObjectSearcher]::new('SELECT * FROM Win32_OperatingSystem').Get().Count)");
         std::env::remove_var("COR_ENABLE_PROFILING");
         assert_eq!(r.as_deref(), Some("|1"));
     }

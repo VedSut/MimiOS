@@ -957,7 +957,7 @@ impl Settings {
                             let s = unsafe { &mut *(v as *mut dyn View as *mut Settings) };
                             s.busy = false;
                             s.load(Page::Features);
-                            s.toast(if r == Some(0) { "Готово." } else { "Не применилось: нет прав администратора." });
+                            s.toast(match r { Some(0) => "Готово.", Some(3) => "Microsoft Store не скачался. Проверьте интернет и включите его ещё раз.", _ => "Не применилось: нет прав администратора." });
                         });
                         host::redraw(h);
                     });

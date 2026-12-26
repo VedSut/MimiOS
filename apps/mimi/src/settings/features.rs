@@ -11,6 +11,8 @@ pub const ALL: &[Feature] = &[
     Feature { id: "scan", title: "Сканеры и камеры", desc: "Загрузка снимков со сканеров и фотоаппаратов.", svcs: &[("StiSvc", 3)] },
     Feature { id: "notify", title: "Уведомления Windows", desc: "Всплывающие уведомления программ и центр уведомлений.", svcs: &[("WpnService", 2), ("WpnUserService", 2)] },
     Feature { id: "update", title: "Обновления Windows", desc: "Автоматическая установка обновлений. После включения Windows может вернуть удалённые части.", svcs: &[("wuauserv", 3), ("UsoSvc", 2), ("WaaSMedicSvc", 3), ("DoSvc", 2)] },
+    // после "update": при одновременном выключении общие службы гасит он
+    Feature { id: "msstore", title: "Microsoft Store", desc: "Магазин приложений. Скачается из интернета, при выключении удалится.", svcs: &[("InstallService", 3), ("wlidsvc", 3), ("wuauserv", 3), ("DoSvc", 2)] },
     Feature { id: "search", title: "Индекс поиска Windows", desc: "Индексация файлов для поиска Windows. Поиску Mimi он не нужен.", svcs: &[("WSearch", 2)] },
     Feature { id: "rdp", title: "Удалённый рабочий стол", desc: "Подключение к этому компьютеру по RDP.", svcs: &[("TermService", 3), ("SessionEnv", 3), ("UmRdpService", 3)] },
     Feature { id: "share", title: "Общий доступ к файлам", desc: "Общие папки и видимость компьютера в локальной сети.", svcs: &[("LanmanServer", 2), ("FDResPub", 3), ("fdPHost", 3), ("SSDPSRV", 3), ("upnphost", 3), ("lmhosts", 3)] },
@@ -40,8 +42,28 @@ pub fn defaults() -> std::collections::HashMap<String, u32> {
     m
 }
 
+/// запуск службы, по которой видно функцию: wuauserv и DoSvc у обновлений и магазина общие
+fn key_service(id: &str) -> Option<&'static str> {
+    match id { "update" => Some("UsoSvc"), "msstore" => Some("InstallService"), _ => None }
+}
+
+fn service_on(s: &str) -> Option<bool> { reg_dword(HKLM, &format!(r"{SVC}\{s}"), "Start").map(|v| v != 4) }
+
+fn feature_on(id: &str) -> bool { key_service(id).and_then(service_on).unwrap_or(false) }
+
+/// служба нужна второй функции из пары, и та включена
+fn still_needed(id: &str, svc: &str) -> bool {
+    let other = match id { "update" => "msstore", "msstore" => "update", _ => return false };
+    feature_on(other) && ALL.iter().any(|f| f.id == other && f.svcs.iter().any(|(s, _)| *s == svc))
+}
+
+fn store_installed() -> bool {
+    reg_subkeys(HKCU, r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages").iter().any(|p| p.starts_with("Microsoft.WindowsStore_"))
+}
+
 /// включена ли функция (хотя бы одна служба не выключена; несуществующие не считаются)
 pub fn state(f: &Feature) -> Option<bool> {
+    if let Some(s) = key_service(f.id) { return service_on(s).map(|on| on && (f.id != "msstore" || store_installed())); }
     let mut any = false;
     for (s, _) in f.svcs {
         if let Some(st) = reg_dword(HKLM, &format!(r"{SVC}\{s}"), "Start") {
@@ -95,12 +117,14 @@ fn svc_instances(base: &str) -> Vec<String> {
     v
 }
 
-pub fn admin_apply(id: &str, on: bool) {
-    let Some(f) = ALL.iter().find(|f| f.id == id) else { return };
+/// false — Microsoft Store не скачался
+pub fn admin_apply(id: &str, on: bool) -> bool {
+    let Some(f) = ALL.iter().find(|f| f.id == id) else { return true };
     enable_privilege("SeRestorePrivilege");
     enable_privilege("SeBackupPrivilege");
     let defs = defaults();
     for (s, fallback) in f.svcs {
+        if !on && still_needed(id, s) { continue; }
         let start = if on { *defs.get(&s.to_lowercase()).unwrap_or(fallback) } else { 4 };
         let start = if on && start == 4 { *fallback } else { start };
         for inst in svc_instances(s) {
@@ -114,10 +138,12 @@ pub fn admin_apply(id: &str, on: bool) {
         "update" => {
             if on { let _ = run_capture("schtasks.exe", &["/delete", "/tn", r"MimiOS\KeepUpdatesOff", "/f"]); }
             else {
+                write_keepoff();
                 let cmd = windir().join(r"MimiOS\keepoff.cmd").to_string_lossy().to_string();
                 let _ = run_capture("schtasks.exe", &["/create", "/tn", r"MimiOS\KeepUpdatesOff", "/tr", &cmd, "/sc", "onstart", "/ru", "SYSTEM", "/rl", "highest", "/f"]);
             }
         }
+        "msstore" => { write_keepoff(); return admin_store(f, on); }
         "rdp" => {
             reg_set_dword(HKLM, r"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", if on { 0 } else { 1 });
             let _ = run_capture("netsh.exe", &["advfirewall", "firewall", "set", "rule", "group=@FirewallAPI.dll,-28752", "new", &format!("enable={}", if on { "yes" } else { "no" })]);
@@ -127,5 +153,49 @@ pub fn admin_apply(id: &str, on: bool) {
         }
         "greet" => { crate::greet::admin_set(on); }
         _ => {}
+    }
+    true
+}
+
+/// в системах, поставленных до 1.9.3, задача при загрузке выключает и службу, нужную магазину
+fn write_keepoff() {
+    let _ = std::fs::write(windir().join(r"MimiOS\keepoff.cmd"), include_bytes!("../../../../build/oem/MimiOS/keepoff.cmd"));
+}
+
+fn admin_store(f: &Feature, on: bool) -> bool {
+    const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    const NO_NET: &str = "DoNotConnectToWindowsUpdateInternetLocations";
+    if !on {
+        let _ = crate::sys::quick::clean_powershell("Import-Module Microsoft.PowerShell.Utility,Appx; foreach($n in 'Microsoft.WindowsStore','Microsoft.StorePurchaseApp'){Get-AppxPackage $n | Remove-AppxPackage}");
+        if !feature_on("update") { reg_set_dword(HKLM, POLICY, NO_NET, 1); }
+        return true;
+    }
+    reg_delete_value(HKLM, POLICY, NO_NET);
+    // диспетчер служб помнит прежний запуск до перезагрузки; DoSvc он менять не даёт, но магазин ставится и без неё
+    for (s, _) in f.svcs { if *s != "DoSvc" { let _ = run_capture("sc.exe", &["config", s, "start=", "demand"]); } }
+    if store_installed() { return true; }
+    let _ = run_capture(&windir().join(r"System32\WSReset.exe").to_string_lossy(), &["-i"]);
+    for _ in 0..180 {
+        if store_installed() { return true; }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    admin_apply(f.id, false);
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_and_updates_share_services() {
+        let svcs = |id: &str| ALL.iter().find(|f| f.id == id).unwrap().svcs.iter().map(|s| s.0).collect::<Vec<_>>();
+        for (id, other) in [("update", "msstore"), ("msstore", "update")] {
+            let key = key_service(id).unwrap();
+            assert!(svcs(id).contains(&key) && !svcs(other).contains(&key), "{key} должна быть только у {id}");
+        }
+        assert!(!still_needed("print", "Spooler"));
+        let pos = |id: &str| ALL.iter().position(|f| f.id == id);
+        assert!(pos("update") < pos("msstore"));
     }
 }
