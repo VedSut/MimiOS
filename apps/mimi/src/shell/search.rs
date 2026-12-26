@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Care(&'static str) }
+pub enum Cmd { Shutdown, Restart, Sleep, Logoff, Lock, EmptyBin, Run(String, String), Settings(String), Url(String), Timer(i64, String), Pomodoro, Store, Tour, Pick, Care(&'static str) }
 
 #[derive(Clone, Debug)]
 pub enum Act { App(usize), Open(PathBuf), Cmd(Cmd), Copy(String), Web(String) }
@@ -91,6 +91,7 @@ fn cmd_list() -> Vec<(String, String, Ic, Cmd)> {
         ("Наряды Mimi".into(), "наряд уровень бантик корона одеть mimi".into(), Ic::Paw, Cmd::Care("mimi")),
         ("Экскурсия по MimiOS".into(), "экскурсия тур помощь обучение как пользоваться tour help".into(), Ic::Paw, Cmd::Tour),
         ("Таймер и помидор".into(), "таймер напомни напоминание помидор будильник timer pomodoro".into(), Ic::Clock, Cmd::Timer(0, String::new())),
+        ("Пипетка: узнать цвет на экране".into(), "пипетка цвет код цвета пиксель color picker".into(), Ic::Palette, Cmd::Pick),
         ("Время и язык".into(), "время дата язык раскладка клавиатура region".into(), Ic::Clock, s("time")),
         ("Диспетчер устройств".into(), "диспетчер устройств devmgmt драйверы".into(), Ic::Cpu, r("devmgmt.msc", "")),
         ("Управление дисками".into(), "диски разделы diskmgmt".into(), Ic::Disk, r("diskmgmt.msc", "")),

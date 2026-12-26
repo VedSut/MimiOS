@@ -17,6 +17,7 @@ pub mod notify;
 pub mod osd;
 pub mod overview;
 pub mod phone;
+pub mod pick;
 pub mod popup;
 pub mod preview;
 pub mod remind;
@@ -394,6 +395,7 @@ pub fn run_cmd(c: &search::Cmd) {
         Cmd::Pomodoro => remind::pomodoro(),
         Cmd::Store => { spawn_mimi(&["--store"]); }
         Cmd::Tour => tour::start(),
+        Cmd::Pick => pick::start(),
         Cmd::Care(t) => { spawn_mimi(&["--care", t]); }
     }
 }
@@ -499,6 +501,7 @@ pub fn run() {
     notify::create();
     switcher::create();
     snip::create();
+    pick::create();
     snap::create();
     foreign::create();
     overview::create();

@@ -59,7 +59,7 @@ fn changed(a: Option<RECT4>, b: Option<RECT4>) -> Vec<RECT4> {
 }
 
 /// собрать кусок экрана заново: внутри выделения яркий, снаружи притушенный
-fn compose(out: &mut [u8], dim: &[u8], bright: &[u8], w: i32, h: i32, r: RECT4, sel: Option<RECT4>) {
+pub(super) fn compose(out: &mut [u8], dim: &[u8], bright: &[u8], w: i32, h: i32, r: RECT4, sel: Option<RECT4>) {
     let Some(r) = meet(r, (0, 0, w, h)) else { return };
     let inn = sel.and_then(|s| meet(r, s));
     let at = |x: i32, y: i32| ((y * w + x) * 4) as usize;
@@ -94,7 +94,7 @@ fn with_s<R>(f: impl FnOnce(&mut Snip) -> R) -> Option<R> {
 }
 
 /// захват всего виртуального экрана
-fn capture() -> Option<(Pixmap, (i32, i32))> {
+pub(super) fn capture() -> Option<(Pixmap, (i32, i32))> {
     unsafe {
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
@@ -142,7 +142,7 @@ fn window_rects() -> Vec<RECT> {
     }).collect()
 }
 
-fn monitors() -> Vec<RECT> {
+pub(super) fn monitors() -> Vec<RECT> {
     let mut v: Vec<RECT> = Vec::new();
     unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, rc: *mut RECT, lp: LPARAM) -> BOOL { (*(lp as *mut Vec<RECT>)).push(*rc); 1 }
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut v as *mut Vec<RECT> as LPARAM); }

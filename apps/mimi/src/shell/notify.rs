@@ -19,7 +19,7 @@ pub struct Note {
     pub id: u64,
     pub title: String,
     pub body: String,
-    /// что сделать по щелчку: files:путь, open:путь, settings:страница, store, url:адрес
+    /// что сделать по щелчку: files:путь, open:путь, settings:страница, store, url:адрес, color:#код (вместо головы — образец)
     pub action: String,
     pub image: Option<String>,
     pub time: String,
@@ -143,6 +143,7 @@ pub fn run_action(a: &str) {
         "settings" => { spawn_mimi(&["--settings", v]); }
         "care" => { spawn_mimi(&["--care", v]); }
         "focus" => super::focus::bring_back(),
+        "color" => super::pick::copy(v),
         "store" => { spawn_mimi(&["--store", v]); }
         "url" => { shell_open(v, None, None, None); }
         "paint" => { shell_open("mspaint.exe", Some(&format!("\"{v}\"")), None, None); }
@@ -177,6 +178,11 @@ impl View for Toasts {
                 let k = (88.0 / iw).min((s.h - 24.0) / ih);
                 ui.c.image(img, x + 14.0, top + (s.h - ih * k) / 2.0, iw * k, ih * k, a);
                 tx = x + 14.0 + iw * k + 14.0;
+            } else if let Some(c) = s.note.action.strip_prefix("color:").and_then(super::pick::parse) {
+                // образец цвета из пипетки
+                ui.c.circle(x + 36.0, top + 37.0, 21.0, al(p.line));
+                ui.c.circle(x + 36.0, top + 37.0, 20.0, al(c));
+                tx = x + 70.0;
             } else {
                 let head = crate::art::get(crate::art::Pose::Head);
                 ui.c.circle(x + 36.0, top + 37.0, 21.0, al(p.chip));
