@@ -84,11 +84,13 @@ features = [
 version = "0.58"
 features = [
   "implement",
+  "Data_Pdf",
   "Devices_Radios",
   "Foundation",
   "Foundation_Collections",
   "Graphics_Imaging",
   "Media_Control",
+  "Storage",
   "Storage_Streams",
   "Win32_Foundation",
   "Win32_Devices_Display",

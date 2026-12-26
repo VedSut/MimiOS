@@ -8,6 +8,7 @@ mod link;
 mod icons;
 mod look;
 mod util;
+mod video;
 mod widgets;
 mod admin;
 mod art;
