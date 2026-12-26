@@ -40,19 +40,26 @@ struct Target { w: u32, h: u32, gpu: ID3D11Texture2D, cpu: ID3D11Texture2D }
 
 pub struct Player { engine: IMFMediaEngine, dev: ID3D11Device, ctx: ID3D11DeviceContext, target: Option<Target>, img: Option<Img> }
 
+/// устройство видеокарты; без неё (виртуальная машина) — программный WARP
+pub fn device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut dev, mut ctx) = (None, None);
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let make = |kind, flags, dev: &mut _, ctx: &mut _| unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(dev), None, Some(ctx)) };
+    if make(D3D_DRIVER_TYPE_HARDWARE, flags, &mut dev, &mut ctx).is_err() { make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut dev, &mut ctx)?; }
+    dev.zip(ctx).ok_or_else(windows::core::Error::empty)
+}
+
 impl Player {
     /// Открыть файл. Окно получит сообщение msg с READY, ENDED, FAILED или SEEKED. Сам не начинает: звать play
-    pub fn open(path: &str, hwnd: HWND, msg: u32) -> Option<Player> { unsafe { Self::start(path, hwnd, msg) }.map_err(|e| crate::util::log(&format!("video: {e}"))).ok() }
+    pub fn open(path: &str, hwnd: HWND, msg: u32) -> Option<Player> { Self::open_with(path, hwnd, msg, 0) }
+    /// то же, но без звука совсем
+    pub fn open_silent(path: &str, hwnd: HWND, msg: u32) -> Option<Player> { Self::open_with(path, hwnd, msg, MF_MEDIA_ENGINE_FORCEMUTE.0 as u32) }
+    fn open_with(path: &str, hwnd: HWND, msg: u32, flags: u32) -> Option<Player> { unsafe { Self::start(path, hwnd, msg, flags) }.map_err(|e| crate::util::log(&format!("video: {e}"))).ok() }
 
-    unsafe fn start(path: &str, hwnd: HWND, msg: u32) -> windows::core::Result<Player> {
+    unsafe fn start(path: &str, hwnd: HWND, msg: u32, flags: u32) -> windows::core::Result<Player> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-        let (mut dev, mut ctx) = (None, None);
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        // без видеокарты (виртуальная машина) — программный WARP
-        let make = |kind, flags, dev: &mut _, ctx: &mut _| D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(dev), None, Some(ctx));
-        if make(D3D_DRIVER_TYPE_HARDWARE, flags, &mut dev, &mut ctx).is_err() { make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut dev, &mut ctx)?; }
-        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let (dev, ctx) = device()?;
         let _ = dev.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
         let (mut token, mut man) = (0, None);
         MFCreateDXGIDeviceManager(&mut token, &mut man)?;
@@ -66,7 +73,7 @@ impl Player {
         at.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &man)?;
         at.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
         let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_ALL)?;
-        let engine = f.CreateInstance(0, &at)?;
+        let engine = f.CreateInstance(flags, &at)?;
         engine.SetSource(&BSTR::from(path))?;
         Ok(Player { engine, dev, ctx, target: None, img: None })
     }
@@ -80,6 +87,16 @@ impl Player {
     pub fn seek(&self, t: f64) { unsafe { let _ = self.engine.SetCurrentTime(t.max(0.0)); } }
     pub fn volume(&self, v: f32) { unsafe { let _ = self.engine.SetVolume(v.clamp(0.0, 1.0) as f64); } }
     pub fn mute(&self, on: bool) { unsafe { let _ = self.engine.SetMuted(on); } }
+    /// Убрать звуковые дорожки совсем: иначе и немое видео держит открытым устройство звука и не даёт компьютеру уснуть.
+    /// Звать до play, когда размер видео уже известен
+    pub fn drop_sound(&self) {
+        unsafe {
+            let Ok(e) = self.engine.cast::<IMFMediaEngineEx>() else { return };
+            for i in 0..e.GetNumberOfStreams().unwrap_or(0) { if e.GetStreamAttribute(i, &MF_MT_AUDIO_NUM_CHANNELS).is_ok() { let _ = e.SetStreamSelection(i, false); } }
+            // новый набор дорожек вступает в силу с перемотки, а перемотку на то же место (ноль) плеер пропускает
+            if e.ApplyStreamSelections().is_ok() { let _ = e.SetCurrentTime(0.1); }
+        }
+    }
     pub fn repeat(&self, on: bool) { unsafe { let _ = self.engine.SetLoop(on); } }
     /// размер видео; None — ещё не известен или это только звук
     pub fn size(&self) -> Option<(u32, u32)> {
@@ -88,13 +105,20 @@ impl Player {
         (w > 0 && h > 0).then_some((w, h))
     }
 
+    /// Пришёл ли новый кадр. S_FALSE «нового кадра нет» обёртка windows-rs не отличает от успеха
+    pub fn fresh(&self) -> bool { let mut pts = 0i64; unsafe { (Interface::vtable(&self.engine).OnVideoStreamTick)(self.engine.as_raw(), &mut pts) == S_OK } }
+    pub fn dev(&self) -> &ID3D11Device { &self.dev }
+    /// Кадр сразу в текстуру видеокарты, минуя память; from — какая часть кадра, в долях (см. cover)
+    pub fn blit(&self, to: &ID3D11Texture2D, from: [f32; 4], dst: RECT) -> windows::core::Result<()> {
+        let src = MFVideoNormalizedRect { left: from[0], top: from[1], right: from[2], bottom: from[3] };
+        unsafe { self.engine.TransferVideoFrame(to, Some(&src), &dst, None) }
+    }
+
     /// Взять кадр размером w×h точек экрана (пропорции — забота окна: см. fit). true — картинка сменилась
     pub fn frame(&mut self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 || self.size().is_none() { return false; }
         unsafe {
-            let mut pts = 0i64;
-            // S_FALSE «нового кадра нет» обёртка windows-rs не отличает от успеха
-            let fresh = (Interface::vtable(&self.engine).OnVideoStreamTick)(self.engine.as_raw(), &mut pts) == S_OK;
+            let fresh = self.fresh();
             let same = self.target.as_ref().is_some_and(|t| (t.w, t.h) == (w, h));
             if !fresh && same { return false; }
             self.copy(w, h, same).is_ok()
@@ -138,6 +162,14 @@ pub fn fit(w: f32, h: f32, bw: f32, bh: f32) -> (f32, f32) {
     (w * k, h * k)
 }
 
+/// Какую часть картинки w×h показать, чтобы закрыть bw×bh целиком: лишнее срезается поровну с двух сторон. Доли: слева, сверху, справа, снизу
+pub fn cover(w: f32, h: f32, bw: f32, bh: f32) -> [f32; 4] {
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let k = (bw / w).max(bh / h).max(1e-6);
+    let (x, y) = ((1.0 - bw / (w * k)) / 2.0, (1.0 - bh / (h * k)) / 2.0);
+    [x, y, 1.0 - x, 1.0 - y]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +178,15 @@ mod tests {
     fn fits() {
         assert_eq!(fit(1920.0, 1080.0, 800.0, 800.0), (800.0, 450.0));
         assert_eq!(fit(100.0, 200.0, 800.0, 400.0), (200.0, 400.0));
+    }
+
+    #[test]
+    fn covers() {
+        assert_eq!(cover(1920.0, 1080.0, 2560.0, 1440.0), [0.0, 0.0, 1.0, 1.0]);
+        // широкое теряет бока, вертикальное — верх и низ
+        assert_eq!(cover(200.0, 100.0, 100.0, 100.0), [0.25, 0.0, 0.75, 1.0]);
+        assert_eq!(cover(100.0, 200.0, 100.0, 100.0), [0.0, 0.25, 1.0, 0.75]);
+        assert!(cover(0.0, 0.0, 0.0, 0.0).iter().all(|v| v.is_finite()));
     }
 
     /// настоящий файл без звука и окон: MIMI_VIDEO=файл.mp4 cargo test --release plays_a_file -- --ignored --nocapture
