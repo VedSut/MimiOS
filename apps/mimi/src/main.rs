@@ -62,6 +62,7 @@ fn main() {
         "--restart-shell" => settings::restart_shell(),
         "--store-install" => std::process::exit(store::install_cli(args.get(1).map(|s| s.as_str()).unwrap_or(""), low.iter().any(|a| a == "--first"))),
         "--store-pending" => std::process::exit(store::install_pending()),
+        "--store-check" => std::process::exit(store::check()),
         "--greet-service" => greet::service(),
         "--greet" => greet::run(&args[1..], false),
         "--greet-desk" => greet::run(&[], true),
