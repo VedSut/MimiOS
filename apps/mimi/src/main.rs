@@ -13,6 +13,7 @@ mod widgets;
 mod admin;
 mod art;
 mod care;
+mod clipcut;
 mod dialogs;
 mod files;
 mod monitor;
@@ -47,6 +48,7 @@ fn main() {
         "--shell" => shell::run(),
         "--open" => { let a = |i: usize| args.get(i).map(|s| s.as_str()).filter(|s| !s.is_empty()); if let (Some(t), false) = (a(1), util::is_admin()) { util::shell_open(t, a(2), a(3), a(4)); } }
         "--files" => files::run(&args[1..]),
+        "--clip" => clipcut::run(&args[1..]),
         "--settings" => settings::run(&args[1..]),
         "--pet" => { host::init_process(); pet::create(); host::run(); }
         "--terminal" => term::run(&args[1..]),
@@ -67,7 +69,7 @@ fn main() {
         "--greet-desk" => greet::run(&[], true),
         "--do" => greet::perform(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "--apply-look" => std::process::exit(settings::persona::apply_look(&args[1..])),
-        "--replay" => replay::run(),
+        "--replay" => replay::run(&args[1..]),
         "--tour" => { util::shell_cmd("tour"); }
         "--admin" => std::process::exit(admin::run(&args[1..])),
         _ => util::log(&format!("unknown mode {mode}")),

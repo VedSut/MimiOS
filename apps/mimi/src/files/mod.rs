@@ -461,6 +461,7 @@ impl Files {
         if exe { items.push(MenuItem::new("От имени администратора", Some(Ic::Shield))); }
         if crate::room::fits(&paths) { items.push(MenuItem::new("Открыть в комнате Mimi", Some(Ic::Lock))); }
         if crate::sys::virustotal::fits(&paths) { items.push(MenuItem::new("Проверить на VirusTotal", Some(Ic::VirusTotal))); }
+        if one && paths[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { items.push(MenuItem::new("Обрезать", Some(Ic::Video))); }
         items.push(MenuItem::new("Вырезать", Some(Ic::Cut)).sep().hint("Ctrl+X"));
         items.push(MenuItem::new("Копировать", Some(Ic::Copy)).hint("Ctrl+C"));
         items.push(MenuItem::new("Переименовать", Some(Ic::Pencil)).hint("F2").off(!one));
@@ -511,6 +512,7 @@ impl Files {
                     "В избранное" | "Убрать из избранного" => self.pin_toggle(paths[0].clone()),
                     "Открыть с помощью…" => fs::open_with(&paths[0]),
                     "От имени администратора" => { shell_open(&paths[0].to_string_lossy(), None, Some("runas"), None); }
+                    "Обрезать" => { spawn_mimi(&["--clip", &paths[0].to_string_lossy()]); }
                     "Открыть в комнате Mimi" => crate::room::ask(&paths[0]),
                     "Проверить на VirusTotal" => { crate::sys::virustotal::check(&paths); self.toast("Проверяю, отчёт откроется в браузере"); }
                     "Вырезать" => self.copy(true),

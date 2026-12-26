@@ -1,6 +1,7 @@
 //! Откаты: последние секунды игры всегда под рукой, Win+Alt+G сохраняет их в видео.
 //! Пишет отдельный процесс (`--replay`): сбой видеодрайвера не должен задеть оболочку.
 //! Картинку сжимает сама видеокарта, готовые кадры лежат во временных файлах, которые исчезают вместе с процессом.
+//! Запись экрана по кнопке (Win+Alt+R) берёт те же сжатые кадры и сразу пишет их в свой файл: экран кодируется один раз.
 
 use crate::util::*;
 use std::collections::VecDeque;
@@ -8,6 +9,7 @@ use std::fs::File;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, GUID, PCWSTR, VARIANT};
@@ -25,6 +27,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 const CLASS: &str = "MimiReplay";
 const MSG_SAVE: u32 = wm::WM_APP + 1;
 const MSG_STATE: u32 = wm::WM_APP + 2;
+/// начать или закончить запись экрана; wParam — окно игры
+const MSG_REC: u32 = wm::WM_APP + 3;
+/// 0 — записи нет, иначе её секунды + 1
+const MSG_REC_TIME: u32 = wm::WM_APP + 4;
+/// запись дописана: без откатов процессу больше нечего делать
+const MSG_DONE: u32 = wm::WM_APP + 5;
+/// если на диске осталось меньше, запись заканчивается сама
+const LEAST: u64 = 300 << 20;
 const RATE: u32 = 48000;
 /// 100 нс — единица времени в видео
 const SEC: i64 = 10_000_000;
@@ -86,6 +96,41 @@ fn fit(title: &str, c: &Cfg) -> Fit {
     if title == c.sign() { Fit::Same } else if title.starts_with(&format!("{c:?}")) { Fit::OldBuild } else { Fit::Other }
 }
 
+fn title(h: windows_sys::Win32::Foundation::HWND) -> String {
+    let mut b = [0u16; 1024];
+    let n = unsafe { wm::GetWindowTextW(h, b.as_mut_ptr(), 1024) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+fn rec_of(h: windows_sys::Win32::Foundation::HWND) -> Option<u32> {
+    let mut r = 0usize;
+    if !h.is_null() { unsafe { wm::SendMessageTimeoutW(h, MSG_REC_TIME, 0, 0, wm::SMTO_ABORTIFHUNG, 100, &mut r); } }
+    (r as u32).checked_sub(1)
+}
+
+/// сколько секунд идёт запись экрана; None — не идёт
+pub fn recording() -> Option<u32> { rec_of(window()) }
+
+/// жив ли процесс записи
+pub fn alive() -> bool { !window().is_null() }
+
+/// начать или закончить запись экрана; game — окно игры
+pub fn record(game: isize) {
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    let h = window();
+    if !h.is_null() {
+        let t = title(h);
+        if t.is_empty() || t.ends_with(build()) { unsafe { wm::PostMessageW(h, MSG_REC, game as usize, 0); } return; }
+        // прежняя версия записывать по кнопке не умеет
+        unsafe { wm::PostMessageW(h, wm::WM_CLOSE, 0, 0); }
+    }
+    // процесс ещё поднимается: второе нажатие завело бы вторую запись
+    let mut a = ASKED.lock().unwrap();
+    if a.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) { return; }
+    *a = Some(Instant::now());
+    spawn_mimi(&["--replay", "--rec", &game.to_string()]);
+}
+
 /// запись ведёт прежняя версия Mimi: сменить её, когда не идёт игра
 static STALE: AtomicBool = AtomicBool::new(false);
 
@@ -117,10 +162,10 @@ fn apply(fresh: bool) {
         all.push(h);
     }
     for h in all {
-        let mut b = [0u16; 1024];
-        let n = unsafe { wm::GetWindowTextW(h, b.as_mut_ptr(), 1024) };
+        // идущую запись экрана не обрываем: когда она закончится, оболочка сверит всё ещё раз
+        if rec_of(h).is_some() { kept = true; continue; }
         if want && !kept {
-            match fit(&String::from_utf16_lossy(&b[..n.max(0) as usize]), &cfg) {
+            match fit(&title(h), &cfg) {
                 Fit::Same => { kept = true; continue; }
                 Fit::OldBuild if !fresh => { (kept, stale) = (true, true); continue; }
                 _ => {}
@@ -215,8 +260,11 @@ impl Pcm {
     fn new(dir: &Path, name: &str, secs: u32) -> Self {
         let _ = std::fs::create_dir_all(dir);
         let file = temp(&dir.join(format!("{}-{name}.tmp", std::process::id()))).map_err(|e| log(&format!("replay sound: {e}"))).ok();
-        Pcm { base: 0, parts: VecDeque::new(), cur: Vec::with_capacity(PART), keep: secs as usize + 8, file, seen: None }
+        Pcm { file, ..Pcm::short(secs) }
     }
+
+    /// несколько секунд прямо в памяти
+    fn short(secs: u32) -> Self { Pcm { base: 0, parts: VecDeque::new(), cur: Vec::with_capacity(PART), keep: secs as usize + 8, file: None, seen: None } }
 
     /// место секунды в файле: они ложатся по кругу
     fn at(&self, start: i64) -> u64 { (start / PART as i64) as u64 % (self.keep as u64 + 1) * PART as u64 * 4 }
@@ -293,7 +341,104 @@ fn temp(p: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).share_mode(7).attributes(0x100).custom_flags(0x0400_0000).open(p)
 }
 
-struct Shared { cfg: Cfg, clock: Mutex<Clock>, store: Mutex<Store>, kind: Mutex<Option<Kind>>, sound: Option<Mutex<Pcm>>, mic: Option<Mutex<Pcm>> }
+/// звук компьютера и микрофон
+struct Rings { sound: Option<Mutex<Pcm>>, mic: Option<Mutex<Pcm>> }
+
+impl Rings {
+    fn new(c: &Cfg, make: impl Fn(&str) -> Pcm) -> Self { Rings { sound: c.sound.then(|| Mutex::new(make("sound"))), mic: c.mic.then(|| Mutex::new(make("mic"))) } }
+    fn any(&self) -> bool { self.sound.is_some() || self.mic.is_some() }
+    /// звук, который закончился в момент t
+    fn push(&self, mic: bool, t: i64, s: &[[i16; 2]]) { if let Some(r) = if mic { &self.mic } else { &self.sound } { r.lock().unwrap().push(t * RATE as i64 / SEC, s); } }
+    /// n отсчётов вместе, готовые для файла
+    fn mix(&self, from: i64, n: usize) -> Vec<u8> {
+        let mut mix = vec![[0i32; 2]; n];
+        let mut one = vec![[0i16; 2]; n];
+        for r in [&self.sound, &self.mic].into_iter().flatten() {
+            r.lock().unwrap().read(from, &mut one);
+            for (m, v) in mix.iter_mut().zip(&one) { m[0] += v[0] as i32; m[1] += v[1] as i32; }
+        }
+        mix.iter().flatten().flat_map(|v| ((*v).clamp(-32768, 32767) as i16).to_le_bytes()).collect()
+    }
+}
+
+/// Откатам достаётся не всё, что снято: запись экрана идёт и на рабочем столе, а откаты бывают «только в играх».
+/// Пока им ничего не достаётся, их время стоит
+#[derive(Default)]
+struct Tap { on: bool, at: i64, skip: i64, key: bool }
+
+impl Tap {
+    /// true — после перерыва нужен опорный кадр
+    fn run(&mut self, on: bool, now: i64) -> bool {
+        if on == self.on { return false; }
+        if on { self.skip += now - self.at; if now > self.at { self.key = false; } }
+        (self.on, self.at) = (on, now);
+        on && !self.key
+    }
+    fn map(&self, t: i64) -> Option<i64> { (self.on && t >= self.at).then_some(t - self.skip) }
+}
+
+/// запись экрана: кадры и звук забирает её поток; from — время первого кадра
+struct Rec { tx: Sender<Piece>, snd: Arc<Rings>, from: Option<i64> }
+
+enum Piece { Frame(Frame), Stop(&'static str) }
+struct Frame { data: Vec<u8>, t: i64, key: bool, kind: Kind }
+
+struct Shared { cfg: Cfg, clock: Mutex<Clock>, tap: Mutex<Tap>, store: Mutex<Store>, kind: Mutex<Option<Kind>>, snd: Rings, rec: Mutex<Option<Rec>>, key: AtomicBool }
+
+impl Shared {
+    fn new(cfg: Cfg, tmp: PathBuf) -> Self {
+        Shared {
+            clock: Mutex::default(), tap: Mutex::default(), kind: Mutex::new(None), rec: Mutex::new(None), key: AtomicBool::new(false),
+            snd: Rings::new(&cfg, |n| Pcm::new(&tmp, n, cfg.secs)), store: Mutex::new(Store::new(tmp, cfg.secs)), cfg,
+        }
+    }
+
+    /// сжатый кадр: откатам и записи
+    fn packet(&self, data: &[u8], t: i64, key: bool, kind: &Kind) -> std::io::Result<()> {
+        let mine = { let mut p = self.tap.lock().unwrap(); let m = p.map(t); if m.is_some() { p.key |= key; } m.filter(|_| p.key) };
+        let kept = mine.map_or(Ok(()), |t| self.store.lock().unwrap().push(data, t, key));
+        let mut rec = self.rec.lock().unwrap();
+        let Some(r) = rec.as_mut() else { return kept };
+        if r.from.is_none() && key { r.from = Some(t); }
+        // shortcut: очередь без предела, упрётся в память, если диск встанет на минуты; тогда — предел и остановка записи
+        if r.from.is_some() { let _ = r.tx.send(Piece::Frame(Frame { data: data.to_vec(), t, key, kind: kind.clone() })); }
+        // откатам не хватило места, а запись может идти на другой диск: её не роняем
+        if kept.is_err() { self.store.lock().unwrap().segs.clear(); }
+        Ok(())
+    }
+
+    fn heard(&self, mic: bool, t: i64, s: &[[i16; 2]]) {
+        if let Some(t) = self.tap.lock().unwrap().map(t) { self.snd.push(mic, t, s); }
+        if let Some(r) = &*self.rec.lock().unwrap() { r.snd.push(mic, t, s); }
+    }
+
+    /// начать или закончить запись экрана
+    fn toggle(self: &Arc<Self>, game: isize) {
+        let mut rec = self.rec.lock().unwrap();
+        // канал закроется, и поток записи допишет файл
+        if rec.take().is_some() { return; }
+        let (tx, rx) = channel();
+        let snd = Arc::new(Rings::new(&self.cfg, |_| Pcm::short(3)));
+        *rec = Some(Rec { tx, snd: snd.clone(), from: None });
+        self.key.store(true, Ordering::SeqCst);
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let s = self.clone();
+        std::thread::spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let (file, why) = film(&s.cfg, &snd, &rx, &game_name(game), || { shell_cmd("replay:rec-on:"); });
+            // остановилась сама
+            { let mut r = s.rec.lock().unwrap(); if r.as_ref().is_some_and(|r| Arc::ptr_eq(&r.snd, &snd)) { *r = None; } }
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            if let Some(w) = why { log(&format!("rec: {w}")); }
+            shell_cmd(&match (file, why) {
+                (Some(f), None) => format!("replay:rec-saved:{}", f.display()),
+                (Some(f), Some(w)) => format!("replay:rec-cut:{w}|{}", f.display()),
+                (None, w) => format!("replay:rec-failed:{}", w.unwrap_or("Она закончилась раньше, чем успела начаться.")),
+            });
+            unsafe { wm::PostMessageW(window(), MSG_DONE, 0, 0); }
+        });
+    }
+}
 
 /// описание видео для файла
 #[derive(Clone)]
@@ -302,6 +447,8 @@ unsafe impl Send for Kind {}
 
 static STATE: AtomicU32 = AtomicU32::new(0);
 static SAVING: AtomicBool = AtomicBool::new(false);
+/// сколько потоков пишут запись экрана: новая может начаться, пока прежняя дописывается
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// экран погашен: писать нечего, а открытый микрофон не дал бы компьютеру уснуть
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -327,6 +474,15 @@ unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg: u32
             0
         }
         MSG_STATE => STATE.load(Ordering::SeqCst) as isize,
+        MSG_REC => { if let Some(s) = SHARED.lock().ok().and_then(|s| s.clone()) { s.toggle(w as isize); } 0 }
+        MSG_REC_TIME => {
+            let from = SHARED.lock().ok().and_then(|s| s.clone()).map(|s| { let f = s.rec.lock().unwrap().as_ref().map(|r| r.from); (s, f) });
+            match from {
+                Some((s, Some(f))) => 1 + f.map_or(0, |f| (s.clock.lock().unwrap().now() - f).max(0) / SEC) as isize,
+                _ => (ACTIVE.load(Ordering::SeqCst) > 0) as isize,
+            }
+        }
+        MSG_DONE => { if ACTIVE.load(Ordering::SeqCst) == 0 && !flag("Replay", false) { wm::PostMessageW(h, wm::WM_CLOSE, 0, 0); } 0 }
         // PBT_POWERSETTINGCHANGE: подписаны только на экран, 0 — погашен
         wm::WM_POWERBROADCAST if w == 0x8013 && l != 0 => {
             DARK.store((*(l as *const windows_sys::Win32::System::Power::POWERBROADCAST_SETTING)).Data[0] == 0, Ordering::SeqCst);
@@ -335,29 +491,35 @@ unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg: u32
         // дописать файл, если он сохраняется прямо сейчас
         wm::WM_CLOSE | wm::WM_ENDSESSION if msg == wm::WM_CLOSE || w != 0 => {
             wm::DestroyWindow(h);
+            if let Some(s) = SHARED.lock().ok().and_then(|s| s.clone()) { s.rec.lock().unwrap().take(); }
             let t = Instant::now();
-            while SAVING.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            while (SAVING.load(Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) > 0) && t.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
             std::process::exit(0);
         }
         _ => wm::DefWindowProcW(h, msg, w, l),
     }
 }
 
-pub fn run() {
+/// --rec окно: сразу начать запись экрана
+pub fn run(args: &[String]) {
+    let rec = args.iter().position(|a| a == "--rec").and_then(|i| args.get(i + 1)?.parse::<isize>().ok());
+    let began = Instant::now();
     // пишет только один процесс; прежний перед уходом может дописывать файл
     unsafe {
         use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         let m = CreateMutexW(std::ptr::null(), 0, wide(r"Local\MimiOS.Replay").as_ptr());
         if !m.is_null() && WaitForSingleObject(m, 30_000) == windows_sys::Win32::Foundation::WAIT_TIMEOUT { return; }
     }
-    if !flag("Replay", false) { return; }
+    // прежний процесс уходил слишком долго: этой записи человек уже не ждёт
+    let rec = rec.filter(|_| began.elapsed() < Duration::from_secs(10));
+    if !flag("Replay", false) && rec.is_none() { return; }
     // прежняя запись закрывается по просьбе оболочки
     let t = Instant::now();
     while !window().is_null() { if t.elapsed() > Duration::from_secs(4) { return; } std::thread::sleep(Duration::from_millis(50)); }
     let cfg = unsafe {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) { log(&format!("replay: {e}")); shell_cmd("replay:broken:"); return; }
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) { log(&format!("replay: {e}")); shell_cmd(&if rec.is_some() { format!("replay:rec-failed:{NO_CARD}") } else { "replay:broken:".into() }); return; }
         let class = wide(CLASS);
         let mut wc: wm::WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(proc);
@@ -365,20 +527,17 @@ pub fn run() {
         wm::RegisterClassW(&wc);
         let h = wm::CreateWindowExW(wm::WS_EX_TOOLWINDOW, class.as_ptr(), wide("").as_ptr(), wm::WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
         // настройки читаем, когда окно уже есть: всё, что поменяют позже, sync пришлёт через него
-        if !flag("Replay", false) { return; }
+        if !flag("Replay", false) && rec.is_none() { return; }
         let cfg = cfg();
         wm::SetWindowTextW(h, wide(&cfg.sign()).as_ptr());
         windows_sys::Win32::System::Power::RegisterPowerSettingNotification(h, &crate::pet::DISPLAY, 0);
         cfg
     };
     let tmp = PathBuf::from(env("LOCALAPPDATA")).join("MimiOS").join("replay");
-    let s = Arc::new(Shared {
-        clock: Mutex::default(), kind: Mutex::new(None),
-        sound: cfg.sound.then(|| Mutex::new(Pcm::new(&tmp, "sound", cfg.secs))), mic: cfg.mic.then(|| Mutex::new(Pcm::new(&tmp, "mic", cfg.secs))),
-        store: Mutex::new(Store::new(tmp, cfg.secs)), cfg,
-    });
+    let s = Arc::new(Shared::new(cfg, tmp));
     *SHARED.lock().unwrap() = Some(s.clone());
-    for mic in [false, true] { let s = s.clone(); if (if mic { &s.mic } else { &s.sound }).is_some() { std::thread::spawn(move || listen(&s, mic)); } }
+    if let Some(g) = rec { s.toggle(g); }
+    for (mic, on) in [(false, s.cfg.sound), (true, s.cfg.mic)] { let s = s.clone(); if on { std::thread::spawn(move || listen(&s, mic)); } }
     std::thread::spawn(move || video(&s));
     unsafe {
         let mut m: wm::MSG = std::mem::zeroed();
@@ -415,7 +574,6 @@ unsafe fn listen_device(s: &Shared, mic: bool) -> Result<()> {
     c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SEC / 2, 0, &f, None)?;
     let cap: IAudioCaptureClient = c.GetService()?;
     c.Start()?;
-    let ring = if mic { &s.mic } else { &s.sound }.as_ref().unwrap();
     let mut check = Instant::now();
     let mut got: Vec<[i16; 2]> = Vec::new();
     loop {
@@ -440,7 +598,7 @@ unsafe fn listen_device(s: &Shared, mic: bool) -> Result<()> {
             cap.ReleaseBuffer(n)?;
         }
         let (t, on) = { let k = s.clock.lock().unwrap(); (k.now(), k.since.is_some()) };
-        if on && !got.is_empty() { ring.lock().unwrap().push(t * RATE as i64 / SEC, &got); }
+        if on && !got.is_empty() { s.heard(mic, t, &got); }
         if check.elapsed() > Duration::from_secs(2) {
             check = Instant::now();
             if default_id(&en, flow)?.1 != id { let _ = c.Stop(); return Ok(()); }
@@ -449,6 +607,8 @@ unsafe fn listen_device(s: &Shared, mic: bool) -> Result<()> {
 }
 
 // ------------------------------------------------------------------ картинка
+
+const NO_CARD: &str = "Видеокарта не смогла начать запись. Проверь, стоит ли её драйвер.";
 
 fn video(s: &Shared) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
@@ -461,8 +621,11 @@ fn video(s: &Shared) {
         if let Err(e) = r {
             log(&format!("replay: {e}"));
             fails += 1;
+            if let Some(r) = &*s.rec.lock().unwrap() {
+                if fails >= if r.from.is_some() { 5 } else { 2 } { let _ = r.tx.send(Piece::Stop(if r.from.is_some() { "Экран перестал отдавать картинку." } else { NO_CARD })); }
+            }
             // экран входа и запрос прав временно закрывают доступ к экрану, поэтому пробуем и дальше, но реже
-            if fails == 5 { STATE.store(3, Ordering::SeqCst); shell_cmd("replay:broken:"); }
+            if fails == 5 && flag("Replay", false) { STATE.store(3, Ordering::SeqCst); shell_cmd("replay:broken:"); }
         }
         std::thread::sleep(Duration::from_millis(if fails < 5 { 700 } else { 10_000 }));
     }
@@ -500,9 +663,9 @@ unsafe fn texture(d: &ID3D11Device, w: u32, h: u32, f: DXGI_FORMAT, bind: i32, m
     Ok(t.unwrap())
 }
 
-fn pair(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
+pub(crate) fn pair(a: u32, b: u32) -> u64 { (a as u64) << 32 | b as u64 }
 
-unsafe fn video_type(sub: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
+pub(crate) unsafe fn video_type(sub: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
     let t = MFCreateMediaType()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     t.SetGUID(&MF_MT_SUBTYPE, sub)?;
@@ -650,42 +813,35 @@ unsafe fn session(s: &Shared) -> Result<()> {
     let mut pool = Vec::new();
     for _ in 0..16 { let t = texture(&dev, w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0, 0)?; let v = sc.output(&t)?; pool.push((t, v)); }
 
-    let (enc, _mgr) = encoder(&dev, c, w, h)?;
-    let ev: IMFMediaEventGenerator = enc.cast()?;
-    enc.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-    enc.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+    let mut enc = Coder::new(&dev, c, w, h)?;
     // кадры прежнего размера с новыми в один файл не сложить
     s.store.lock().unwrap().segs.clear();
     *s.kind.lock().unwrap() = None;
 
     let step = SEC / c.fps as i64;
-    let (mut needs, mut slot, mut next, mut last_t) = (0i32, 0usize, 0i64, i64::MIN);
+    let (mut slot, mut next, mut last_t) = (0usize, 0i64, i64::MIN);
     let (mut have, mut checked) = (false, Instant::now() - Duration::from_secs(5));
     let mut on = false;
     loop {
         // игра то открывается, то сворачивается: проверяем дважды в секунду
         if checked.elapsed() > Duration::from_millis(500) {
             checked = Instant::now();
-            on = !DARK.load(Ordering::SeqCst) && (!c.games || game_in_front());
+            let lit = !DARK.load(Ordering::SeqCst);
+            let back = lit && flag("Replay", false) && (!c.games || game_in_front());
+            on = back || lit && s.rec.lock().unwrap().is_some();
             let mut ck = s.clock.lock().unwrap();
             let was = ck.since.is_some();
             ck.run(on);
             if on && !was { next = ck.now(); }
-            STATE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+            if s.tap.lock().unwrap().run(back, ck.now()) { s.key.store(true, Ordering::SeqCst); }
+            STATE.store(if back { 1 } else { 2 }, Ordering::SeqCst);
         }
-        // готовое от видеокарты
-        loop {
-            let e = match ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) { Ok(e) => e, Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break, Err(e) => return Err(e) };
-            let ty = MF_EVENT_TYPE(e.GetType()? as i32);
-            if ty == METransformNeedInput { needs += 1; }
-            else if ty == METransformHaveOutput { take(s, &enc)?; }
-            else if ty == MEError { e.GetStatus()?.ok()?; }
-        }
+        enc.pump(s)?;
         if !on { std::thread::sleep(Duration::from_millis(100)); continue; }
         let now = s.clock.lock().unwrap().now();
         if now < next {
             // видеокарта ждёт кадр — будить её незачем; занята прошлым — спрашивать чаще, иначе следующий пропустим
-            let most = if needs > 0 { (step / 20) as u64 } else { 4000 };
+            let most = if enc.needs > 0 { (step / 20) as u64 } else { 4000 };
             std::thread::sleep(Duration::from_micros((((next - now) / 10) as u64).clamp(200, most.max(4000))));
             continue;
         }
@@ -725,7 +881,7 @@ unsafe fn session(s: &Shared) -> Result<()> {
             }
         }
         // видеокарта не успевает — кадр пропускаем, время идёт дальше
-        if !have || needs <= 0 || t <= last_t { continue; }
+        if !have || enc.needs <= 0 || t <= last_t { continue; }
         let (tex, view) = &pool[slot];
         slot = (slot + 1) % pool.len();
         if let Some(t) = &rot { t.run()?; }
@@ -742,6 +898,35 @@ unsafe fn session(s: &Shared) -> Result<()> {
             (None, Some(d)) => sc.run(d, view)?,
             (None, None) => sc.run(&comp_in, view)?,
         }
+        enc.feed(s, tex, t, step)?;
+        last_t = t;
+    }
+}
+
+/// кодировщик за работой: кадры на входе, сжатое достаётся откатам и записи. needs — сколько кадров он готов взять
+struct Coder { enc: IMFTransform, ev: IMFMediaEventGenerator, needs: i32, kind: Option<Kind>, _mgr: IMFDXGIDeviceManager }
+
+impl Coder {
+    unsafe fn new(dev: &ID3D11Device, c: &Cfg, w: u32, h: u32) -> Result<Self> {
+        let (enc, _mgr) = encoder(dev, c, w, h)?;
+        enc.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        enc.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok(Coder { ev: enc.cast()?, enc, needs: 0, kind: None, _mgr })
+    }
+
+    /// разобрать всё, что готово у видеокарты
+    unsafe fn pump(&mut self, s: &Shared) -> Result<()> {
+        loop {
+            let e = match self.ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) { Ok(e) => e, Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()), Err(e) => return Err(e) };
+            let ty = MF_EVENT_TYPE(e.GetType()? as i32);
+            if ty == METransformNeedInput { self.needs += 1; }
+            else if ty == METransformHaveOutput { self.take(s)?; }
+            else if ty == MEError { e.GetStatus()?.ok()?; }
+        }
+    }
+
+    unsafe fn feed(&mut self, s: &Shared, tex: &ID3D11Texture2D, t: i64, step: i64) -> Result<()> {
+        if s.key.swap(false, Ordering::SeqCst) { if let Ok(api) = self.enc.cast::<ICodecAPI>() { let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)); } }
         let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
         let len = buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
         buf.SetCurrentLength(len)?;
@@ -749,34 +934,36 @@ unsafe fn session(s: &Shared) -> Result<()> {
         sm.AddBuffer(&buf)?;
         sm.SetSampleTime(t)?;
         sm.SetSampleDuration(step)?;
-        enc.ProcessInput(0, &sm, 0)?;
-        needs -= 1;
-        last_t = t;
+        self.enc.ProcessInput(0, &sm, 0)?;
+        self.needs -= 1;
+        Ok(())
     }
-}
 
-/// забрать у видеокарты сжатый кадр
-unsafe fn take(s: &Shared, enc: &IMFTransform) -> Result<()> {
-    let mut o = [MFT_OUTPUT_DATA_BUFFER::default()];
-    let mut st = 0u32;
-    let r = enc.ProcessOutput(0, &mut o, &mut st);
-    let sm = std::mem::ManuallyDrop::take(&mut o[0].pSample);
-    drop(std::mem::ManuallyDrop::take(&mut o[0].pEvents));
-    if let Err(e) = r {
-        if e.code() == MF_E_TRANSFORM_STREAM_CHANGE { return enc.SetOutputType(0, &enc.GetOutputAvailableType(0, 0)?, 0); }
-        return Err(e);
+    /// забрать у видеокарты сжатый кадр
+    unsafe fn take(&mut self, s: &Shared) -> Result<()> {
+        let enc = &self.enc;
+        let mut o = [MFT_OUTPUT_DATA_BUFFER::default()];
+        let mut st = 0u32;
+        let r = enc.ProcessOutput(0, &mut o, &mut st);
+        let sm = std::mem::ManuallyDrop::take(&mut o[0].pSample);
+        drop(std::mem::ManuallyDrop::take(&mut o[0].pEvents));
+        if let Err(e) = r {
+            if e.code() == MF_E_TRANSFORM_STREAM_CHANGE { return enc.SetOutputType(0, &enc.GetOutputAvailableType(0, 0)?, 0); }
+            return Err(e);
+        }
+        let Some(sm) = sm else { return Ok(()) };
+        let kind = match &self.kind {
+            Some(k) => k.clone(),
+            None => { let k = Kind(enc.GetOutputCurrentType(0)?); self.kind = Some(k.clone()); *s.kind.lock().unwrap() = Some(k.clone()); k }
+        };
+        let b = sm.ConvertToContiguousBuffer()?;
+        let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+        b.Lock(&mut p, None, Some(&mut n))?;
+        let key = sm.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+        let r = s.packet(std::slice::from_raw_parts(p, n as usize), sm.GetSampleTime()?, key, &kind);
+        b.Unlock()?;
+        r.map_err(windows::core::Error::from)
     }
-    let Some(sm) = sm else { return Ok(()) };
-    let b = sm.ConvertToContiguousBuffer()?;
-    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
-    b.Lock(&mut p, None, Some(&mut n))?;
-    let key = sm.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-    let r = s.store.lock().unwrap().push(std::slice::from_raw_parts(p, n as usize), sm.GetSampleTime()?, key);
-    b.Unlock()?;
-    if let Err(e) = r { return Err(windows::core::Error::from(e)); }
-    let mut k = s.kind.lock().unwrap();
-    if k.is_none() { *k = Some(Kind(enc.GetOutputCurrentType(0)?)); }
-    Ok(())
 }
 
 // ------------------------------------------------------------------ сохранение
@@ -797,21 +984,25 @@ fn game_name(h: isize) -> String {
     clean(&stem)
 }
 
+/// место для нового видео: папка игры, в имени — дата и время
+fn new_file(dir: &Path, game: &str) -> Option<PathBuf> {
+    let dir = dir.join(game);
+    std::fs::create_dir_all(&dir).ok()?;
+    let t = local_time();
+    Some(crate::files::fs::free_name(&dir, &format!("{game} {}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond), ".mp4"))
+}
+
 fn save_now(s: &Shared, game: isize) -> std::result::Result<PathBuf, String> {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let pk = s.store.lock().unwrap().tail();
     let kind = s.kind.lock().unwrap().clone();
     let (Some(kind), true) = (kind, pk.len() > 1) else { return Err("Пока нечего сохранять: запись только началась.".into()) };
-    let name = game_name(game);
-    let dir = s.cfg.dir.join(&name);
-    std::fs::create_dir_all(&dir).map_err(|_| format!("Не получилось открыть папку {}", s.cfg.dir.display()))?;
-    let t = local_time();
-    let path = dir.join(format!("{name} {}-{:02}-{:02} {:02}-{:02}-{:02}.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
+    let path = new_file(&s.cfg.dir, &game_name(game)).ok_or_else(|| format!("Не получилось открыть папку {}", s.cfg.dir.display()))?;
     unsafe { write(s, &pk, &kind.0, &path) }.map_err(|e| { let _ = std::fs::remove_file(&path); log(&format!("replay write: {e}")); "Не получилось записать файл. Проверь, есть ли место на диске.".to_string() })?;
     Ok(path)
 }
 
-unsafe fn sample(data: &[u8], t: i64, d: i64) -> Result<IMFSample> {
+pub(crate) unsafe fn sample(data: &[u8], t: i64, d: i64) -> Result<IMFSample> {
     let b = MFCreateMemoryBuffer(data.len() as u32)?;
     let mut p = std::ptr::null_mut();
     b.Lock(&mut p, None, None)?;
@@ -825,65 +1016,172 @@ unsafe fn sample(data: &[u8], t: i64, d: i64) -> Result<IMFSample> {
     Ok(s)
 }
 
-unsafe fn write(s: &Shared, pk: &[(Arc<Mutex<Seg>>, Pkt)], kind: &IMFMediaType, path: &Path) -> Result<()> {
-    let mut at = None;
-    MFCreateAttributes(&mut at, 1)?;
-    let at = at.unwrap();
-    at.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-    let sw = MFCreateSinkWriterFromURL(PCWSTR(wide(&path.to_string_lossy()).as_ptr()), None, &at)?;
-    // видео уже сжато: в файл идёт как есть
-    let vs = sw.AddStream(kind)?;
-    sw.SetInputMediaType(vs, kind, None)?;
-    let sound = s.sound.is_some() || s.mic.is_some();
-    let mut au = 0;
-    if sound {
-        let ty = |sub: &GUID| -> Result<IMFMediaType> {
-            let t = MFCreateMediaType()?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
-            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
-            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            Ok(t)
-        };
-        let o = ty(&MFAudioFormat_AAC)?;
-        o.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
-        au = sw.AddStream(&o)?;
-        let i = ty(&MFAudioFormat_PCM)?;
-        i.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-        i.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
-        sw.SetInputMediaType(au, &i, None)?;
+/// Готовый mp4: видео уже сжато и ложится как есть, звук сжимается по дороге
+struct Mp4 { sw: IMFSinkWriter, file: IMFByteStream, vs: u32, au: Option<u32>, t0: i64, pos: i64 }
+
+impl Mp4 {
+    /// t0 — время первого кадра; parts — файл из самостоятельных кусков: при сбое пропадёт только последний
+    unsafe fn new(path: &Path, kind: &IMFMediaType, sound: bool, t0: i64, parts: bool) -> Result<Self> {
+        let mut at = None;
+        MFCreateAttributes(&mut at, 2)?;
+        let at = at.unwrap();
+        at.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        at.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, if parts { &MFTranscodeContainerType_FMPEG4 } else { &MFTranscodeContainerType_MPEG4 })?;
+        let file = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, PCWSTR(wide(&path.to_string_lossy()).as_ptr()))?;
+        let sw = MFCreateSinkWriterFromURL(None, &file, &at)?;
+        let vs = sw.AddStream(kind)?;
+        sw.SetInputMediaType(vs, kind, None)?;
+        let au = if sound { let i = audio_type(&MFAudioFormat_PCM, RATE, 2, RATE * 4)?; Some(add_sound(&sw, &i, 24000)?) } else { None };
+        sw.BeginWriting()?;
+        Ok(Mp4 { sw, file, vs, au, t0, pos: 0 })
     }
-    sw.BeginWriting()?;
-    let (t0, step) = (pk[0].1.t, SEC / s.cfg.fps as i64);
-    let end = pk[pk.len() - 1].1.t + step - t0;
-    // звук кусками по 0,1 с, вперемежку с видео
-    let chunk = RATE as i64 / 10;
-    let first = t0 * RATE as i64 / SEC;
-    let mut pos = 0i64;
+
+    /// звук до момента `to`, кусками по 0,1 с
+    unsafe fn sound(&mut self, r: &Rings, to: i64) -> Result<()> {
+        let Some(au) = self.au else { return Ok(()) };
+        let chunk = RATE as i64 / 10;
+        while self.pos * SEC / RATE as i64 <= to - self.t0 {
+            let b = r.mix(self.t0 * RATE as i64 / SEC + self.pos, chunk as usize);
+            self.sw.WriteSample(au, &sample(&b, self.pos * SEC / RATE as i64, SEC / 10)?)?;
+            self.pos += chunk;
+        }
+        Ok(())
+    }
+
+    unsafe fn frame(&self, data: &[u8], t: i64, d: i64, key: bool) -> Result<()> {
+        let sm = sample(data, t - self.t0, d)?;
+        if key { sm.SetUINT32(&MFSampleExtension_CleanPoint, 1)?; }
+        self.sw.WriteSample(self.vs, &sm)
+    }
+}
+
+pub(crate) unsafe fn audio_type(sub: &GUID, rate: u32, ch: u32, bytes: u32) -> Result<IMFMediaType> {
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+    t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+    t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch)?;
+    t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+    if *sub == MFAudioFormat_PCM { t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, ch * 2)?; }
+    Ok(t)
+}
+
+/// дорожка AAC для несжатого звука input; bytes — байт в секунду
+pub(crate) unsafe fn add_sound(sw: &IMFSinkWriter, input: &IMFMediaType, bytes: u32) -> Result<u32> {
+    let i = sw.AddStream(&audio_type(&MFAudioFormat_AAC, input.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?, input.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?, bytes)?)?;
+    sw.SetInputMediaType(i, input, None)?;
+    Ok(i)
+}
+
+unsafe fn write(s: &Shared, pk: &[(Arc<Mutex<Seg>>, Pkt)], kind: &IMFMediaType, path: &Path) -> Result<()> {
+    let mut m = Mp4::new(path, kind, s.snd.any(), pk[0].1.t, false)?;
     let mut buf = Vec::new();
     for (i, (seg, p)) in pk.iter().enumerate() {
-        while sound && pos * SEC / RATE as i64 <= p.t - t0 {
-            let t = pos * SEC / RATE as i64;
-            if t >= end { break; }
-            let mut mix = vec![[0i32; 2]; chunk as usize];
-            let mut one = vec![[0i16; 2]; chunk as usize];
-            for r in [&s.sound, &s.mic].into_iter().flatten() {
-                r.lock().unwrap().read(first + pos, &mut one);
-                for (m, v) in mix.iter_mut().zip(&one) { m[0] += v[0] as i32; m[1] += v[1] as i32; }
-            }
-            let b: Vec<u8> = mix.iter().flatten().flat_map(|v| (*v).clamp(-32768, 32767).to_le_bytes()[..2].to_vec()).collect();
-            sw.WriteSample(au, &sample(&b, t, chunk * SEC / RATE as i64)?)?;
-            pos += chunk;
-        }
+        // звук вперемежку с видео
+        m.sound(&s.snd, p.t)?;
         buf.resize(p.len as usize, 0);
         { let g = seg.lock().unwrap(); let mut n = 0; while n < buf.len() { let k = g.file.seek_read(&mut buf[n..], p.off + n as u64).map_err(windows::core::Error::from)?; if k == 0 { return Err(MF_E_INVALID_STREAM_DATA.into()); } n += k; } }
-        let d = pk.get(i + 1).map_or(step, |n| n.1.t - p.t);
-        let sm = sample(&buf, p.t - t0, d)?;
-        if p.key { sm.SetUINT32(&MFSampleExtension_CleanPoint, 1)?; }
-        sw.WriteSample(vs, &sm)?;
+        m.frame(&buf, p.t, pk.get(i + 1).map_or(SEC / s.cfg.fps as i64, |n| n.1.t - p.t), p.key)?;
     }
-    sw.Finalize()
+    m.sw.Finalize()
+}
+
+// ------------------------------------------------------------------ запись экрана по кнопке
+
+fn free(dir: &Path) -> u64 {
+    let mut n = 0u64;
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(&dir.to_string_lossy()).as_ptr(), &mut n, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 { return u64::MAX; }
+    n
+}
+
+/// Писать кадры в файл, пока их присылают. Возвращает последний файл и причину, если запись остановилась сама
+fn film(c: &Cfg, snd: &Rings, rx: &Receiver<Piece>, game: &str, begun: impl Fn()) -> (Option<PathBuf>, Option<&'static str>) {
+    const DISK: &str = "На диске почти не осталось места.";
+    const FAIL: &str = "Не получилось записать файл. Проверь, есть ли место на диске.";
+    let step = SEC / c.fps as i64;
+    let born = Instant::now();
+    let mut looked = born;
+    let mut out: Option<(Mp4, Kind)> = None;
+    // длительность кадра известна, только когда пришёл следующий
+    let mut held: Option<Frame> = None;
+    let mut last = None;
+    let end = |m: Mp4, held: &mut Option<Frame>| -> Result<()> { unsafe {
+        if let Some(h) = held.take() { m.frame(&h.data, h.t, step, h.key)?; let mut m = m; m.sound(snd, h.t)?; return m.sw.Finalize(); }
+        m.sw.Finalize()
+    } };
+    let mut go = || -> std::result::Result<(), &'static str> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Piece::Stop(why)) => return Err(why),
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => if last.is_none() && born.elapsed() > Duration::from_secs(15) { return Err("Экран не отдаёт картинку. Попробуй ещё раз."); },
+                Ok(Piece::Frame(f)) => {
+                    // экран сменил размер: кадры разного размера в один файл не сложить
+                    if out.as_ref().is_none_or(|o| o.1 .0 != f.kind.0) {
+                        if let Some((m, _)) = out.take() { let _ = end(m, &mut held); }
+                        if !f.key { continue; }
+                        let p = new_file(&c.dir, game).ok_or("Не получилось открыть папку для видео.")?;
+                        if free(&c.dir) < LEAST { return Err(DISK); }
+                        let m = unsafe { Mp4::new(&p, &f.kind.0, snd.any(), f.t, true) }.map_err(|e| { let _ = std::fs::remove_file(&p); log(&format!("rec: {e}")); FAIL })?;
+                        out = Some((m, f.kind.clone()));
+                        if last.replace(p).is_none() { begun(); }
+                    }
+                    let (Some((m, _)), Some(h)) = (out.as_mut(), held.replace(f)) else { continue };
+                    let next = held.as_ref().map_or(step, |f| f.t - h.t);
+                    // звук приходит чуть позже картинки: пишем его с отставанием
+                    unsafe { m.sound(snd, h.t - SEC / 2).and_then(|_| m.frame(&h.data, h.t, next, h.key)) }.map_err(|e| { log(&format!("rec: {e}")); FAIL })?;
+                }
+            }
+            if looked.elapsed() > Duration::from_secs(3) {
+                looked = Instant::now();
+                // выключение питания не должно унести больше последних секунд
+                if let Some((m, _)) = &out { let _ = unsafe { m.file.Flush() }; }
+                if free(&c.dir) < LEAST { return Err(DISK); }
+            }
+        }
+    };
+    let why = go().err();
+    if let Some((m, _)) = out.take() { if let Err(e) = end(m, &mut held) { log(&format!("rec end: {e}")); } }
+    (last, why)
+}
+
+/// Питание пропало посреди записи: кадры целы, но длительность вписывается в начало файла только при остановке.
+/// Без неё нет ни перемотки, ни обрезки; считаем её по кускам файла и вписываем сами
+pub fn mend(p: &Path) -> Option<()> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(p).ok()?;
+    let size = f.metadata().ok()?.len();
+    let word = |b: &[u8], i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let find = |b: &[u8], w: &[u8; 4]| b.windows(4).position(|x| x == w);
+    let (mut at, mut whole, mut spot) = (0u64, 0u64, None);
+    let mut head = [0u8; 8];
+    while at + 8 <= size {
+        f.seek_read(&mut head, at).ok()?;
+        let n = word(&head, 0)? as u64;
+        // последний кусок не дописан
+        if n < 8 || at + n > size { break; }
+        if matches!(&head[4..], b"moov" | b"moof") {
+            let mut b = vec![0u8; n.min(4 << 20) as usize];
+            f.seek_read(&mut b, at).ok()?;
+            if &head[4..] == b"moov" {
+                let m = find(&b, b"mvhd")?;
+                // 64-битная длительность, пока пустая: иначе файл целый или не наш
+                if b.get(m + 4)? != &1 || b.get(m + 28..m + 36)? != [0; 8] { return None; }
+                spot = Some(at + m as u64 + 28);
+            } else if word(&b, find(&b, b"tfhd")? + 8)? == 1 {
+                let t = find(&b, b"trun")?;
+                let (fl, count) = (word(&b, t + 4)?, word(&b, t + 8)?);
+                if fl & 0x100 == 0 { return None; }
+                let first = t + 12 + 4 * ((fl & 1) + (fl >> 2 & 1)) as usize;
+                let step = 4 * (fl & 0xF00).count_ones() as usize;
+                for i in 0..count as usize { whole += word(&b, first + i * step)? as u64; }
+            }
+        }
+        at += n;
+    }
+    // время в шапке и у кадров видео писатель считает одинаково
+    if whole > 0 { f.seek_write(&whole.to_be_bytes(), spot?).ok()?; }
+    Some(())
 }
 
 #[cfg(test)]
@@ -952,6 +1250,131 @@ mod tests {
         assert_eq!(fit(&format!("{c:?} 1.6.0 1"), &c), Fit::OldBuild);
         assert_eq!(fit(&Cfg { secs: 30, ..c.clone() }.sign(), &c), Fit::Other);
         assert_eq!(fit("", &c), Fit::Other);
+    }
+
+    /// время откатов стоит, пока идёт одна запись экрана
+    #[test]
+    fn replays_skip_what_is_not_theirs() {
+        let mut p = Tap::default();
+        assert_eq!(p.map(0), None);
+        // первые две секунды шла только запись
+        assert!(p.run(true, 2 * SEC) && !p.run(true, 3 * SEC));
+        assert_eq!((p.map(SEC), p.map(2 * SEC), p.map(5 * SEC)), (None, Some(0), Some(3 * SEC)));
+        p.key = true;
+        p.run(false, 5 * SEC);
+        assert_eq!(p.map(6 * SEC), None);
+        assert!(p.run(true, 9 * SEC));
+        assert_eq!(p.map(9 * SEC), Some(3 * SEC));
+        // экран погас, время стояло у всех: перерыва нет, и опорный кадр ждать незачем
+        p.key = true;
+        p.run(false, 10 * SEC);
+        assert!(!p.run(true, 10 * SEC) && p.map(11 * SEC) == Some(5 * SEC));
+    }
+
+    /// запись остановилась, не дождавшись кадров: файла нет, а причина есть
+    #[test]
+    fn nothing_to_record() {
+        let c = Cfg { secs: 5, height: 0, fps: 60, mbps: 10, hevc: false, dir: std::env::temp_dir().join("mimi_rec_none"), sound: true, mic: false, games: false };
+        let snd = Rings::new(&c, |_| Pcm::short(3));
+        let (tx, rx) = channel();
+        tx.send(Piece::Stop(NO_CARD)).unwrap();
+        assert_eq!(film(&c, &snd, &rx, "x", || panic!()), (None, Some(NO_CARD)));
+        drop(tx);
+        assert_eq!(film(&c, &snd, &rx, "x", || panic!()), (None, None));
+        assert!(!c.dir.exists());
+    }
+
+    /// Нужна видеокарта с кодировщиком. Кадры нарисованы здесь же, экран не снимается: один кодировщик, а откаты и запись — каждый своё.
+    /// MIMI_OUT=папка cargo test --release one_encoder_two_files -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn one_encoder_two_files() {
+        let dir = PathBuf::from(std::env::var("MIMI_OUT").expect("MIMI_OUT")).join("rec");
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Cfg { secs: 60, height: 0, fps: 60, mbps: 20, hevc: false, dir: dir.clone(), sound: true, mic: true, games: true };
+        let s = Arc::new(Shared::new(c, dir.join("tmp")));
+        let step = SEC / 60;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            let _ = dev.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
+            // кадры from..to секунд размером w×h: белая полоса едет слева направо, звук — пила
+            let shoot = |enc: &mut Coder, w: u32, h: u32, from: i64, to: i64, still: bool| {
+                let a = texture(&dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0, 0).unwrap();
+                let sc = Scaler::new(&dev, &ctx, (w, h), (w, h), 60).unwrap();
+                let ain = sc.input(&a).unwrap();
+                let pool: Vec<_> = (0..16).map(|_| { let t = texture(&dev, w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0, 0).unwrap(); let v = sc.output(&t).unwrap(); (t, v) }).collect();
+                for n in from * 60..to * 60 {
+                    let x = if still { 0 } else { (n * 8) as u32 % w };
+                    let px: Vec<u32> = (0..w * h).map(|i| if (i % w).abs_diff(x) < 40 { 0xFFFF_FFFF } else { 0xFF20_4060 }).collect();
+                    ctx.UpdateSubresource(&a, 0, None, px.as_ptr() as _, w * 4, 0);
+                    let (t, v) = &pool[n as usize % 16];
+                    sc.run(&ain, v).unwrap();
+                    let wait = Instant::now();
+                    while enc.needs <= 0 { enc.pump(&s).unwrap(); assert!(wait.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_micros(300)); }
+                    enc.feed(&s, t, n * step, step).unwrap();
+                    for mic in [false, true] { s.heard(mic, (n + 1) * step, &(0..800).map(|k| [(k * 10) as i16; 2]).collect::<Vec<_>>()); }
+                }
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_millis(200) { enc.pump(&s).unwrap(); std::thread::sleep(Duration::from_millis(5)); }
+            };
+            let begin = || {
+                let (tx, rx) = channel();
+                let snd = Arc::new(Rings::new(&s.cfg, |_| Pcm::short(3)));
+                *s.rec.lock().unwrap() = Some(Rec { tx, snd: snd.clone(), from: None });
+                s.key.store(true, Ordering::SeqCst);
+                let s = s.clone();
+                std::thread::spawn(move || { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); film(&s.cfg, &snd, &rx, "Проба", || ()) })
+            };
+            let mut enc = Coder::new(&dev, &s.cfg, 1280, 720).unwrap();
+            s.tap.lock().unwrap().run(true, 0);
+            shoot(&mut enc, 1280, 720, 0, 2, false);
+            // запись началась посреди откатов
+            let one = begin();
+            shoot(&mut enc, 1280, 720, 2, 4, false);
+            // игру свернули: откатам ничего не достаётся, запись идёт дальше
+            s.tap.lock().unwrap().run(false, 4 * SEC);
+            shoot(&mut enc, 1280, 720, 4, 7, true);
+            if s.tap.lock().unwrap().run(true, 7 * SEC) { s.key.store(true, Ordering::SeqCst); }
+            std::thread::sleep(Duration::from_millis(3200));
+            shoot(&mut enc, 1280, 720, 7, 10, false);
+            std::thread::sleep(Duration::from_millis(500));
+            // сбой посреди записи: то, что уже на диске, открывается
+            let live = std::fs::read_dir(dir.join("Проба")).unwrap().flatten().next().unwrap().path();
+            let torn = dir.join("torn.mp4");
+            std::fs::copy(&live, &torn).unwrap();
+            assert!(crate::clipcut::info(&torn).is_none() && mend(&torn).is_some());
+            println!("оборванный: {} байт, {:?}", std::fs::metadata(&torn).unwrap().len(), crate::clipcut::info(&torn));
+            s.rec.lock().unwrap().take();
+            let (file, why) = one.join().unwrap();
+            let file = file.unwrap();
+            println!("запись: {} байт, {:?}", std::fs::metadata(&file).unwrap().len(), crate::clipcut::info(&file));
+            shoot(&mut enc, 1280, 720, 10, 11, false);
+            let (pk, kind) = (s.store.lock().unwrap().tail(), s.kind.lock().unwrap().clone().unwrap());
+            let back = dir.join("back.mp4");
+            write(&s, &pk, &kind.0, &back).unwrap();
+            println!("откат: {:?}", crate::clipcut::info(&back));
+            // экран сменил размер посреди записи: два файла
+            std::thread::sleep(Duration::from_millis(1100));
+            let two = begin();
+            shoot(&mut enc, 1280, 720, 11, 12, false);
+            drop(enc);
+            let mut enc = Coder::new(&dev, &s.cfg, 960, 540).unwrap();
+            shoot(&mut enc, 960, 540, 12, 13, false);
+            s.rec.lock().unwrap().take();
+            let (last, _) = two.join().unwrap();
+            let len = |p: &Path| crate::clipcut::info(p).unwrap().dur;
+            assert!(why.is_none());
+            assert!((len(&file) - 8.0).abs() < 0.3 && (len(&back) - 8.0).abs() < 0.3, "{} {}", len(&file), len(&back));
+            assert!(len(&torn) > 3.0 && mend(&torn).is_none() && mend(&back).is_none(), "{}", len(&torn));
+            assert_eq!(std::fs::read_dir(dir.join("Проба")).unwrap().count(), 3);
+            assert_eq!(crate::clipcut::info(&last.unwrap()).map(|i| (i.w, i.h)), Some((960, 540)));
+        }
+        drop(s);
+        if std::env::var("MIMI_KEEP").is_err() { let _ = std::fs::remove_dir_all(&dir); }
     }
 
     #[test]
