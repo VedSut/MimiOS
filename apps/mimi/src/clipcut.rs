@@ -296,7 +296,11 @@ impl Reel {
         }
         if let Some(p) = &self.p { self.len = p.duration(); }
         match wp {
-            video::READY => self.wait = Some(Instant::now()),
+            video::READY => {
+                self.wait = Some(Instant::now());
+                // на паузе плеер сам первый кадр не отдаёт, а перемотку в ноль пропускает
+                if !self.start && self.want.is_none() { self.seek(0.01); }
+            }
             video::FAILED => self.bad = true,
             video::SEEKED => { self.busy = None; self.wait = Some(Instant::now()); }
             _ => {}
