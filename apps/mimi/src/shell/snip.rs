@@ -8,6 +8,7 @@ use crate::host::{self, Cursor, Spec, Ui, View};
 use crate::util::*;
 use crate::widgets::*;
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -193,6 +194,14 @@ pub fn full_now() {
     finish(r);
 }
 
+fn shots_dir() -> PathBuf { crate::util::user_dirs().pictures.join("Снимки экрана") }
+fn shot_name(st: &SYSTEMTIME) -> String { format!("Снимок {:04}-{:02}-{:02} {:02}{:02}{:02}.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond) }
+
+/// этот файл сделала сама MimiOS: его можно менять, не боясь испортить чужое
+pub fn is_shot(p: &Path) -> bool { p.parent().is_some_and(|d| d == shots_dir()) && p.file_name().is_some_and(|n| shot_like(&n.to_string_lossy())) }
+/// имя ровно как у `shot_name`: в той же папке лежат и снимки самой Windows
+fn shot_like(n: &str) -> bool { n.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).eq("Снимок 0000-00-00 000000.png".chars()) }
+
 /// вырезать, сохранить, скопировать, сообщить
 fn finish(r: RECT) {
     let Some((crop, path)) = with_s(|s| {
@@ -203,11 +212,9 @@ fn finish(r: RECT) {
         if x1 <= x0 + 2 || y1 <= y0 + 2 { return None; }
         let mut c = Pixmap::new(x1 - x0, y1 - y0)?;
         c.draw_pixmap(-(x0 as i32), -(y0 as i32), b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        let dir = crate::util::user_dirs().pictures.join("Снимки экрана");
+        let dir = shots_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let st = local_time();
-        let name = format!("Снимок {:04}-{:02}-{:02} {:02}{:02}{:02}.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        Some((c, dir.join(name)))
+        Some((c, dir.join(shot_name(&local_time()))))
     }).flatten() else { close(); return };
     close();
     let saved = crop.save_png(&path).is_ok();
@@ -218,12 +225,12 @@ fn finish(r: RECT) {
     }
     let p = path.to_string_lossy().to_string();
     crate::sounds::play_any("snip");
-    super::notify::here("Снимок готов", if copied { "Скопирован в буфер и сохранён в «Снимки экрана». Нажмите, чтобы дорисовать в Paint." } else { "Сохранён в «Снимки экрана», но буфер был занят. Нажмите, чтобы открыть в Paint." }, &format!("paint:{p}"), Some(&p));
+    super::notify::here("Снимок готов", if copied { "Скопирован и сохранён. Нажмите, чтобы дорисовать." } else { "Сохранён, но буфер был занят. Нажмите, чтобы дорисовать." }, &format!("draw:{p}"), Some(&p));
     crate::pet::remark(["Щёлк! Красиво получилось.", "Сохранила снимок!", "Щёлк!"][rand_u32() as usize % 3], false);
 }
 
 /// в буфер: DIB (32 бита, снизу вверх) и PNG — для программ, которые понимают прозрачность
-fn copy_image(pm: &Pixmap) -> bool {
+pub fn copy_image(pm: &Pixmap) -> bool {
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     let mut dib = Vec::with_capacity(40 + w * h * 4);
     let hdr: [i32; 10] = [40, w as i32, h as i32, 0, 0, 0, 0, 0, 0, 0];
@@ -397,6 +404,14 @@ impl View for Snip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_files() {
+        let st = SYSTEMTIME { wYear: 2026, wMonth: 12, wDayOfWeek: 0, wDay: 7, wHour: 9, wMinute: 5, wSecond: 1, wMilliseconds: 0 };
+        assert!(shot_like(&shot_name(&st)) && is_shot(&shots_dir().join(shot_name(&st))));
+        for n in ["Снимок экрана (1).png", "Снимок 2026-12-07 090501.jpg", "Снимок 2026-12-07 090501 (2).png", "фото.png"] { assert!(!shot_like(n), "{n}"); }
+        assert!(!is_shot(&PathBuf::from(r"D:\Чужое").join(shot_name(&st))));
+    }
 
     /// частями получается та же картинка, что и целиком
     #[test]
