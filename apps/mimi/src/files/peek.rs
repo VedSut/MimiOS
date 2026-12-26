@@ -312,6 +312,12 @@ fn ansi(b: &[u8]) -> String {
     String::from_utf16_lossy(&w[..n.max(0) as usize])
 }
 
+/// COM на всё время работы. CoInitializeEx здесь не годится: поток закончится и закроет COM, а windows-rs помнит адреса своих фабрик
+fn com() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
+}
+
 /// Картинка с диска не больше max точек по длинной стороне, повёрнутая как снимали; второе — настоящий размер
 fn picture(path: &Path, max: u32) -> Option<(Img, (u32, u32))> {
     use windows::core::{w, Interface, PCWSTR, PROPVARIANT};
@@ -319,7 +325,7 @@ fn picture(path: &Path, max: u32) -> Option<(Img, (u32, u32))> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        com();
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let name = wide(&path.to_string_lossy());
         let d = f.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
@@ -356,7 +362,7 @@ fn picture(path: &Path, max: u32) -> Option<(Img, (u32, u32))> {
 
 fn pdf(path: &Path) -> windows::core::Result<windows::Data::Pdf::PdfDocument> {
     use windows::Storage::StorageFile;
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    com();
     let f = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(path.to_string_lossy().as_ref()))?.get()?;
     windows::Data::Pdf::PdfDocument::LoadFromFileAsync(&f)?.get()
 }
@@ -434,8 +440,11 @@ mod tests {
         for a in at { b += &format!("{a:010} 00000 n \n"); }
         b += &format!("trailer<</Size 4/Root 1 0 R>>\nstartxref\n{x}\n%%EOF");
         std::fs::write(&p, b).unwrap();
-        let path = p.clone();
-        let (n, w, h) = std::thread::spawn(move || { let d = pdf(&path).unwrap(); let i = pdf_page(&d, 1).unwrap(); (d.PageCount().unwrap(), i.w(), i.h()) }).join().unwrap();
+        let look = || { let path = p.clone(); std::thread::spawn(move || { let d = pdf(&path).unwrap(); let i = pdf_page(&d, 1).unwrap(); (d.PageCount().unwrap(), i.w(), i.h()) }).join().unwrap() };
+        // каждый файл открывает свой поток
+        look();
+        look();
+        let (n, w, h) = look();
         let _ = std::fs::remove_file(&p);
         assert_eq!(n, 2);
         assert!((w as f32 / h as f32 - 2.0).abs() < 0.02, "{w}×{h}");
