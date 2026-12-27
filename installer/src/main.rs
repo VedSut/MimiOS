@@ -420,3 +420,24 @@ pub fn pick_inf_folder() -> Option<PathBuf> {
     let p = PathBuf::from(String::from_utf16_lossy(&file[..end]));
     p.parent().map(|d| d.to_path_buf())
 }
+
+#[cfg(test)]
+mod tests {
+    /// в WinPE нет wlanapi.dll: если она нужна для запуска, установщик там не откроется и компьютер уйдёт в перезагрузку
+    #[test]
+    fn starts_without_wifi_library() {
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
+        let pe = at(60);
+        let sections = pe + 24 + (at(pe + 20) & 0xFFFF);
+        let file = |rva: usize| (0..at(pe + 6) & 0xFFFF).map(|i| sections + i * 40).find(|&s| (at(s + 12)..at(s + 12) + at(s + 16)).contains(&rva)).map(|s| rva - at(s + 12) + at(s + 20)).unwrap();
+        let mut row = file(at(pe + 24 + 112 + 8));
+        let mut dlls = Vec::new();
+        while at(row + 12) != 0 {
+            let name = file(at(row + 12));
+            dlls.push(String::from_utf8_lossy(&exe[name..]).split('\0').next().unwrap().to_lowercase());
+            row += 20;
+        }
+        assert!(dlls.contains(&"kernel32.dll".into()) && !dlls.contains(&"wlanapi.dll".into()), "{dlls:?}");
+    }
+}

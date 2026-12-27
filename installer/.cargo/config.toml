@@ -1,3 +1,4 @@
-# WinPE не содержит VC++ runtime: линкуем CRT статически
+# WinPE не содержит VC++ runtime: линкуем CRT статически.
+# wlanapi.dll в WinPE тоже нет: грузится при первом вызове, а Wi-Fi нужен только при первом входе
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DELAYLOAD:wlanapi.dll", "-C", "link-arg=delayimp.lib"]
