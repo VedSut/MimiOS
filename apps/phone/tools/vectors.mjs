@@ -46,4 +46,7 @@ const data = Buffer.concat([Buffer.from('mimi allow 1'), rep(5, 32), sha('allow\
 const pk = createPrivateKey({ key: jwk, format: 'jwk' })
 const sig = sign('sha256', data, { key: pk, dsaEncoding: 'ieee-p1363' }), der = sign('sha256', data, pk)
 if (!verify('sha256', data, { key: createPublicKey(pk), dsaEncoding: 'ieee-p1363' }, sig)) throw new Error('подпись')
+// команда с телефона: тем же ключом, но другими словами в начале
+const cmd = 'ipconfig /all & echo Привет', cd = Buffer.concat([Buffer.from('mimi cmd 1'), rep(5, 32), sha(cmd)])
+out('cmd_text', cmd); out('cmd_data', cd); out('cmd_sign', sign('sha256', cd, { key: pk, dsaEncoding: 'ieee-p1363' }))
 out('sign_open', pub); out('sign_data', data); out('sign', sig); out('sign_der', der)

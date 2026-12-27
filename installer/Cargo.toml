@@ -1,6 +1,6 @@
 [package]
 name = "mimisetup"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 
 [[bin]]
@@ -14,10 +14,16 @@ ab_glyph = "0.2"
 [dependencies.windows-sys]
 version = "0.59"
 features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_Display",
+  "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",

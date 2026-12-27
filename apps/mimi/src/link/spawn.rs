@@ -94,6 +94,16 @@ fn token() -> Option<H> {
     }
 }
 
+/// обычный уровень целостности вместо высокого
+fn lower(t: &H) -> bool {
+    unsafe {
+        let (mut sid, mut n) = ([0u64; 9], 72u32);
+        if CreateWellKnownSid(WinMediumLabelSid, std::ptr::null_mut(), sid.as_mut_ptr() as _, &mut n) == 0 { return false; }
+        let l = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as _, Attributes: 0x20 } }; // SE_GROUP_INTEGRITY
+        SetTokenInformation(t.0, TokenIntegrityLevel, &l as *const _ as _, std::mem::size_of_val(&l) as u32 + n) != 0
+    }
+}
+
 /// у процесса ровно один ребёнок — ноль: сам себе он программ не запустит; упадёт оболочка — закроется и он
 fn job() -> Option<H> {
     unsafe {
@@ -110,10 +120,44 @@ fn job() -> Option<H> {
 fn pipe() -> Option<(H, H)> { let (mut r, mut w) = (std::ptr::null_mut(), std::ptr::null_mut()); (unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 1 << 16) } != 0).then(|| (H(r), H(w))) }
 fn file(mut h: H) -> File { let f = unsafe { File::from_raw_handle(h.0 as _) }; h.0 = std::ptr::null_mut(); f }
 
+fn why(s: &str) -> String { format!("{s}, ошибка {}", unsafe { GetLastError() }) }
+
 pub fn start(exe: &std::path::Path) -> Result<Child, String> {
-    let why = |s: &str| format!("{s}, ошибка {}", unsafe { GetLastError() });
     let t = token().ok_or_else(|| why("права"))?;
     let j = job().ok_or_else(|| why("задание"))?;
+    let name = exe.to_string_lossy();
+    launch(t, j, &name, &format!("\"{name}\" --phone-link"), &windir().join("System32").to_string_lossy())
+}
+
+/// команда с телефона: процесс, его вывод и чем его остановить
+pub struct Run { pub from: File, pub kill: Kill }
+/// процесс и всё, что он запустил
+#[derive(Clone)]
+pub struct Kill(std::sync::Arc<(H, H)>);
+impl Kill {
+    pub fn now(&self) { unsafe { TerminateJobObject(self.0 .1 .0, 1); } }
+    /// код выхода; None — за столько миллисекунд процесс не закончился
+    pub fn code(&self, ms: u32) -> Option<i32> {
+        let mut c = 0;
+        unsafe { (WaitForSingleObject(self.0 .0 .0, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(self.0 .0 .0, &mut c) != 0).then_some(c as i32) }
+    }
+}
+
+/// выполнить команду cmd с обычными правами человека. Ввода у неё нет, ошибки идут вместе с выводом
+pub fn command(text: &str) -> Result<(Run, Kill), String> {
+    let t = token().filter(lower).ok_or_else(|| why("права"))?;
+    // без «закрыть вместе с заданием»: программа с окном, запущенная командой, живёт и после неё
+    let j = H(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+    if j.0.is_null() { return Err(why("задание")); }
+    let exe = windir().join(r"System32\cmd.exe").to_string_lossy().to_string();
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| windir().to_string_lossy().to_string());
+    let Child { from, proc, _job, .. } = launch(t, j, &exe, &format!("\"{exe}\" /d /s /c \"chcp 65001>nul&{text}\""), &home)?;
+    let kill = Kill(std::sync::Arc::new((proc, _job)));
+    Ok((Run { from, kill: kill.clone() }, kill))
+}
+
+/// запустить с этими правами в этом задании; ввод и вывод — через каналы
+fn launch(t: H, j: H, name: &str, line: &str, dir: &str) -> Result<Child, String> {
     let ((r_in, w_in), (r_out, w_out)) = (pipe().ok_or_else(|| why("канал"))?, pipe().ok_or_else(|| why("канал"))?);
     unsafe {
         let mut size = 0usize;
@@ -132,11 +176,11 @@ pub fn start(exe: &std::path::Path) -> Result<Child, String> {
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = r_in.0;
             si.StartupInfo.hStdOutput = w_out.0;
+            si.StartupInfo.hStdError = w_out.0;
             si.lpAttributeList = list;
-            let name = exe.to_string_lossy();
-            let mut cmd = wide(&format!("\"{name}\" --phone-link"));
+            let mut cmd = wide(line);
             let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
-            ok = CreateProcessAsUserW(t.0, wide(&name).as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, flags, std::ptr::null(), wide(&windir().join("System32").to_string_lossy()).as_ptr(), &si.StartupInfo, &mut pi) != 0;
+            ok = CreateProcessAsUserW(t.0, wide(name).as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, flags, std::ptr::null(), wide(dir).as_ptr(), &si.StartupInfo, &mut pi) != 0;
         }
         let e = why("запуск");
         DeleteProcThreadAttributeList(list);

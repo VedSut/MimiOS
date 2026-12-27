@@ -26,6 +26,10 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// команды с телефона
+#[path = "phone_cmd.rs"]
+mod cmd;
+
 const MSG: u32 = WM_APP + 0x48;
 const FROM: &str = "Файл с телефона";
 const SITE: &str = "https://github.com/VedSut/MimiOS/releases/latest";
@@ -203,7 +207,7 @@ pub fn give(path: &str) {
 /// уведомление Mimi (поток оболочки)
 pub fn note(title: &str, body: &str) {
     // о файлах, которые телефон прислал сам, он и так знает
-    if !sh(|s| s.on) || !store::wants("Notes") || title.starts_with(FROM) { return; }
+    if !sh(|s| s.on) || !store::wants("Notes") || title.starts_with(FROM) || title.starts_with(cmd::FROM) { return; }
     let cut = |t: &str, n: usize| t.chars().take(n).collect::<String>();
     let t = local_time();
     sh(|s| {
@@ -260,7 +264,7 @@ struct App { exe: String, wins: Vec<isize>, stop: Vec<rules::Id> }
 /// вопрос Guard, каким его видит телефон. ask — случайное число: ответ на старый вопрос к новому не подойдёт
 struct Quest { ask: crypt::Key, face: String, acts: Vec<(&'static str, &'static str, bool)> }
 
-struct Desk { watch: HashMap<String, Instant>, meter: stats::Meter, disk: Option<Idle>, sampler: procs::Sampler, sampled: Option<Instant>, apps: HashMap<u64, App>, quests: HashMap<u64, Quest>, icons: HashMap<String, String> }
+struct Desk { watch: HashMap<String, Instant>, meter: stats::Meter, disk: Option<Idle>, sampler: procs::Sampler, sampled: Option<Instant>, apps: HashMap<u64, App>, quests: HashMap<u64, Quest>, icons: HashMap<String, String>, /** числа, которыми телефоны подпишут команды */ cmds: HashMap<String, (crypt::Key, Instant)> }
 
 fn yes() -> J { obj! { "ok" => true } }
 fn no(e: &str) -> J { obj! { "err" => e } }
@@ -283,7 +287,7 @@ fn face(c: &Case) -> (String, String, String) {
 fn signed_data(ask: &crypt::Key, v: &str, face: &str) -> Option<Vec<u8>> { Some([&b"mimi allow 1"[..], ask, &crypt::sha256(&[v.as_bytes(), b"\n", face.as_bytes()])?].concat()) }
 
 impl Desk {
-    fn new() -> Desk { Desk { watch: HashMap::new(), meter: stats::Meter::new(), disk: None, sampler: procs::Sampler::new(), sampled: None, apps: HashMap::new(), quests: HashMap::new(), icons: HashMap::new() } }
+    fn new() -> Desk { Desk { watch: HashMap::new(), meter: stats::Meter::new(), disk: None, sampler: procs::Sampler::new(), sampled: None, apps: HashMap::new(), quests: HashMap::new(), icons: HashMap::new(), cmds: HashMap::new() } }
 
     fn answer(&mut self, from: &str, a: &J) -> Option<J> {
         Some(match a.str("op") {
@@ -309,6 +313,9 @@ impl Desk {
             "stop" => self.stop(a),
             "guard" => return self.decide(from, a),
             "mode" => mode(a),
+            "cmd_ask" => self.cmd_ask(from),
+            "cmd" => self.cmd(from, a),
+            "cmd_stop" => self.cmd_stop(from, a),
             _ => no("Не понимаю"),
         })
     }
@@ -325,7 +332,7 @@ impl Desk {
         obj! {
             "ev" => "state", "vol" => vol, "mute" => mute, "media" => m, "cpu" => pct(n.cpu), "gpu" => n.gpu.load.and_then(pct), "temp" => n.gpu.temp, "mem" => n.mem.0, "memAll" => n.mem.1,
             "disk" => self.disk.get_or_insert_with(Idle::new).busy().and_then(pct), "free" => free, "total" => total, "fps" => n.fps.filter(|_| playing).map(|f| f.fps.round()),
-            "playing" => playing, "game" => game, "batt" => power::battery().map(|b| b.0 as u32), "charge" => power::battery().map(|b| b.1), "modes" => modes()
+            "playing" => playing, "game" => game, "batt" => power::battery().map(|b| b.0 as u32), "charge" => power::battery().map(|b| b.1), "modes" => modes(), "cmd" => store::cmd()
         }
     }
 
@@ -542,7 +549,7 @@ const ROW: f32 = 64.0;
 
 /// view — то, что рисуется: снимок общего состояния
 #[derive(Default)]
-struct Win { on: bool, walled: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(u64, String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, far: bool, no_admin: bool }
+struct Win { on: bool, walled: bool, ready: bool, fail: Option<String>, phones: Vec<(String, String, String, bool)>, code: Option<(Vec<bool>, Instant)>, pair: Option<(u64, String, String, Instant)>, store: Option<Vec<bool>>, sure: Option<String>, notes: bool, guard: bool, far: bool, cmd: bool, no_admin: bool }
 
 fn with_w<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> { host::with_view(WND.load(Ordering::SeqCst) as HWND, |v| f(unsafe { &mut *(v as *mut dyn View as *mut Win) })) }
 
@@ -593,12 +600,13 @@ impl Win {
         self.notes = store::wants("Notes");
         self.guard = store::wants("Guard");
         self.far = store::far();
+        self.cmd = store::cmd();
     }
     fn height(&self) -> f32 {
         if self.pair.is_some() { return 330.0; }
         if !self.on { return 360.0; }
         let top = if self.wide() { 252.0 } else { ROW + 20.0 + 32.0 + ROW * self.phones.len() as f32 };
-        96.0 + ROW + 20.0 + top + 20.0 + LOW * 3.0 + 24.0
+        96.0 + ROW + 20.0 + top + 20.0 + LOW * 4.0 + 24.0
     }
     /// большая карточка с кодом; когда телефон уже есть, вместо неё строка и список: вместе они не помещаются на невысокий экран
     fn wide(&self) -> bool { self.phones.is_empty() || self.store.is_some() || self.code.as_ref().is_some_and(|c| c.1 > Instant::now()) }
@@ -727,12 +735,16 @@ impl View for Win {
             }
             ty += ROW * self.phones.len() as f32 + 20.0;
         }
-        group(ui, ix, ty, iw, LOW * 3.0);
+        group(ui, ix, ty, iw, LOW * 4.0);
         row_text(ui, ix, ty, iw, LOW, "Связь вне дома", "Через сервер-посредник: он видит только зашифрованные данные", 90.0);
         if toggle(ui, ix + iw - 72.0, ty + 14.0, self.far) {
             let v = !self.far;
             if store::set_far(v) { self.far = v; tell(obj! { "do" => "far", "on" => v }); } else { sh(|s| s.fail = Some("Не получилось сохранить настройку".into())); }
         }
+        ty += LOW;
+        hairline(ui, ix, ty, iw);
+        row_text(ui, ix, ty, iw, LOW, "Команды с телефона", "Каждая — после отпечатка или PIN, без прав администратора", 90.0);
+        if toggle(ui, ix + iw - 72.0, ty + 14.0, self.cmd) { if store::set_cmd(!self.cmd) { self.cmd = !self.cmd; } else { sh(|s| s.fail = Some("Не получилось сохранить настройку".into())); } }
         ty += LOW;
         hairline(ui, ix, ty, iw);
         row_text(ui, ix, ty, iw, LOW, "Вопросы Guard", "Телефон покажет, что остановил Guard, и передаст твой ответ", 90.0);
@@ -778,7 +790,7 @@ mod tests {
     #[test]
     fn bad_asks_do_nothing() {
         let mut d = Desk::new();
-        for (op, k, v) in [("vol", "v", J::from("100")), ("vol", "v", J::from(1e9)), ("vol", "v", J::from(-1.0)), ("mute", "on", J::from("да")), ("media", "do", J::from("eject")), ("power", "do", J::from("format")), ("stop", "id", J::from(5u64)), ("icon", "id", J::from(5u64)), ("guard", "id", J::from(1u64)), ("mode", "id", J::from("x")), ("cover", "key", J::from("..")), ("exec", "cmd", J::from("calc"))] {
+        for (op, k, v) in [("vol", "v", J::from("100")), ("vol", "v", J::from(1e9)), ("vol", "v", J::from(-1.0)), ("mute", "on", J::from("да")), ("media", "do", J::from("eject")), ("power", "do", J::from("format")), ("stop", "id", J::from(5u64)), ("icon", "id", J::from(5u64)), ("guard", "id", J::from(1u64)), ("mode", "id", J::from("x")), ("cmd", "text", J::from("dir")), ("cmd_ask", "text", J::from("dir")), ("cmd_stop", "ask", J::from("x")), ("cover", "key", J::from("..")), ("exec", "cmd", J::from("calc"))] {
             let mut a = obj! { "op" => op };
             a.set(k, v);
             assert!(!d.answer("x", &a).unwrap().str("err").is_empty(), "{op}");

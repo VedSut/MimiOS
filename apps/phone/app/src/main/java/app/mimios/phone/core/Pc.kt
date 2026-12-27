@@ -24,7 +24,10 @@ data class Mode(val id: String, val name: String, val on: Boolean)
 data class PcState(
     val vol: Int?, val mute: Boolean, val song: Song?, val cpu: Int?, val gpu: Int?, val temp: Int?, val mem: Long, val memAll: Long, val disk: Int?, val free: Long?, val total: Long?,
     val fps: Int?, val playing: Boolean, val game: String, val batt: Int?, val charge: Boolean, val modes: List<Mode>,
+    /** разрешены ли команды; null — Mimi на компьютере о них ещё не знает */ val cmd: Boolean? = null,
 )
+/** команда и её вывод. ask — число, с которым её подписали */
+data class Run(val ask: String, val text: String, val out: String = "", val done: Boolean = false, val code: Int = 0, val why: String = "")
 data class PcApp(val id: Long, val name: String, val title: String, val wins: Int, val cpu: Int, val mem: Long, val kill: Boolean, val lock: String, val key: String)
 data class PcFile(val id: Long, val name: String, val size: Long)
 data class Act(val v: String, val title: String, val sign: Boolean)
@@ -46,6 +49,8 @@ object Pc {
     val events = MutableStateFlow<List<Event>>(emptyList())
     val moves = MutableStateFlow<List<Move>>(emptyList())
     val cover = MutableStateFlow<kotlin.Pair<String, ByteArray>?>(null)
+    /** команды с этого запуска приложения: на диск не пишутся, в них бывают пароли */
+    val runs = MutableStateFlow<List<Run>>(emptyList())
     /** открыт ли экран приложения: только тогда компьютер присылает нагрузку */
     val shown = MutableStateFlow(false)
 
@@ -85,7 +90,9 @@ object Pc {
     /** сводка с компьютера */
     fun seen(s: PcState) { state.value = hopes.values.fold(s) { a, h -> h(a) } }
     fun answered(j: JsonObject) { j.long("re")?.let { waits.remove(it)?.complete(j) } }
-    fun lost() { post = null; waits.values.forEach { it.complete(buildJsonObject { put("err", "Связь прервалась") }) }; waits.clear(); state.value = null }
+    /** вывод команды; длинный показываем с конца */
+    fun ran(j: JsonObject) = runs.update { l -> l.map { r -> if (r.ask != j.str("id")) r else if (j.flag("done")) r.copy(done = true, code = j.num("code")?.toInt() ?: -1, why = j.str("why")) else r.copy(out = (r.out + j.str("out")).let { if (it.length > 20_000) "…" + it.takeLast(20_000) else it }) } }
+    fun lost() { runs.update { l -> l.map { if (it.done) it else it.copy(done = true, why = "Связь прервалась: чем кончилось, неизвестно") } }; post = null; waits.values.forEach { it.complete(buildJsonObject { put("err", "Связь прервалась") }) }; waits.clear(); state.value = null }
 
     fun move(m: Move) = moves.update { l -> if (l.any { it.id == m.id }) l.map { if (it.id == m.id) m else it } else (listOf(m) + l).take(30) }
     fun newMove() = next.getAndIncrement()
@@ -96,6 +103,7 @@ fun readState(j: JsonObject): PcState = PcState(
     (j["media"] as? JsonObject)?.let { Song(it.str("title"), it.str("artist"), it.flag("on"), it.flag("next"), it.flag("prev"), it.str("key")) },
     j.num("cpu")?.toInt(), j.num("gpu")?.toInt(), j.num("temp")?.toInt(), j.long("mem") ?: 0, j.long("memAll") ?: 0, j.num("disk")?.toInt(), j.long("free"), j.long("total"),
     j.num("fps")?.toInt(), j.flag("playing"), j.str("game"), j.num("batt")?.toInt(), j.flag("charge"), j.list("modes").map { Mode(it.str("id"), it.str("name"), it.flag("on")) },
+    (j["cmd"] as? JsonPrimitive)?.booleanOrNull,
 )
 fun readApps(j: JsonObject) = j.list("list").mapNotNull { a -> PcApp(a.long("id") ?: return@mapNotNull null, a.str("name"), a.str("title"), a.num("wins")?.toInt() ?: 1, a.num("cpu")?.toInt() ?: 0, a.long("mem") ?: 0, a.flag("kill"), a.str("lock"), a.str("key")) }
 fun readFiles(j: JsonObject) = j.list("list").mapNotNull { f -> PcFile(f.long("id") ?: return@mapNotNull null, f.str("name"), f.long("size") ?: 0) }

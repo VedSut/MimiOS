@@ -62,6 +62,19 @@ class ScreensTest {
     }
     @Test fun share() = shot("share") { Frame(Tab.Share) { Share(listOf(PcFile(1, "Отчёт за декабрь.docx", 4_200_000)), listOf(Move(1, "IMG_2031.jpg", 5_000_000, 2_100_000, Way.Up), Move(2, "Видео.mp4", 90_000_000, 90_000_000, Way.Down, ready = true, uri = Uri.EMPTY)), "https://example.com", Inset, {}, {}, {}, {}, {}, {}) } }
     @Test fun events() { shot("events") { Frame(Tab.Events) { Events(emptyList(), listOf(Event(1_800_000_000_000, "Таймер", "Прошло 25 минут", false), Event(1_799_900_000_000, "Guard: setup_free.exe", "Пробовала прочитать пароли браузера.", true)), Inset, { _, _ -> }) {} } }; shot("quiet", true) { Frame(Tab.Events) { Events(emptyList(), emptyList(), Inset, { _, _ -> }) {} } } }
+    @Test fun commands() {
+        Pc.runs.value = listOf(Run("a", "ipconfig /all", "Настройка протокола IP для Windows\n\n   Имя компьютера  . . . . . . . . . : PC\n", true), Run("b", "ping -n 20 ya.ru"))
+        Pc.ran(Json.parseToJsonElement("""{"id":"b","out":"Ответ от 77.88.55.242: время=9мс\n"}""").jsonObject)
+        val mid = Pc.runs.value
+        assertTrue(mid[1].out.startsWith("Ответ") && !mid[1].done && mid[0].out.startsWith("Настройка"))
+        for (d in listOf(false, true)) shot("commands", d) { Box(Modifier.fillMaxSize().background(pal.back)) { Commands(mid, true, true, false, null, {}, {}) { _, _ -> } } }
+        shot("commands_off") { Box(Modifier.fillMaxSize().background(pal.back)) { Commands(emptyList(), true, false, false, null, {}, {}) { _, _ -> } } }
+        Pc.ran(Json.parseToJsonElement("""{"id":"b","done":true,"code":1,"why":""}""").jsonObject)
+        assertEquals(1, Pc.runs.value[1].code)
+        Pc.runs.value = listOf(Run("c", "x")); Pc.lost()
+        assertTrue(Pc.runs.value[0].done && Pc.runs.value[0].why.isNotEmpty())
+        Pc.runs.value = emptyList()
+    }
     @Test fun offline() = shot("offline") { Frame(Tab.Remote) { Offline(Status.Away) {} } }
     @Test fun setup() = shot("setup") { Column(Modifier.fillMaxSize().background(pal.back)) { Header("Настройки", Status.Online, true) {}; Setup(rule.activity.application as App, "1.2" to "", {}, {}) {} } }
     @Test fun sheet() = shot("sheet") { Frame(Tab.Remote) { }; BottomSheet(true, {}) { T(Power.Off.ask); T(Power.Off.text); Button("Выключить", Modifier.fillMaxWidth(), Look.Danger) {}; Button("Отмена", Modifier.fillMaxWidth(), Look.Soft) {} } }

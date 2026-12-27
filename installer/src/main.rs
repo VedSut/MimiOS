@@ -8,13 +8,23 @@
 mod app;
 mod check;
 mod audio;
+#[path = "../../apps/mimi/src/sys/devices.rs"]
+#[allow(dead_code)]
+mod devices;
 mod gfx;
+#[path = "../../apps/mimi/src/sys/net.rs"]
+#[allow(dead_code)]
+mod net;
 mod parts;
 #[path = "../../apps/mimi/src/puppet.rs"]
 mod puppet;
+#[path = "../../apps/mimi/src/care/qr.rs"]
+mod qr;
+mod report;
 mod screens;
 mod slim;
 mod sys;
+mod util;
 
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -59,10 +69,10 @@ fn main() {
 fn shot(name: &str, out: &str, w: u32, h: u32) {
     let screen = match name {
         "welcome" => Screen::Welcome, "drivers" => Screen::Drivers, "check" => Screen::Check, "disk" => Screen::Disk,
-        "account" => Screen::Account, "apps" => Screen::Apps, "look" => Screen::Look, "confirm" => Screen::Confirm, "installing" => Screen::Installing,
+        "account" => Screen::Account, "apps" => Screen::Apps, "look" => Screen::Look, "extras" => Screen::Extras, "wifi" | "wifibad" => Screen::Wifi, "confirm" => Screen::Confirm, "installing" => Screen::Installing,
         "done" | "donefail" => Screen::Done, "repair" => Screen::Repair, "error" => Screen::Error, "diskask" | "bye" => Screen::Disk, "post" => Screen::Post, _ => Screen::PostDone,
     };
-    let mode = if matches!(screen, Screen::Post | Screen::PostDone) { Mode::FirstLogon } else { Mode::Demo };
+    let mode = if matches!(screen, Screen::Post | Screen::PostDone | Screen::Wifi) { Mode::FirstLogon } else { Mode::Demo };
     audio::MUTE.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut a = App::new(mode);
     a.sound = false;
@@ -70,6 +80,7 @@ fn shot(name: &str, out: &str, w: u32, h: u32) {
     a.debug_goto(screen);
     if name == "diskask" { a.debug_ask(); }
     if name == "bye" { a.debug_bye(); }
+    if name == "wifibad" { a.debug_wifi_bad(); }
     if matches!(name, "donefail" | "postdonefail") { a.debug_failed(); }
     let mut c = Canvas::new(w, h);
     a.draw(&mut c);

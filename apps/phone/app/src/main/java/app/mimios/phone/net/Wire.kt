@@ -195,6 +195,9 @@ fun here(k: Sealer, nonce: ByteArray, b: ByteArray): Int? {
 
 fun allowData(ask: ByteArray, v: String, face: String) = ascii("mimi allow 1") + ask + sha256((v + "\n" + face).toByteArray())
 
+/** команда компьютеру */
+fun cmdData(ask: ByteArray, text: String) = ascii("mimi cmd 1") + ask + sha256(text.toByteArray())
+
 /** подпись из хранилища Android приходит в DER, компьютер ждёт 64 байта подряд */
 fun rawSign(der: ByteArray): ByteArray? = runCatching {
     var at = 2

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -79,6 +80,8 @@ pub fn drive_letters() -> Vec<char> {
     (0..26).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
 }
 
+pub fn removable(l: char) -> bool { unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) == 2 } }
+
 fn free_letter(prefer: &[char], taken: &[char]) -> char {
     let used = drive_letters();
     for &c in prefer.iter().chain(['T', 'U', 'V', 'R', 'Q', 'P', 'O', 'N', 'M'].iter()) {
@@ -93,7 +96,7 @@ fn free_letter(prefer: &[char], taken: &[char]) -> char {
 pub fn find_media() -> Option<(char, PathBuf)> {
     for l in drive_letters() {
         if l == 'X' { continue; }
-        for name in ["install.esd", "install.wim"] {
+        for name in ["install.esd", "install.wim", "install.swm"] {
             let p = PathBuf::from(format!("{l}:\\sources\\{name}"));
             if p.exists() && Path::new(&format!("{l}:\\mimios.tag")).exists() {
                 return Some((l, p));
@@ -416,6 +419,27 @@ pub struct Progress {
     pub log: String,
     /// драйверы, которые не попали в систему: об этом говорит последний экран
     pub failed: Vec<String>,
+    /// когда установка закончится, если дальше пойдёт так же
+    pub ends: Option<Instant>,
+    /// скорость чтения флешки, МБ/с
+    pub speed: f32,
+    /// первый вход: нужен ответ с экрана Wi-Fi; ответ получен
+    pub ask_net: bool,
+    pub net_done: bool,
+    /// новые драйверы просят перезагрузку
+    pub reboot: bool,
+}
+
+/// сколько секунд осталось распаковывать: по первым процентам судить рано
+fn left(pct: f32, spent: f32) -> Option<f32> { (pct >= 2.0 && spent >= 5.0).then(|| spent * (100.0 - pct) / pct) }
+/// примерно столько занимают один драйвер и всё после распаковки, секунды
+const DRIVER_S: f32 = 8.0;
+const TAIL_S: f32 = 25.0;
+
+/// «меньше минуты», «около 5 минут»
+pub fn minutes(s: u64) -> String {
+    let m = s.div_ceil(60);
+    match m { 0 | 1 => "меньше минуты".into(), _ if m % 10 == 1 && m % 100 != 11 => format!("около {m} минуты"), _ => format!("около {m} минут") }
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -457,6 +481,10 @@ pub fn install(plan: Plan, p: Shared) {
 }
 
 fn install_demo(p: &Shared) -> Result<(), String> {
+    {
+        let mut g = p.lock().unwrap();
+        (g.ends, g.speed) = (Some(Instant::now() + Duration::from_secs(9)), 34.0);
+    }
     for (i, s) in STEPS.iter().enumerate() {
         let n = if i == 1 { 60 } else { 12 };
         for k in 0..n {
@@ -484,9 +512,22 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
 
     // 2. образ
     set(p, 1, 5.0, STEPS[1]);
-    let args = vec!["/English".into(), "/Apply-Image".into(), format!("/ImageFile:{}", image.display()), "/Index:1".into(), format!("/ApplyDir:{w}:\\")];
-    let pc = p.clone();
-    let (code, out) = run_progress("dism.exe", &args, |x| set(&pc, 1, 5.0 + 0.8 * x, STEPS[1])).map_err(|e| e.to_string())?;
+    let mut args = vec!["/English".into(), "/Apply-Image".into(), format!("/ImageFile:{}", image.display()), "/Index:1".into(), format!("/ApplyDir:{w}:\\")];
+    // образ больше 4 ГБ на FAT32 лежит частями: install.swm, install2.swm…
+    if image.extension().is_some_and(|e| e == "swm") { args.push(format!("/SWMFile:{}", image.with_file_name("install*.swm").display())); }
+    let bytes = image_size(&image) as f32;
+    let (pc, t) = (p.clone(), Instant::now());
+    let after = drivers.len() as f32 * DRIVER_S + TAIL_S;
+    let (code, out) = run_progress("dism.exe", &args, |x| {
+        set(&pc, 1, 5.0 + 0.8 * x, STEPS[1]);
+        let spent = t.elapsed().as_secs_f32();
+        if let Some(s) = left(x, spent) {
+            let mut g = pc.lock().unwrap();
+            g.ends = Some(Instant::now() + Duration::from_secs_f32(s + after));
+            g.speed = bytes * x / 100.0 / spent / 1e6;
+        }
+    }).map_err(|e| e.to_string())?;
+    p.lock().unwrap().ends = Some(Instant::now() + Duration::from_secs_f32(after));
     log(p, &out);
     if code != 0 {
         return Err(format!("DISM не смог распаковать образ (код {code}).\n{}", last_lines(&out, 6)));
@@ -496,7 +537,9 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     set(p, 2, 85.0, STEPS[2]);
     let n = drivers.len().max(1);
     let mut again: Vec<Again> = Vec::new();
+    let t = Instant::now();
     for (i, inf) in drivers.iter().enumerate() {
+        if i > 0 { p.lock().unwrap().ends = Some(Instant::now() + t.elapsed() / i as u32 * (drivers.len() - i) as u32 + Duration::from_secs_f32(TAIL_S)); }
         set(p, 2, 85.0 + 7.0 * i as f32 / n as f32, &format!("{} ({}/{})", STEPS[2], i + 1, drivers.len()));
         let r = run_quiet("dism.exe", &["/English", &format!("/Image:{w}:\\"), "/Add-Driver", &format!("/Driver:{}", inf.display()), "/ForceUnsigned"]);
         let (code, text) = match r { Ok((c, o)) => (c, last_lines(&o, 3)), Err(e) => (-1, e.to_string()) };
@@ -568,6 +611,14 @@ fn install_real(plan: &Plan, p: &Shared) -> Result<(), String> {
     let _ = std::fs::write(logdir.join("install.log"), p.lock().unwrap().log.clone());
     let _ = std::fs::write(logdir.join("choices.txt"), &plan.choices);
     Ok(())
+}
+
+/// вес образа; у разбитого — всех частей
+fn image_size(image: &Path) -> u64 {
+    let split = image.extension().is_some_and(|e| e == "swm");
+    if !split { return image.metadata().map(|m| m.len()).unwrap_or(0); }
+    let Some(rd) = image.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return 0 };
+    rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("swm"))).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
 }
 
 /// драйвер, который DISM не принял, хотя все файлы на месте
@@ -775,10 +826,16 @@ pub fn valid_pc(c: &str) -> Result<(), &'static str> {
 
 // ---------------------------------------------------------------- первый вход
 
+/// настоящий первый вход, а не показ
+pub fn real_post(dir: &Path) -> bool { dir.join("steps.txt").exists() }
+
 pub struct PostStep { pub label: String, pub cmd: String }
 
 /// шаг, который выполняет сам установщик, а не cmd
 const DRIVERS_STEP: &str = ":drivers";
+const WIFI_STEP: &str = ":wifi";
+const UPDATE_STEP: &str = ":update";
+const DEVICES_STEP: &str = ":devices";
 
 pub fn post_steps(dir: &Path) -> Vec<PostStep> {
     let Ok(t) = std::fs::read_to_string(dir.join("steps.txt")) else { return Vec::new() };
@@ -786,26 +843,77 @@ pub fn post_steps(dir: &Path) -> Vec<PostStep> {
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('|').map(|(a, b)| PostStep { label: a.trim().into(), cmd: b.trim().into() }))
         .collect();
+    let step = |label: &str, cmd: &str| PostStep { label: label.into(), cmd: cmd.into() };
+    let choices = std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default();
     // выбор из установщика: оформление и программы, перед уборкой (она последняя)
-    let mut extra = choice_steps(&std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default());
-    // драйверы, которые не принял DISM: в работающей системе они часто встают
-    if dir.join("drivers").join(AGAIN_LIST).is_file() {
-        extra.insert(0, PostStep { label: "Ставлю драйверы".into(), cmd: DRIVERS_STEP.into() });
-    }
+    let mut extra = choice_steps(&choices);
+    if chosen(&choices, "on").split(',').any(|f| f == "drivers") { extra.push(step("Проверяю устройства", DEVICES_STEP)); }
     let at = v.iter().position(|s| s.cmd.to_lowercase().contains("cleanup")).unwrap_or(v.len());
     v.splice(at..at, extra);
+    // сначала сеть, потом свежая Mimi: ею и ставится всё остальное
+    let mut first = vec![step("Ищу интернет", WIFI_STEP), step("Обновляю Mimi", UPDATE_STEP)];
+    // драйверы, которые не принял DISM: в работающей системе они часто встают. Среди них бывает и Wi-Fi
+    if dir.join("drivers").join(AGAIN_LIST).is_file() { first.insert(0, step("Ставлю драйверы", DRIVERS_STEP)); }
+    v.splice(0..0, first);
     v
+}
+
+/// строка из choices.txt
+fn chosen(t: &str, k: &str) -> String { t.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string() }
+
+pub fn online() -> bool { crate::net::adapters().iter().any(|a| a.up && a.gateway && !a.ipv4.is_empty() && !a.ipv4.starts_with("169.254.")) }
+
+/// подождать, пока появится интернет
+fn wait_online(secs: u32) -> bool { (0..=secs).any(|i| { if i > 0 { std::thread::sleep(Duration::from_secs(1)); } online() }) }
+
+/// спросить про Wi-Fi, если интернета нет, а адаптер есть. Ждёт ответа человека
+fn ask_wifi(p: &Shared) -> &'static str {
+    // адаптер и служба после загрузки просыпаются не сразу
+    if (0..10).any(|_| { let ready = online() || crate::net::has_wifi(); if !ready { std::thread::sleep(Duration::from_secs(1)); } ready }) && !wait_online(3) {
+        p.lock().unwrap().ask_net = true;
+        while !p.lock().unwrap().net_done { std::thread::sleep(Duration::from_millis(200)); }
+    }
+    if online() { "online" } else { "offline" }
+}
+
+/// выполнить программу, но не дольше secs
+fn run_for(mut c: Command, secs: u64) -> String {
+    let t = Instant::now();
+    let Ok(mut ch) = c.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return "не запустилась".into() };
+    loop {
+        match ch.try_wait() {
+            Ok(Some(s)) => return s.code().unwrap_or(-1).to_string(),
+            Ok(None) if t.elapsed().as_secs() < secs => std::thread::sleep(Duration::from_millis(300)),
+            _ => { let _ = ch.kill(); return "время вышло".into(); }
+        }
+    }
+}
+
+/// найти драйверы для устройств, у которых их нет, и назвать те, что так и остались без драйвера
+fn find_drivers(dir: &Path, p: &Shared) -> String {
+    let lost = || crate::devices::list().into_iter().filter(|d| matches!(d.problem, 1 | 18 | 28)).collect::<Vec<_>>();
+    let mut out = String::from("все устройства с драйверами");
+    if !lost().is_empty() && online() {
+        p.lock().unwrap().label = "Ищу драйверы в каталоге Microsoft".into();
+        let mut c = Command::new("powershell.exe");
+        let ps = dir.join("drivers.ps1");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&ps);
+        out = match std::fs::write(&ps, include_bytes!("../assets/drivers.ps1")) { Ok(()) => run_for(c, 20 * 60), Err(e) => e.to_string() };
+        if out == "3010" { p.lock().unwrap().reboot = true; }
+    }
+    for d in lost() { p.lock().unwrap().failed.push(format!("{}: {}", d.name, crate::devices::search_id(&d.hwid))); }
+    out
 }
 
 /// шаги по choices.txt: Mimi.exe ждём через start /wait (иначе cmd не ждёт оконную программу)
 pub fn choice_steps(t: &str) -> Vec<PostStep> {
-    let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string();
+    let get = |k: &str| chosen(t, k);
     let mimi = "start \"\" /wait \"%WINDIR%\\MimiOS\\Mimi.exe\"";
     let mut v = Vec::new();
     if t.trim().is_empty() { return v; }
     v.push(PostStep {
         label: "Применяю выбранное оформление".into(),
-        cmd: format!("{mimi} --apply-look theme={} wall=\"{}\" avatar={} rotate={}", get("theme"), get("wall"), get("avatar"), get("rotate")),
+        cmd: format!("{mimi} --apply-look theme={} wall=\"{}\" avatar={} rotate={} pack={} on={}", get("theme"), get("wall"), get("avatar"), get("rotate"), get("pack"), get("on")),
     });
     for name in get("apps").split(',').map(str::trim).filter(|s| !s.is_empty()) {
         v.push(PostStep { label: format!("Ставлю {name}"), cmd: format!("{mimi} --store-install \"{name}\" --first") });
@@ -829,6 +937,22 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
             logtxt.push_str(&format!("[{i}] {}\n{out}\n", s.label));
             let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);
             p.lock().unwrap().failed = failed;
+            continue;
+        }
+        let own = match s.cmd.as_str() {
+            WIFI_STEP => Some(ask_wifi(&p).to_string()),
+            // после подключения адрес приходит через несколько секунд
+            UPDATE_STEP => Some(if wait_online(10) {
+                let mut c = Command::new(format!("{}\\MimiOS\\Mimi.exe", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
+                c.arg("--update-run");
+                run_for(c, 10 * 60)
+            } else { "нет интернета".into() }),
+            DEVICES_STEP => Some(find_drivers(&dir, &p)),
+            _ => None,
+        };
+        if let Some(o) = own {
+            logtxt.push_str(&format!("[{i}] {} -> {o}\n", s.label));
+            let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);
             continue;
         }
         let r = Command::new("cmd.exe").raw_arg(format!("/d /c \"{}\"", s.cmd)).current_dir(&dir)
@@ -855,7 +979,7 @@ pub struct RepairState { pub busy: Option<String>, pub msg: String, pub ok: bool
 pub type RepairShared = Arc<Mutex<RepairState>>;
 
 #[derive(Clone, Copy)]
-pub enum RepairJob { Shell(bool), Reset, Rescue }
+pub enum RepairJob { Shell(bool), Reset, Rescue, Boot, Report }
 
 const RUN_KEY: &str = r"HKLM\mSOFT\Microsoft\Windows\CurrentVersion\Run";
 const IFEO_TM: &str = r"HKLM\mSOFT\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
@@ -956,6 +1080,7 @@ pub fn repair(inst: Installed, job: RepairJob, real: bool, st: RepairShared) {
     let label = match job {
         RepairJob::Shell(true) => "Включаю оболочку…", RepairJob::Shell(false) => "Выключаю оболочку…",
         RepairJob::Reset => "Сбрасываю настройки…", RepairJob::Rescue => "Считаю файлы…",
+        RepairJob::Boot => "Чиню загрузчик…", RepairJob::Report => "Собираю отчёт…",
     };
     *st.lock().unwrap() = RepairState { busy: Some(label.into()), msg: String::new(), ok: false, refresh: false };
     std::thread::spawn(move || {
@@ -970,6 +1095,11 @@ pub fn repair(inst: Installed, job: RepairJob, real: bool, st: RepairShared) {
 fn repair_real(inst: &Installed, job: RepairJob, st: &RepairShared) -> Result<String, String> {
     let l = inst.letter;
     match job {
+        RepairJob::Boot => fix_boot(l),
+        RepairJob::Report => {
+            let t = crate::report::text("Отчёт с экрана «Починка»", STEPS.len(), "", &list_disks(), &[]);
+            crate::report::save_anywhere(&t, &crate::report::system_logs(l)).map(|d| format!("Отчёт лежит в {}", d.display()))
+        }
         RepairJob::Shell(on) => {
             let ok = with_soft(l, || {
                 if on {
@@ -1031,12 +1161,80 @@ fn repair_real(inst: &Installed, job: RepairJob, st: &RepairShared) -> Result<St
     }
 }
 
+/// записать загрузчик заново. Повреждённый список систем (BCD) мешает bcdboot: откладываем его и пробуем ещё раз
+fn write_boot(win: &str, to: char, fw: &str) -> Result<(), String> {
+    let run = || run_quiet("bcdboot.exe", &[win, "/s", &format!("{to}:"), "/f", fw, "/l", "ru-RU"]).unwrap_or_else(|e| (-1, e.to_string()));
+    let (code, _) = run();
+    if code == 0 { return Ok(()); }
+    let bcd = PathBuf::from(format!("{to}:\\{}\\BCD", if fw == "UEFI" { "EFI\\Microsoft\\Boot" } else { "Boot" }));
+    let old = bcd.with_extension("bad");
+    let _ = std::fs::remove_file(&old);
+    let moved = std::fs::rename(&bcd, &old).is_ok();
+    let (code, out) = run();
+    if code == 0 { return Ok(()); }
+    if moved { let _ = std::fs::rename(&old, &bcd); }
+    Err(format!("Не получилось записать загрузчик (код {code}). {}", last_lines(&out, 1)))
+}
+
+/// починить загрузчик установленной системы, не трогая её файлы
+fn fix_boot(l: char) -> Result<String, String> {
+    let disks = list_disks();
+    let (n, part) = crate::parts::place_of(l).ok_or("Не получилось узнать, на каком диске система")?;
+    let d = disks.iter().find(|d| d.num == n).ok_or("Диск с системой не найден")?;
+    let (win, s) = (format!("{l}:\\Windows"), free_letter(&['S'], &[]));
+    use crate::parts::{letter, Kind, Style};
+    if d.style == Style::Gpt {
+        if !is_uefi() { return Err("Запусти флешку в режиме UEFI: система ставилась под него".into()); }
+        // загрузчик бывает и на соседнем диске, но свой важнее
+        let (ed, e) = std::iter::once(d).chain(disks.iter().filter(|x| x.num != n && !x.is_media))
+            .find_map(|x| x.parts.iter().find(|p| p.kind == Kind::Efi).map(|p| (x, p))).ok_or("На диске нет раздела загрузчика (EFI)")?;
+        letter(ed, e, s, true)?;
+        let r = write_boot(&win, s, "UEFI");
+        if r.is_ok() && !secure_boot() { bootlogo(s, &Default::default()); }
+        let _ = letter(ed, e, s, false);
+        r?;
+    } else {
+        if is_uefi() { return Err("Запусти флешку в обычном режиме (BIOS, Legacy): система ставилась под него".into()); }
+        let own = d.parts.iter().find(|p| p.active && !p.logical && p.num != part);
+        let b = if let Some(a) = own { letter(d, a, s, true)?; s } else { l };
+        let r = write_boot(&win, b, "BIOS").and_then(|_| {
+            let (m, _) = find_media().ok_or("Флешка MimiOS не найдена")?;
+            match run_quiet(&format!("{m}:\\boot\\bootsect.exe"), &["/nt60", &format!("{b}:"), "/mbr", "/force"]) { Ok((0, _)) => Ok(()), _ => Err("Не получилось записать код загрузки на диск".to_string()) }
+        });
+        if let Some(a) = own { let _ = letter(d, a, s, false); }
+        r?;
+    }
+    Ok("Загрузчик записан заново. Перезагрузись без флешки".into())
+}
+
 /// размер с точностью, которой хватает и для служебных разделов
 pub fn size(b: u64) -> String { if b < 1 << 30 { format!("{} МБ", b >> 20) } else { gib(b) } }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_left() {
+        assert_eq!(left(1.0, 60.0), None);
+        assert_eq!(left(50.0, 2.0), None);
+        assert_eq!(left(25.0, 60.0), Some(180.0));
+        assert_eq!([30, 61, 21 * 60].map(minutes), ["меньше минуты", "около 2 минут", "около 21 минуты"]);
+    }
+
+    #[test]
+    fn first_logon_order() {
+        let d = std::env::temp_dir().join(format!("mimi_post_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("steps.txt"), "# x\nVC|post\\vc.cmd\nУборка|post\\cleanup.cmd\n").unwrap();
+        std::fs::write(d.join("choices.txt"), "apps=VLC\ntheme=dark\non=guard,drivers\npack=ready1\n").unwrap();
+        let v = post_steps(&d);
+        let c: Vec<&str> = v.iter().map(|s| s.cmd.as_str()).collect();
+        assert_eq!((c[0], c[1], c[2]), (WIFI_STEP, UPDATE_STEP, "post\\vc.cmd"));
+        assert!(c[3].ends_with("pack=ready1 on=guard,drivers") && c[4].contains("--store-install \"VLC\""));
+        assert_eq!((c[5], c[6], c.len()), (DEVICES_STEP, "post\\cleanup.cmd", 7));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn driver_files() {

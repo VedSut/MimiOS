@@ -384,12 +384,25 @@ pub fn prepare(t: &Target, was: &Disk, uefi: bool, w: char, s: char) -> Result<(
 /// лежит ли папка на разделе, который займёт система
 pub fn on_target(dir: &Path, t: &Target, disk: &Disk) -> bool {
     let Target::Part { start, .. } = t else { return false };
-    let Some(l) = dir.to_string_lossy().chars().next() else { return false };
-    let Some(h) = open_dev(&format!("\\\\.\\{l}:")) else { return false };
+    let Some((d, n)) = dir.to_string_lossy().chars().next().and_then(place_of) else { return false };
+    d == disk.num && disk.parts.iter().any(|p| p.num == n && p.start == *start)
+}
+
+/// диск и раздел, на которых лежит том с этой буквой
+pub fn place_of(l: char) -> Option<(u32, u32)> {
+    let h = open_dev(&format!("\\\\.\\{l}:"))?;
     let mut b = [0u8; 12];
     let r = ioctl(h, 0x002D_1080, &[], &mut b);
     unsafe { CloseHandle(h); }
-    r.is_some() && u32at(&b, 0) == 7 && u32at(&b, 4) == disk.num && disk.parts.iter().any(|p| p.num == u32at(&b, 8) && p.start == *start)
+    (r.is_some() && u32at(&b, 0) == 7).then(|| (u32at(&b, 4), u32at(&b, 8)))
+}
+
+/// дать букву служебному разделу или забрать её
+pub fn letter(d: &Disk, p: &Part, l: char, on: bool) -> Result<(), String> {
+    let p = select(d, p.start, p.len)?;
+    dp(&format!("select disk {}\nselect partition {}\n{} letter={l}", d.num, p.num, if on { "assign" } else { "remove" }))?;
+    if on { std::thread::sleep(std::time::Duration::from_millis(500)); }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- показ без настоящих дисков

@@ -222,6 +222,7 @@ class LinkService : Service() {
                         "files" -> { val (was, now) = Pc.files.value to readFiles(j); Pc.files.value = now; Notes.files(this@LinkService, now.filter { f -> was.none { it.id == f.id } }) }
                         "guard" -> quests(readQuests(j))
                         "note" -> { event(Event(System.currentTimeMillis(), j.str("title"), j.str("body"), false)); Notes.note(this@LinkService, j.str("title"), j.str("body")) }
+                        "cmd" -> Pc.ran(j)
                         "far" -> store.far = j.flag("on")
                         "unlinked" -> { gone = true; break }
                     }

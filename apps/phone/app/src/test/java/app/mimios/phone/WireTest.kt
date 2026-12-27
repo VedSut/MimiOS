@@ -43,6 +43,7 @@ class WireTest {
         assertEquals(47115, here(k, nonce, g("here")))
         assertNull(here(SoftKey(g("shared")), nonce, g("here")))
         assertEquals(b64(g("room")), room(k))
+        assertArrayEquals(g("cmd_data"), cmdData(g("allow_ask"), String(g("cmd_text"))))
         assertArrayEquals(g("sign_data"), allowData(g("allow_ask"), "allow", String(g("allow_face"))))
         for (d in listOf("sign_der")) assertEquals(64, rawSign(g(d))!!.size)
         val sg = java.security.Signature.getInstance("SHA256withECDSA").run { initVerify(unpack(g("sign_open"))); update(g("sign_data")); verify(g("sign_der")) }

@@ -193,5 +193,19 @@ pub fn apply_look(args: &[String]) -> i32 {
             if ok { set_setting("AvatarChoice", "mimi"); }
         }
     }
+    let pack = get("pack");
+    if !pack.is_empty() { super::packs::wear_ready(&pack); }
+    // что включить сразу: выбор с экрана «Возможности»
+    for f in get("on").split(',') {
+        match f {
+            "guard" => { crate::sys::guard::set_enabled(true); }
+            // в фоне и только в играх: рабочий стол не записывается
+            "replay" => { set_flag("ReplayGames", true); set_flag("Replay", true); }
+            "focus" => set_flag("Focus", true),
+            // окно с кодом откроется после экскурсии
+            "phone" => set_flag("PhoneFirst", true),
+            _ => {}
+        }
+    }
     0
 }

@@ -23,6 +23,20 @@ import app.mimios.phone.net.unb64
 import app.mimios.phone.ui.*
 import kotlinx.coroutines.launch
 
+/** Подпись после отпечатка, лица или PIN. fail(null) — человек передумал */
+fun ComponentActivity.confirm(title: String, text: String, data: ByteArray, fail: (String?) -> Unit, done: (ByteArray) -> Unit) {
+    val sg = (application as App).store.pc?.let { Vault.signature(it.alias) } ?: return fail("На телефоне не было блокировки экрана, или её сбросили. Поставь её и подключи компьютер заново")
+    val p = BiometricPrompt.Builder(this).setTitle(title).setDescription(text)
+        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL).build()
+    p.authenticate(BiometricPrompt.CryptoObject(sg), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) {
+            val sig = runCatching { r.cryptoObject!!.signature!!.run { update(data); sign() } }.getOrNull()?.let(::rawSign)
+            if (sig == null) fail("Телефон не выдал подпись. Попробуй ещё раз") else done(sig)
+        }
+        override fun onAuthenticationError(code: Int, text: CharSequence) = fail(if (code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) null else text.toString())
+    })
+}
+
 /** «Разрешить»: сначала показать, что именно, потом спросить отпечаток. Подпись выдаёт само хранилище Android, без разблокировки её не получить */
 class AllowActivity : ComponentActivity() {
     private var why by mutableStateOf<String?>(null)
@@ -63,20 +77,11 @@ class AllowActivity : ComponentActivity() {
 
     private fun confirm(q: Quest, a: Act) {
         why = null
-        val sg = (application as App).store.pc?.let { Vault.signature(it.alias) }
-        if (sg == null) { why = "На телефоне не было блокировки экрана, или её сбросили. Поставь её и подключи компьютер заново"; return }
         val ask = unb64(q.ask) ?: return
-        val p = BiometricPrompt.Builder(this).setTitle(if (a.v == "allow") "Разрешить ${q.name}" else a.title).setSubtitle("Mimi Guard на компьютере")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL).build()
-        p.authenticate(BiometricPrompt.CryptoObject(sg), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) {
-                val sig = runCatching { r.cryptoObject!!.signature!!.run { update(allowData(ask, a.v, q.face)); sign() } }.getOrNull()?.let(::rawSign)
-                if (sig == null) { why = "Телефон не выдал подпись. Попробуй ещё раз"; return }
-                busy = true
-                lifecycleScope.launch { decide(q, a, sig).onSuccess { finish() }.onFailure { why = it.message }; busy = false }
-            }
-            override fun onAuthenticationError(code: Int, text: CharSequence) { if (code != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED && code != BiometricPrompt.BIOMETRIC_ERROR_CANCELED) why = text.toString() }
-        })
+        confirm(if (a.v == "allow") "Разрешить ${q.name}" else a.title, "Mimi Guard на компьютере", allowData(ask, a.v, q.face), { why = it }) { sig ->
+            busy = true
+            lifecycleScope.launch { decide(q, a, sig).onSuccess { finish() }.onFailure { why = it.message }; busy = false }
+        }
     }
 
     companion object { fun intent(c: Context, q: Quest, a: Act): Intent = Intent(c, AllowActivity::class.java).setAction(q.ask + a.v).putExtra("ask", q.ask).putExtra("v", a.v).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }

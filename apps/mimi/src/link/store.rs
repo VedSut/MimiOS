@@ -78,6 +78,9 @@ pub fn set_on(v: bool) -> bool { reg_set_dword(ROOT, REG, "On", v as u32) }
 /// связь вне дома через посредника; по умолчанию нет
 pub fn far() -> bool { reg_dword(ROOT, REG, "Far") == Some(1) }
 pub fn set_far(v: bool) -> bool { reg_set_dword(ROOT, REG, "Far", v as u32) }
+/// команды с телефона; по умолчанию нет
+pub fn cmd() -> bool { reg_dword(ROOT, REG, "Cmd") == Some(1) }
+pub fn set_cmd(v: bool) -> bool { reg_set_dword(ROOT, REG, "Cmd", v as u32) }
 pub fn count() -> usize { reg_dword(ROOT, REG, "Count").unwrap_or(0) as usize }
 
 /// что отправлять на телефон: «Notes» — уведомления Mimi, «Guard» — вопросы Guard

@@ -82,6 +82,7 @@ fn finish() {
     set_flag("TourDone", true);
     let h = WIN.with(|w| w.replace(std::ptr::null_mut()));
     if !h.is_null() { unsafe { DestroyWindow(h); } }
+    if flag("PhoneFirst", false) { set_flag("PhoneFirst", false); super::phone::open(); }
 }
 
 /// прямоугольник подсветки в dp окна экскурсии

@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.mimios.phone.AllowActivity
 import app.mimios.phone.App
+import app.mimios.phone.CommandActivity
 import app.mimios.phone.BuildConfig
 import app.mimios.phone.R
 import app.mimios.phone.core.*
@@ -104,7 +105,7 @@ fun Home(want: String?, wanted: () -> Unit) {
                 if (t == -1) Setup(app, fresh, { fresh = it }, { toast = it }) { again = true }
                 else if (status != Status.Online && t < 2) Offline(status, app.store.far) { LinkService.start(c) }
                 else when (Tab.entries[t]) {
-                    Tab.Remote -> Remote(state, cover, quests, Inset, { op, f -> tell(op, f) }, ::answer) { w -> if (w.ask.isEmpty()) tell("power", arrayOf("do" to w.op)) { toast = "Компьютер заблокирован" } else power = w }
+                    Tab.Remote -> Remote(state, cover, quests, Inset, { op, f -> tell(op, f) }, ::answer, { c.startActivity(CommandActivity.intent(c)) }) { w -> if (w.ask.isEmpty()) tell("power", arrayOf("do" to w.op)) { toast = "Компьютер заблокирован" } else power = w }
                     Tab.Apps -> Apps(apps, icons, Inset, { a -> tell("stop", arrayOf("id" to a.id, "hard" to false)) { delay(700); load() } }) { halt = it }
                     Tab.Share -> Share(files, moves, taken, Inset, {
                         val t2 = clip(c)

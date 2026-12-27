@@ -33,7 +33,7 @@ enum class Power(val op: String, val title: String, val icon: ImageVector, val a
 
 /** Пульт */
 @Composable
-fun Remote(s: PcState?, cover: kotlin.Pair<String, ByteArray>?, quests: List<Quest>, pad: PaddingValues, tell: (String, Array<kotlin.Pair<String, Any?>>) -> Unit, guard: (Quest, Act) -> Unit, power: (Power) -> Unit) {
+fun Remote(s: PcState?, cover: kotlin.Pair<String, ByteArray>?, quests: List<Quest>, pad: PaddingValues, tell: (String, Array<kotlin.Pair<String, Any?>>) -> Unit, guard: (Quest, Act) -> Unit, cmd: () -> Unit = {}, power: (Power) -> Unit) {
     fun say(op: String, vararg f: kotlin.Pair<String, Any?>) = tell(op, arrayOf(*f))
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pad, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         items(quests, { "q" + it.ask }) { QuestCard(it, Modifier.animateItem()) { a -> guard(it, a) } }
@@ -63,6 +63,7 @@ fun Remote(s: PcState?, cover: kotlin.Pair<String, ByteArray>?, quests: List<Que
                 }
             }
         }
+        if (s?.cmd != null) item("cmd") { Card(pad = 14.dp) { Line("Командная строка", if (s.cmd) "Выполнить команду на компьютере" else "Выключена на компьютере", Icons.Rounded.Terminal, cmd) { Glyph(Icons.AutoMirrored.Rounded.KeyboardArrowRight, 24.dp, pal.muted) } } }
         item("power") {
             Row(Modifier.fillMaxWidth().clip(Soft).background(pal.card).padding(vertical = 18.dp, horizontal = 8.dp)) {
                 for (w in Power.entries) Column(Modifier.weight(1f), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {

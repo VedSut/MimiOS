@@ -487,6 +487,9 @@ fn wear_on(c: &Card, copy: Option<String>) -> String {
     format!("Набор «{}» на месте.", p.name)
 }
 
+/// готовый набор, выбранный ещё в установщике
+pub fn wear_ready(id: &str) { if let Some(c) = ready().iter().find(|c| c.id == id) { log(&format!("first look: {}", wear_on(c, None))); } }
+
 fn put_back() -> &'static str {
     let Some(s) = before() else { return "Возвращать нечего." };
     // оборвётся на полпути — запись о прежнем виде должна уцелеть

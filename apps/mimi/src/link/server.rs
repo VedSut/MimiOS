@@ -38,7 +38,7 @@ const CLIP_MAX: usize = 200_000;
 const CHUNK: usize = 128 * 1024;
 
 /// просьбы, которые передаются оболочке. Остального она не увидит
-const FORWARD: [&str; 11] = ["watch", "vol", "mute", "media", "cover", "power", "apps", "icon", "stop", "guard", "mode"];
+const FORWARD: [&str; 14] = ["watch", "vol", "mute", "media", "cover", "power", "apps", "icon", "stop", "guard", "mode", "cmd_ask", "cmd", "cmd_stop"];
 
 #[derive(Clone)]
 struct Phone { id: Id, name: String, key: Key }
