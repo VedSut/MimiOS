@@ -354,6 +354,21 @@ type Apply = Box<dyn FnOnce(&mut Settings) + Send>;
 static LOAD_GEN: AtomicU64 = AtomicU64::new(0);
 static LOADED: Mutex<Vec<(Page, Apply)>> = Mutex::new(Vec::new());
 
+/// Перечитать то, что меняется само, пока раздел открыт. Wi-Fi и список программ отвечают десятки миллисекунд,
+/// поэтому тоже не в потоке окна; прошлый ответ ещё не пришёл — не спрашивать
+fn refresh(hwnd: HWND, page: Page, read: impl FnOnce() -> Option<Apply> + Send + 'static) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) { return; }
+    let h = hwnd as isize;
+    std::thread::spawn(move || {
+        let f = read();
+        BUSY.store(false, Ordering::SeqCst);
+        let Some(f) = f else { return };
+        if let Ok(mut l) = LOADED.lock() { l.push((page, f)); }
+        host::redraw(h as HWND);
+    });
+}
+
 /// прочитать всё, что нужно разделу; работает не в потоке окна
 fn fetch(page: Page, need_zones: bool) -> Apply {
     match page {
@@ -1236,7 +1251,6 @@ impl View for Settings {
     fn frame(&mut self, ui: &mut Ui) {
         self.take_loaded();
         let p = ui.p;
-        ui.c.clear(p.bg);
         chrome(ui, SIDE);
         self.sidebar(ui);
         // страница: появляется с небольшим подъёмом (~200 мс) при каждой смене раздела
@@ -1354,10 +1368,23 @@ impl View for Settings {
             Page::Games => true,
             // обои меняют и с рабочего стола, и по расписанию: отметка «сейчас» идёт за ними
             Page::Look => { let w = current_wallpaper(); let ch = w != self.wall; self.wall = w; ch }
+            // раздел ещё не прочитан: ответ обновления не должен его подменить
+            _ if !self.ready.contains(&self.page) => false,
             Page::Guard => { let d = guard::Data::read(); let ch = d != self.guard; self.guard = d; ch }
-            Page::Network => { self.adapters = net::adapters(); if self.has_wifi { self.wifi = net::wifi_list(); } true }
+            Page::Network => {
+                let wifi = self.has_wifi;
+                refresh(self.hwnd, Page::Network, move || {
+                    let (a, w) = (net::adapters(), if wifi { net::wifi_list() } else { Vec::new() });
+                    Some(Box::new(move |s: &mut Settings| { s.adapters = a; s.wifi = w; }))
+                });
+                false
+            }
             Page::Sound => { if let Some((v, m)) = audio::get() { if (v - self.vol).abs() > 0.01 || m != self.muted { self.vol = v; self.muted = m; return true; } } false }
-            Page::Apps => { let n = installed(); if n.len() != self.apps.len() { self.apps = n; true } else { false } }
+            Page::Apps => {
+                let was = self.apps.len();
+                refresh(self.hwnd, Page::Apps, move || { let n = installed(); if n.len() == was { return None; } Some(Box::new(move |s: &mut Settings| s.apps = n)) });
+                false
+            }
             _ => false,
         }
     }

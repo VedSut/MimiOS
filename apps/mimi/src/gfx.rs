@@ -5,7 +5,7 @@ use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
@@ -73,14 +73,14 @@ pub fn palette(dark: bool, accent: Rgba) -> Pal {
     use crate::look::tone;
     let c = Rgba::rgb;
     if !dark {
-        let ac = tone(accent, 0.575, 0.08, 0.17);
+        let ac = tone(accent, 0.54, 0.08, 0.17);
         let white = c(255, 255, 255);
         Pal {
             dark, bg: c(247, 241, 240), card: white, surface: white,
             hover: c(246, 238, 236), press: c(236, 224, 221),
-            ink: c(51, 33, 28), muted: c(122, 96, 88), faint: c(172, 150, 143),
+            ink: c(51, 33, 28), muted: c(122, 96, 88), faint: c(140, 116, 108),
             accent: ac, on_accent: white, chip: white.mix(ac, 0.13), sel: white.mix(ac, 0.15),
-            line: c(240, 229, 227), pink: ac, danger: c(196, 48, 56), ok: c(54, 138, 110), warn: c(196, 128, 28),
+            line: c(240, 229, 227), pink: ac, danger: c(196, 48, 56), ok: c(38, 116, 90), warn: c(160, 98, 12),
             shadow: c(74, 47, 40), glass: Rgba(255, 252, 251, 250), voice: c(74, 47, 40), on_voice: c(252, 243, 238),
             side: c(74, 47, 40), side_in: c(94, 64, 55), side_hover: c(88, 59, 50), on_side: c(247, 234, 229), side_muted: c(206, 180, 170),
             glow: tone(accent, 0.86, 0.06, 0.10), hero: tone(accent, 0.875, 0.05, 0.075), on_hero: c(74, 47, 40), nav: c(74, 47, 40), on_nav: white, off: c(228, 213, 209),
@@ -92,7 +92,7 @@ pub fn palette(dark: bool, accent: Rgba) -> Pal {
         Pal {
             dark, bg: c(32, 22, 19), card: c(50, 36, 31), surface: sf,
             hover: c(60, 44, 38), press: c(72, 53, 46),
-            ink: c(250, 239, 234), muted: c(196, 170, 160), faint: c(142, 116, 107),
+            ink: c(250, 239, 234), muted: c(196, 170, 160), faint: c(160, 133, 123),
             accent: ac, on_accent: c(44, 24, 20), chip: sf.mix(ac, 0.18), sel: sf.mix(ac, 0.24),
             line: c(66, 49, 43), pink: ac, danger: c(238, 108, 108), ok: c(112, 196, 162), warn: c(232, 172, 84),
             shadow: c(0, 0, 0), glass: Rgba(44, 31, 27, 250), voice: c(247, 232, 224), on_voice: c(74, 47, 40),
@@ -108,7 +108,9 @@ impl Pal {
     pub fn on_cocoa(&self) -> Pal {
         let ac = self.glow;
         Pal { dark: true, bg: self.side, card: self.side, surface: self.side_in, hover: self.side_hover, press: self.side_in, ink: self.on_side, muted: self.side_muted,
-              faint: self.side_muted.mix(self.side, 0.35), line: self.side_in, chip: self.side_in, off: self.side_in.mix(self.on_side, 0.12), sel: self.side_in, accent: ac, on_accent: self.nav_dark(), ..*self }
+              faint: self.side_muted.mix(self.side, 0.12), line: self.side_in, chip: self.side_in, off: self.side_in.mix(self.on_side, 0.12), sel: self.side_in, accent: ac, on_accent: self.nav_dark(),
+              // какао тёмное и в светлой теме: выбранная вкладка и цвета «хорошо», «осторожно», «плохо» нужны светлые
+              nav: Rgba::rgb(247, 232, 224), on_nav: Rgba::rgb(58, 37, 31), ok: Rgba::rgb(136, 214, 182), warn: Rgba::rgb(232, 172, 84), danger: Rgba::rgb(250, 162, 153), ..*self }
     }
     fn nav_dark(&self) -> Rgba { Rgba::rgb(74, 47, 40) }
     /// док одинаковый в обеих темах: какао со светлым рядом приложений
@@ -236,9 +238,14 @@ pub struct Canvas {
     pub pm: Pixmap,
     pub s: f32,
     clip: Option<(f32, f32, f32, f32)>,
-    mask: Option<Mask>,
-    clip_stack: Vec<(Option<(f32, f32, f32, f32)>, Option<Mask>)>,
+    /// маска обрезки и её прямоугольник в точках: нужна только фигурам на границе, живёт между кадрами
+    mask: Option<((i32, i32, i32, i32), Mask)>,
+    clip_stack: Vec<Option<(f32, f32, f32, f32)>>,
 }
+
+/// как рисовать фигуру при текущей обрезке
+#[derive(Clone, Copy, PartialEq)]
+enum Cut { Whole, Masked, Outside }
 
 fn paint(c: Rgba) -> Paint<'static> {
     let mut p = Paint::default();
@@ -265,6 +272,23 @@ pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::P
     pb.finish()
 }
 
+/// цвет с умноженной прозрачностью, если точка закрыта на долю k
+fn premul(c: Rgba, k: f32) -> [u32; 4] {
+    let a = c.3 as f32 * k;
+    let m = |v: u8| (v as f32 * a / 255.0 + 0.5) as u32;
+    [m(c.0), m(c.1), m(c.2), (a + 0.5) as u32]
+}
+
+/// положить цвет q поверх точек d: по два канала за одно умножение, деление на 255 точное, с округлением
+fn over(d: &mut [u8], q: [u32; 4]) {
+    let (inv, q) = (255 - q[3], q[0] | q[1] << 8 | q[2] << 16 | q[3] << 24);
+    let mul = |v: u32| { let v = v * inv + 0x80_0080; ((v + (v >> 8 & 0xFF_00FF)) >> 8) & 0xFF_00FF };
+    for d in d.chunks_exact_mut(4) {
+        let v = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        d.copy_from_slice(&(q + mul(v & 0xFF_00FF) + (mul(v >> 8 & 0xFF_00FF) << 8)).to_le_bytes());
+    }
+}
+
 impl Canvas {
     pub fn new(w: u32, h: u32, s: f32) -> Self {
         Canvas { pm: Pixmap::new(w.max(1), h.max(1)).unwrap(), s, clip: None, mask: None, clip_stack: Vec::new() }
@@ -283,7 +307,7 @@ impl Canvas {
 
     /// ограничить рисование прямоугольником (вложенно: пересечение с текущим)
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.clip_stack.push((self.clip, self.mask.take()));
+        self.clip_stack.push(self.clip);
         let r = match self.clip {
             Some((cx, cy, cw, ch)) => {
                 let x0 = x.max(cx);
@@ -294,24 +318,63 @@ impl Canvas {
             }
             None => (x, y, w, h),
         };
-        self.set_clip(Some(r));
+        self.clip = Some(r);
     }
-
-    /// текущая маска обрезки (для прямого вывода картинок в pm)
-    pub fn clip_mask(&self) -> Option<Mask> { self.mask.clone() }
 
     pub fn pop_clip(&mut self) {
-        (self.clip, self.mask) = self.clip_stack.pop().unwrap_or_default();
+        self.clip = self.clip_stack.pop().unwrap_or_default();
     }
 
-    fn set_clip(&mut self, c: Option<(f32, f32, f32, f32)>) {
-        self.clip = c;
-        self.mask = c.and_then(|(x, y, w, h)| {
-            let mut m = Mask::new(self.pm.width(), self.pm.height())?;
-            let r = Rect::from_xywh(x * self.s, y * self.s, w.max(0.01) * self.s, h.max(0.01) * self.s)?;
-            m.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
-            Some(m)
-        });
+    /// Точки, которые обрезка оставляет видимыми (левый верх включая, правый низ исключая)
+    fn clip_px(&self) -> (i32, i32, i32, i32) {
+        let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
+        let Some((x, y, w, h)) = self.clip else { return (0, 0, pw, ph) };
+        let e = |v: f32, m: i32| ((v * self.s).round() as i32).clamp(0, m);
+        (e(x, pw), e(y, ph), e(x + w, pw), e(y + h, ph))
+    }
+
+    /// Маска во всё окно замедляет каждую фигуру в разы, поэтому готовим её, только если фигуру (границы в точках) и правда режет
+    fn cut(&mut self, l: f32, t: f32, r: f32, b: f32) -> Cut {
+        if self.clip.is_none() { return Cut::Whole; }
+        let k @ (x0, y0, x1, y1) = self.clip_px();
+        if x1 <= x0 || y1 <= y0 || r <= x0 as f32 || b <= y0 as f32 || l >= x1 as f32 || t >= y1 as f32 { return Cut::Outside; }
+        let (pw, ph) = (self.pm.width(), self.pm.height());
+        // край окна режет и без маски
+        if (l >= x0 as f32 || x0 == 0) && (t >= y0 as f32 || y0 == 0) && (r <= x1 as f32 || x1 == pw as i32) && (b <= y1 as f32 || y1 == ph as i32) { return Cut::Whole; }
+        if !matches!(&self.mask, Some((m, v)) if *m == k && v.width() == pw && v.height() == ph) {
+            let Some(mut m) = Mask::new(pw, ph) else { return Cut::Outside };
+            for row in m.data_mut()[y0 as usize * pw as usize..y1 as usize * pw as usize].chunks_exact_mut(pw as usize) { row[x0 as usize..x1 as usize].fill(255); }
+            self.mask = Some((k, m));
+        }
+        Cut::Masked
+    }
+
+    /// границы фигуры в точках с запасом grow (dp) на толщину линии и точкой на сглаживание
+    fn cut_path(&mut self, p: &tiny_skia::Path, grow: f32) -> Cut {
+        let (b, s) = (p.bounds(), self.s);
+        self.cut((b.left() - grow) * s - 1.0, (b.top() - grow) * s - 1.0, (b.right() + grow) * s + 1.0, (b.bottom() + grow) * s + 1.0)
+    }
+
+    fn fill(&mut self, p: &tiny_skia::Path, c: Rgba, rule: FillRule) {
+        let cut = self.cut_path(p, 0.0);
+        if cut == Cut::Outside { return; }
+        let tf = self.tf();
+        self.pm.fill_path(p, &paint(c), rule, tf, self.mask.as_ref().filter(|_| cut == Cut::Masked).map(|m| &m.1));
+    }
+
+    fn stroke(&mut self, p: &tiny_skia::Path, c: Rgba, st: &tiny_skia::Stroke) {
+        // острый угол выступает дальше половины толщины
+        let cut = self.cut_path(p, st.width * st.miter_limit.max(1.0) / 2.0);
+        if cut == Cut::Outside { return; }
+        let tf = self.tf();
+        self.pm.stroke_path(p, &paint(c), st, tf, self.mask.as_ref().filter(|_| cut == Cut::Masked).map(|m| &m.1));
+    }
+
+    /// готовая картинка точка в точку
+    fn put(&mut self, pm: &Pixmap, x: i32, y: i32, opacity: f32) {
+        let cut = self.cut(x as f32, y as f32, (x + pm.width() as i32) as f32, (y + pm.height() as i32) as f32);
+        if cut == Cut::Outside { return; }
+        self.pm.draw_pixmap(x, y, pm.as_ref(), &PixmapPaint { opacity, ..Default::default() }, Transform::identity(), self.mask.as_ref().filter(|_| cut == Cut::Masked).map(|m| &m.1));
     }
 
     pub fn clip_rect_phys(&self) -> (i32, i32, i32, i32) {
@@ -322,38 +385,79 @@ impl Canvas {
         }
     }
 
-    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
-        if let Some(r) = Rect::from_xywh(x, y, w, h) {
-            let tf = self.tf();
-            self.pm.fill_rect(r, &paint(c), tf, self.mask.as_ref());
-        }
-    }
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) { self.rrect(x, y, w, h, 0.0, c); }
 
+    /// Скруглённый прямоугольник: из них состоит почти весь интерфейс, поэтому без общего растеризатора.
+    /// Середина заливается сплошь, доля закрытой точки считается только на кромке
     pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
-        if c.3 == 0 { return; }
-        if let Some(p) = rrect_path(x, y, w, h, r) {
-            let tf = self.tf();
-            self.pm.fill_path(&p, &paint(c), FillRule::Winding, tf, self.mask.as_ref());
+        if c.3 == 0 || !(w > 0.0 && h > 0.0) { return; }
+        let s = self.s;
+        let (l, t, rt, b) = (x * s, y * s, (x + w) * s, (y + h) * s);
+        let r = (r * s).min((rt - l) / 2.0).min((b - t) / 2.0).max(0.0);
+        let (x0, y0, x1, y1) = self.clip_px();
+        let (x0, y0, x1, y1) = (x0.max(l.floor() as i32), y0.max(t.floor() as i32), x1.min(rt.ceil() as i32), y1.min(b.ceil() as i32));
+        if x1 <= x0 || y1 <= y0 { return; }
+        let pw = self.pm.width() as usize;
+        let src = |k: f32| premul(c, k);
+        let full = src(1.0);
+        let solid = full.map(|v| v as u8);
+        for (py, row) in (y0..y1).zip(self.pm.data_mut()[y0 as usize * pw * 4..].chunks_exact_mut(pw * 4)) {
+            let cy = py as f32 + 0.5;
+            let ky = (b.min(py as f32 + 1.0) - t.max(py as f32)).clamp(0.0, 1.0);
+            // насколько строка зашла в скругление и где на ней начинается сплошная середина
+            let dy = (t + r - cy).max(cy - (b - r)).max(0.0);
+            let inset = if dy > 0.0 { r - (r * r - (dy + 0.5).powi(2)).max(0.0).sqrt() + 1.0 } else { 0.0 };
+            let m0 = ((l + inset).ceil() as i32).clamp(x0, x1);
+            let m1 = ((rt - inset).floor() as i32).clamp(m0, x1);
+            let mut edge = |row: &mut [u8], px: i32| {
+                let cx = px as f32 + 0.5;
+                let dx = (l + r - cx).max(cx - (rt - r)).max(0.0);
+                let k = if dx > 0.0 && dy > 0.0 { (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) }
+                    else { (rt.min(px as f32 + 1.0) - l.max(px as f32)).clamp(0.0, 1.0) * ky };
+                if k > 0.0 { over(&mut row[px as usize * 4..][..4], src(k)); }
+            };
+            for px in (x0..m0).chain(m1..x1) { edge(row, px); }
+            let mid = &mut row[m0 as usize * 4..m1 as usize * 4];
+            if ky >= 1.0 && full[3] == 255 { for d in mid.chunks_exact_mut(4) { d.copy_from_slice(&solid); } } else { over(mid, src(ky)); }
         }
     }
 
     pub fn rrect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
         if let Some(p) = rrect_path(x, y, w, h, r) {
-            let tf = self.tf();
             let st = tiny_skia::Stroke { width, ..Default::default() };
-            self.pm.stroke_path(&p, &paint(c), &st, tf, self.mask.as_ref());
+            self.stroke(&p, c, &st);
         }
     }
 
-    /// мягкая тень под карточкой
+    /// Мягкая тень под карточкой: плотность плавно падает с расстоянием до её края
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32, col: Rgba, a: u8) {
-        let steps = 9;
-        for i in 0..steps {
-            let t = (i + 1) as f32 / steps as f32;
-            let e = spread * t;
-            let alpha = ((a as f32) * (1.0 - t).powf(1.7) / 2.6) as u8;
-            if alpha == 0 { continue; }
-            self.rrect(x - e, y - e + spread * 0.35, w + 2.0 * e, h + 2.0 * e, r + e, col.a(alpha));
+        if !(w > 0.0 && h > 0.0) { return; }
+        let s = self.s;
+        // тень чуть ниже карточки, а гаснуть начинает на столько же внутри себя: снизу не остаётся ровной полосы
+        let (sp, k) = (spread * s, spread * 0.35 * s);
+        let (l, t, rt, b) = (x * s, y * s + k, (x + w) * s, (y + h) * s + k);
+        let r = (r * s).min((rt - l) / 2.0).min((b - t) / 2.0).max(0.0);
+        let col = col.a((a as f32 * 0.74) as u8);
+        const N: usize = 128;
+        let tone: [[u32; 4]; N + 1] = std::array::from_fn(|i| premul(col, (1.0 - i as f32 / N as f32).powf(1.8)));
+        let at = |d: f32| tone[(((d + k) / (sp + k)).clamp(0.0, 1.0) * N as f32) as usize];
+        let (x0, y0, x1, y1) = self.clip_px();
+        let (x0, y0, x1, y1) = (x0.max((l - sp).floor() as i32), y0.max((t - sp).floor() as i32), x1.min((rt + sp).ceil() as i32), y1.min((b + sp).ceil() as i32));
+        if x1 <= x0 || y1 <= y0 { return; }
+        let pw = self.pm.width() as usize;
+        let m = r.max(k);
+        let m0 = ((l + m).ceil() as i32).clamp(x0, x1);
+        let m1 = ((rt - m).floor() as i32).clamp(m0, x1);
+        for (py, row) in (y0..y1).zip(self.pm.data_mut()[y0 as usize * pw * 4..].chunks_exact_mut(pw * 4)) {
+            let cy = py as f32 + 0.5;
+            let qy = (t - cy).max(cy - b) + r;
+            for px in (x0..m0).chain(m1..x1) {
+                let cx = px as f32 + 0.5;
+                let qx = (l - cx).max(cx - rt) + r;
+                let d = qx.max(qy).min(0.0) + (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - r;
+                over(&mut row[px as usize * 4..][..4], at(d));
+            }
+            over(&mut row[m0 as usize * 4..m1 as usize * 4], at(qy - r));
         }
     }
 
@@ -370,22 +474,20 @@ impl Canvas {
             let mut b = PathBuilder::new();
             b.push_path(&p);
             b.push_path(&hole);
-            if let Some(p) = b.finish() { let tf = self.tf(); self.pm.fill_path(&p, &paint(col.a(alpha)), FillRule::EvenOdd, tf, self.mask.as_ref()); }
+            if let Some(p) = b.finish() { self.fill(&p, col.a(alpha), FillRule::EvenOdd); }
         }
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
         if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-            let tf = self.tf();
-            self.pm.fill_path(&p, &paint(c), FillRule::Winding, tf, self.mask.as_ref());
+            self.fill(&p, c, FillRule::Winding);
         }
     }
 
     pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: Rgba) {
         if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-            let tf = self.tf();
             let st = tiny_skia::Stroke { width, ..Default::default() };
-            self.pm.stroke_path(&p, &paint(c), &st, tf, self.mask.as_ref());
+            self.stroke(&p, c, &st);
         }
     }
 
@@ -399,9 +501,8 @@ impl Canvas {
             if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
         }
         if let Some(p) = pb.finish() {
-            let tf = self.tf();
             let st = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-            self.pm.stroke_path(&p, &paint(c), &st, tf, self.mask.as_ref());
+            self.stroke(&p, c, &st);
         }
     }
 
@@ -415,9 +516,8 @@ impl Canvas {
         pb.move_to(pts[0].0, pts[0].1);
         for p in &pts[1..] { pb.line_to(p.0, p.1); }
         if let Some(p) = pb.finish() {
-            let tf = self.tf();
             let st = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-            self.pm.stroke_path(&p, &paint(c), &st, tf, self.mask.as_ref());
+            self.stroke(&p, c, &st);
         }
     }
 
@@ -430,14 +530,12 @@ impl Canvas {
         pb.line_to(pts[pts.len() - 1].0, base);
         pb.close();
         if let Some(p) = pb.finish() {
-            let tf = self.tf();
-            self.pm.fill_path(&p, &paint(c), FillRule::Winding, tf, self.mask.as_ref());
+            self.fill(&p, c, FillRule::Winding);
         }
     }
 
     pub fn path_fill(&mut self, p: &tiny_skia::Path, c: Rgba) {
-        let tf = self.tf();
-        self.pm.fill_path(p, &paint(c), FillRule::Winding, tf, self.mask.as_ref());
+        self.fill(p, c, FillRule::Winding);
     }
 
     /// прозрачность и сдвиг всего кадра по вертикали (анимации появления окон-«слоёв»);
@@ -483,14 +581,12 @@ impl Canvas {
         pb.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, cw, ch).unwrap());
         pb.push_path(&hole);
         let Some(path) = pb.finish() else { return };
-        let tf = self.tf();
-        self.pm.fill_path(&path, &paint(c), FillRule::EvenOdd, tf, self.mask.as_ref());
+        self.fill(&path, c, FillRule::EvenOdd);
     }
 
     pub fn path_stroke(&mut self, p: &tiny_skia::Path, width: f32, c: Rgba) {
-        let tf = self.tf();
         let st = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-        self.pm.stroke_path(p, &paint(c), &st, tf, self.mask.as_ref());
+        self.stroke(p, c, &st);
     }
 
     /// картинка, вписанная в прямоугольник (dp); opacity 0..1
@@ -500,14 +596,12 @@ impl Canvas {
         let px = (x * self.s).round() as i32;
         let py = (y * self.s).round() as i32;
         if pw == img.w() && ph == img.h() {
-            let p = PixmapPaint { opacity, ..Default::default() };
-            self.pm.draw_pixmap(px, py, img.pm.as_ref(), &p, Transform::identity(), self.mask.as_ref());
+            self.put(&img.pm, px, py, opacity);
             return;
         }
         let sc = img.scaled(pw, ph);
         if let Some((_, _, spm)) = sc.as_ref() {
-            let p = PixmapPaint { opacity, ..Default::default() };
-            self.pm.draw_pixmap(px, py, spm.as_ref(), &p, Transform::identity(), self.mask.as_ref());
+            self.put(spm, px, py, opacity);
         }
     }
 
@@ -524,15 +618,16 @@ impl Canvas {
         let mut m = Mask::new(cw, ch).unwrap();
         if let Some(p) = rrect_path(0.0, 0.0, cw as f32, ch as f32, r * self.s) { m.fill_path(&p, FillRule::Winding, true, Transform::identity()); }
         tmp.apply_mask(&m);
-        let mask = self.mask.as_ref();
-        self.pm.draw_pixmap((x * self.s).round() as i32, (y * self.s).round() as i32, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), mask);
+        self.put(&tmp, (x * self.s).round() as i32, (y * self.s).round() as i32, 1.0);
     }
 
     /// картинка с произвольным преобразованием (для питомца: отражение, сжатие)
     pub fn image_tf(&mut self, img: &Img, tf_dp: Transform, opacity: f32) {
         let tf = tf_dp.post_scale(self.s, self.s);
         let p = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        self.pm.draw_pixmap(0, 0, img.pm.as_ref(), &p, tf, self.mask.as_ref());
+        let cut = self.cut(f32::MIN, f32::MIN, f32::MAX, f32::MAX);
+        if cut == Cut::Outside { return; }
+        self.pm.draw_pixmap(0, 0, img.pm.as_ref(), &p, tf, self.mask.as_ref().filter(|_| cut == Cut::Masked).map(|m| &m.1));
     }
 
     // ---------- текст ----------
@@ -666,6 +761,55 @@ pub fn caret_positions(f: F, size: f32, text: &str) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// свой скруглённый прямоугольник не отличить от нарисованного библиотекой
+    #[test]
+    fn rrect_like_library() {
+        for (x, y, w, h, r) in [(3.0, 4.0, 40.0, 30.0, 12.0), (3.3, 4.6, 41.2, 28.7, 9.0), (10.0, 10.0, 20.0, 20.0, 10.0), (5.4, 7.7, 50.0, 0.8, 0.0), (6.1, 5.2, 4.0, 44.0, 2.0), (-8.0, -5.5, 70.0, 40.0, 16.0)] {
+            for c in [Rgba::rgb(74, 47, 40), Rgba(200, 90, 40, 90)] {
+                let (mut a, mut b) = (Canvas::new(80, 80, 1.25), Canvas::new(80, 80, 1.25));
+                for q in [&mut a, &mut b] { q.clear(Rgba::rgb(247, 241, 240)); }
+                a.rrect(x, y, w, h, r, c);
+                b.path_fill(&rrect_path(x, y, w, h, r).unwrap(), c);
+                let d = a.pm.data().iter().zip(b.pm.data()).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                // библиотека различает 4 ступени по высоте, поэтому на кромке расходится до четверти
+                assert!(d <= 52, "{x} {y} {w} {h} {r}: {d}");
+            }
+        }
+    }
+
+    /// тень плавно гаснет вниз от края карточки: без ровной полосы и без скачков
+    #[test]
+    fn shadow_fades() {
+        let mut c = Canvas::new(150, 150, 1.25);
+        c.shadow(20.0, 20.0, 60.0, 50.0, 12.0, 16.0, Rgba::rgb(74, 47, 40), 120);
+        let a = |x: usize, y: usize| c.pm.data()[(y * 150 + x) * 4 + 3];
+        let v: Vec<u8> = (88..116).map(|y| a(62, y)).collect();
+        assert!(v[0] > 60 && v[27] == 0, "{v:?}");
+        assert!(v.windows(2).all(|p| p[0] >= p[1] && p[0] - p[1] <= 12), "{v:?}");
+        assert!(v.windows(5).all(|p| p[0] == 0 || p[0] > p[4] || p[0] < 4), "{v:?}");
+    }
+
+    /// обрезка оставляет внутри то же, что нарисовано без неё, а снаружи — ничего
+    #[test]
+    fn clip_keeps_picture() {
+        let draw = |c: &mut Canvas| {
+            let col = Rgba::rgb(200, 90, 40);
+            for (x, y) in [(2.0, 3.0), (18.5, 14.2), (30.0, 33.3), (60.0, 60.0)] {
+                c.rrect(x, y, 21.0, 13.0, 5.0, col);
+                c.rrect_stroke(x + 1.0, y + 9.0, 17.0, 12.0, 4.0, 2.0, col.a(120));
+                c.polyline(&[(x, y), (x + 9.0, y + 1.0), (x, y + 2.0)], 3.0, col);
+            }
+        };
+        let (mut a, mut b) = (Canvas::new(100, 100, 1.25), Canvas::new(100, 100, 1.25));
+        draw(&mut a);
+        b.push_clip(8.0, 12.0, 40.0, 36.0);
+        draw(&mut b);
+        for (i, (p, q)) in a.pm.data().chunks(4).zip(b.pm.data().chunks(4)).enumerate() {
+            let (x, y) = (i % 100, i / 100);
+            if (10..60).contains(&x) && (15..60).contains(&y) { assert!(p.iter().zip(q).all(|(p, q)| p.abs_diff(*q) <= 1), "{x} {y}: {p:?} {q:?}"); } else { assert_eq!(q, [0; 4], "{x} {y}"); }
+        }
+    }
 
     #[test]
     fn nested_clip_comes_back() {

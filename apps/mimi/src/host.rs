@@ -1359,7 +1359,7 @@ pub fn cost(view: &mut dyn View, w_dp: f32, h_dp: f32, scale: f32, n: u32) -> (f
     let mut t = [Duration::ZERO; 3];
     for _ in 0..n {
         let a = Instant::now();
-        c.clear(crate::gfx::Rgba(0, 0, 0, 0));
+        c.clear(pal().bg);
         t[1] += a.elapsed();
         let a = Instant::now();
         anims.begin();

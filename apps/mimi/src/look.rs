@@ -212,3 +212,33 @@ pub fn tick() {
     set_setting("ThemeAuto", now);
     if d != theme_dark() { std::thread::spawn(move || crate::settings::apply_theme(d)); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// текст читается на своём фоне при любом акценте, в обеих темах и на какао
+    #[test]
+    fn readable() {
+        let lum = |c: Rgba| 0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2);
+        let con = |a: Rgba, b: Rgba| { let (a, b) = (lum(a), lum(b)); (a.max(b) + 0.05) / (a.min(b) + 0.05) };
+        let mut bad = std::collections::BTreeMap::<String, f32>::new();
+        for (_, ac) in SWATCHES { for dark in [false, true] {
+            let m = crate::gfx::palette(dark, *ac);
+            for (n, p) in [("окно", m), ("какао", m.on_cocoa())] {
+                let ok = p.surface.mix(p.ok, 40.0 / 255.0);
+                for (what, fg, bg, min) in [
+                    ("ink/bg", p.ink, p.bg, 7.0), ("ink/surface", p.ink, p.surface, 7.0), ("muted/bg", p.muted, p.bg, 4.5), ("muted/surface", p.muted, p.surface, 4.5), ("muted/hover", p.muted, p.hover, 4.5),
+                    ("faint/bg", p.faint, p.bg, 3.5), ("faint/surface", p.faint, p.surface, 3.5), ("faint/hover", p.faint, p.hover, 3.5),
+                    ("on_accent/accent", p.on_accent, p.accent, 4.5), ("accent/chip", p.accent, p.chip, 4.0), ("accent/surface", p.accent, p.surface, 4.0),
+                    ("on_hero/hero", p.on_hero, p.hero, 4.5), ("danger/surface", p.danger, p.surface, 4.5), ("warn/surface", p.warn, p.surface, 4.5), ("ok/плашка", p.ok, ok, 4.0), ("on_accent/danger", p.on_accent, p.danger, 4.5),
+                    ("on_nav/nav", p.on_nav, p.nav, 7.0), ("on_voice/voice", p.on_voice, p.voice, 7.0),
+                ] {
+                    let k = con(fg, bg);
+                    if k < min { let e = bad.entry(format!("{n} {} {what}", if dark { "тёмная" } else { "светлая" })).or_insert(k); *e = e.min(k); }
+                }
+            }
+        } }
+        assert!(bad.is_empty(), "{bad:#.2?}");
+    }
+}

@@ -12,11 +12,14 @@ use crate::util::*;
 use crate::widgets::*;
 use fs::{BinItem, Drive, Entry};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Номер последнего изменения корзины этим окном: ответ, спрошенный раньше, уже не годится
+static BIN_GEN: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, PartialEq, Debug)]
 enum Loc { Home, Dir(PathBuf), Bin, Search { root: PathBuf, q: String } }
@@ -412,7 +415,7 @@ impl Files {
         let h = self.hwnd;
         host::later(move || {
             fs::recycle(h, &p);
-            host::with_view(h, |v| { let f = unsafe { &mut *(v as *mut dyn View as *mut Files) }; f.reload(); f.bin_full = !fs::bin_is_empty(); });
+            host::with_view(h, |v| { let f = unsafe { &mut *(v as *mut dyn View as *mut Files) }; BIN_GEN.fetch_add(1, Ordering::SeqCst); f.reload(); f.bin_full = !fs::bin_is_empty(); });
             crate::sounds::play_any("recycle");
             host::redraw(h);
         });
@@ -1206,7 +1209,7 @@ impl Files {
                     fs::bin_delete(&items);
                     self.reload();
                 }
-                Confirm::BinEmpty => { fs::bin_empty(self.hwnd); self.reload(); self.bin_full = false; }
+                Confirm::BinEmpty => { fs::bin_empty(self.hwnd); BIN_GEN.fetch_add(1, Ordering::SeqCst); self.reload(); self.bin_full = false; }
             }
         }
         if button(ui, x + 440.0 - 262.0, y + 140.0, 116.0, 40.0, "Отмена", Btn::Soft) || ui.key(VK_ESCAPE) { close = true; }
@@ -1255,7 +1258,6 @@ fn open_away(path: PathBuf, dir: Option<String>) {
 impl View for Files {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
-        ui.c.clear(p.bg);
         {
             let mut d = self.drop.borrow_mut();
             d.targets.clear();
@@ -1321,8 +1323,19 @@ impl View for Files {
             if self.rename.is_none() && fs::dir_mtime(d) != self.mtime { self.reload(); return true; }
         }
         if matches!(self.loc, Loc::Bin) { return false; }
-        let full = !fs::bin_is_empty();
-        if full != self.bin_full { self.bin_full = full; return true; }
+        // Windows обходит корзины всех дисков, со спящим диском это секунды: спрашиваем в стороне, ответ берём в следующий раз
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        static SAW: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+        let gen = BIN_GEN.load(Ordering::SeqCst);
+        let saw = SAW.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|s| s.0 == gen).map(|s| s.1);
+        if !BUSY.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                let full = !fs::bin_is_empty();
+                *SAW.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, full));
+                BUSY.store(false, Ordering::SeqCst);
+            });
+        }
+        if let Some(full) = saw.filter(|&f| f != self.bin_full) { self.bin_full = full; return true; }
         false
     }
 

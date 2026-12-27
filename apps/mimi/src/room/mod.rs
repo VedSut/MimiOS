@@ -360,7 +360,6 @@ impl Room {
 impl View for Room {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
-        ui.c.clear(p.bg);
         chrome(ui, 0.0);
         let sh = self.sh.clone();
         let Ok(mut s) = sh.lock() else { return };

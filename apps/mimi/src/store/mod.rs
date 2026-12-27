@@ -30,8 +30,8 @@ struct Shared {
     jobs: Vec<Job>, cancel: Vec<Arc<AtomicBool>>,
     /// спрашиваю разработчиков; у кого узнать не вышло
     asking: bool, lost: Vec<&'static str>,
-    /// свежий взгляд на установленное из рабочего потока
-    seen: Option<Seen>,
+    /// свежий взгляд на установленное из рабочего потока; looking — он ещё смотрит
+    seen: Option<Seen>, looking: bool,
 }
 
 pub struct Store {
@@ -94,7 +94,7 @@ fn blank((have, old): Seen) -> Store {
     let n = CATALOG.len();
     Store {
         hwnd: std::ptr::null_mut(), cat: None, q: TextEdit::default(), sc: Scroll::default(), icons: (0..n).map(|_| None).collect(), have, old,
-        sh: Arc::new(Mutex::new(Shared { jobs: vec![Job::Idle; n], cancel: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(), asking: false, lost: Vec::new(), seen: None })),
+        sh: Arc::new(Mutex::new(Shared { jobs: vec![Job::Idle; n], cancel: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(), asking: false, lost: Vec::new(), seen: None, looking: false })),
         shown_at: 0.0, theme_msg: 0, updates: false, page_msg: 0, news: Arc::new(Mutex::new(None)), asked: false, prev: None, back: Default::default(),
     }
 }
@@ -706,7 +706,6 @@ impl Store {
 impl View for Store {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
-        ui.c.clear(p.bg);
         chrome(ui, SIDE);
         self.sidebar(ui);
         let (cx, cy, cw, ch) = (SIDE, 48.0, ui.w - SIDE, ui.h - 48.0);
@@ -717,7 +716,11 @@ impl View for Store {
         if t < 1.0 { ui.animate(); }
         let mut y = cy + 8.0 - off + (1.0 - t) * 12.0;
         let q = self.q.text.trim().to_lowercase();
-        if let Some((have, old)) = self.sh.lock().ok().and_then(|mut s| s.seen.take()) { self.have = have; self.old = old; }
+        if let Some((have, old)) = self.sh.lock().ok().and_then(|mut s| s.seen.take()) {
+            self.have = have;
+            self.old = old;
+            if let Ok(mut s) = self.sh.lock() { for (i, j) in s.jobs.iter_mut().enumerate() { if *j == Job::Done && self.have[i].is_some() { *j = Job::Idle; } } }
+        }
         if self.updates && !self.asked { self.ask_news(); self.ask_apps(3600); }
         let title = if self.updates { "Обновления".to_string() } else if !q.is_empty() { "Поиск".to_string() } else { self.cat.map(|c| c.title().to_string()).unwrap_or_else(|| "Все программы".into()) };
         let img = art::get(art::Pose::Hello);
@@ -786,12 +789,16 @@ impl View for Store {
         // после установки (и если поставили мимо магазина) обновить отметки
         let busy = self.sh.lock().map(|s| s.jobs.iter().any(|j| matches!(j, Job::Waiting | Job::Saving | Job::Installing | Job::Done))).unwrap_or(false);
         if busy || host::now() - self.shown_at > 2.0 {
-            let (have, old) = scan();
-            if have != self.have || old != self.old {
-                self.have = have;
-                self.old = old;
-                if let Ok(mut s) = self.sh.lock() { for (i, j) in s.jobs.iter_mut().enumerate() { if *j == Job::Done && self.have[i].is_some() { *j = Job::Idle; } } }
-                return true;
+            // список программ читается десятки миллисекунд: в потоке окна прокрутка бы спотыкалась
+            let looking = self.sh.lock().map(|mut s| std::mem::replace(&mut s.looking, true)).unwrap_or(true);
+            if !looking {
+                let (sh, h, was) = (self.sh.clone(), self.hwnd as isize, (self.have.clone(), self.old.clone()));
+                std::thread::spawn(move || {
+                    let now = scan();
+                    let Ok(mut s) = sh.lock() else { return };
+                    s.looking = false;
+                    if now != was { s.seen = Some(now); drop(s); host::redraw(h as HWND); }
+                });
             }
         }
         // ход обновления MimiOS
@@ -832,6 +839,27 @@ mod tests {
         let j = r#"{"assets":[{"browser_download_url":"https://x/qbittorrent_5.3.2_lt12_x64_setup.exe"},{"browser_download_url": "https://x/qbittorrent_5.3.2_x64_setup.exe"}]}"#;
         assert_eq!(asset(j, "qbittorrent_*_x64_setup.exe").unwrap(), "https://x/qbittorrent_5.3.2_x64_setup.exe");
         assert_eq!(asset(j, "vlc-*.exe"), None);
+    }
+
+    /// цена кадра по вкладкам при окне во весь экран 2560×1440: frame_cost --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn frame_cost() {
+        let mut s = blank((vec![Some("x.exe".into()); CATALOG.len()], vec![None; CATALOG.len()]));
+        s.shown_at = -10.0;
+        for cat in std::iter::once(None).chain(Cat::ALL.map(Some)) {
+            s.cat = cat;
+            s.sc.reset();
+            host::cost(&mut s, 2048.0, 1152.0, 1.25, 2);
+            println!("{cat:?}: {:.1?} мс (рисование, очистка, вывод)", host::cost(&mut s, 2048.0, 1152.0, 1.25, 20));
+            let mut c = crate::gfx::Canvas::new(2560, 1440, 1.25);
+            let t = std::time::Instant::now();
+            for _ in 0..20 { c.shadow(400.0, 300.0, 315.0, 160.0, 22.0, 10.0, crate::gfx::Rgba::rgb(74, 47, 40), 34); }
+            if cat.is_none() { println!("тень карточки: {:.2?}", t.elapsed() / 20); }
+        }
+        let t = std::time::Instant::now();
+        scan();
+        println!("поиск установленных: {:.1?}", t.elapsed());
     }
 
     /// картинки для глаз: MIMI_SHOTS=папка

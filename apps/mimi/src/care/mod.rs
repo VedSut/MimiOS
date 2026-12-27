@@ -569,7 +569,6 @@ impl View for Care {
     fn frame(&mut self, ui: &mut Ui) {
         self.take();
         let p = ui.p;
-        ui.c.clear(p.bg);
         chrome(ui, 0.0);
         self.tabs(ui);
         let (cy, ch) = (64.0, ui.h - 64.0);

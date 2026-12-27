@@ -325,7 +325,7 @@ pub fn toggle(ui: &mut Ui, x: f32, y: f32, on: bool) -> bool {
     let kx = x + h / 2.0 + (w - h) * t;
     let down = hov && ui.inp.down;
     let kr = if down { 11.5 } else { 10.5 };
-    ui.c.circle(kx, y + h / 2.0, kr, if p.dark { p.on_accent.mix(p.ink, 1.0 - t * 0.85) } else { Rgba::rgb(255, 255, 255) });
+    ui.c.circle(kx, y + h / 2.0, kr, if p.dark { p.on_accent.mix(p.ink, 1.0 - t) } else { Rgba::rgb(255, 255, 255) });
     if hov { ui.cursor(Cursor::Hand); }
     ui.clicked(x, y, w, h)
 }
@@ -629,7 +629,8 @@ pub fn scroll_begin(ui: &mut Ui, sid: u64, sc: &mut Scroll, x: f32, y: f32, w: f
     }
     sc.target = sc.target.clamp(0.0, sc.max());
     if (sc.y - sc.target).abs() > 0.5 {
-        sc.y += (sc.target - sc.y) * 0.35;
+        // по времени, а не по кадрам: на 60 и 240 Гц прокрутка одинаковая
+        sc.y += (sc.target - sc.y) * (1.0 - (-ui.dt / 0.035).exp());
         ui.animate();
     } else {
         sc.y = sc.target;

@@ -126,7 +126,7 @@ pub fn load() -> Option<Weather> {
     let t = crate::sys::http::get_text("https://wttr.in/?format=%t|%f|%C|%l|%x&lang=ru&m", None).ok()?;
     let f: Vec<&str> = t.trim().split('|').collect();
     if f.len() < 5 || t.contains('<') { return None; }
-    let clean = |s: &str| s.trim().trim_start_matches('+').replace("°C", "°");
+    let clean = |s: &str| s.trim().trim_start_matches('+').replace("°C", "°").replace("-0°", "0°");
     let place = f[3].split(',').next().unwrap_or("").trim().to_string();
     let w = Weather { temp: clean(f[0]), feels: clean(f[1]), text: f[2].trim().to_string(), place, sym: f[4].trim().to_string() };
     crate::wall::outside(kind(&w.text, &w.sym));

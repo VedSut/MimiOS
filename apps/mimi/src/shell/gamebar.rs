@@ -186,7 +186,7 @@ impl View for Bar {
         let base = ui.p;
         let (bg, tray) = base.dock();
         // красный светлой темы рассчитан на белый текст, а на какао он тёмный
-        let p = crate::gfx::Pal { danger: Rgba::rgb(240, 138, 128), bg: bg.a(255), ..base.on_cocoa() };
+        let p = crate::gfx::Pal { bg: bg.a(255), ..base.on_cocoa() };
         ui.p = p;
         let n = self.m.now;
         let (w, h) = (ui.w - SH * 2.0, ui.h - SH * 2.0);

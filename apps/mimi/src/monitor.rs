@@ -537,7 +537,6 @@ fn plot(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, s: &[f32], mx: f32, col: Rg
 impl View for Monitor {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
-        ui.c.clear(p.bg);
         chrome(ui, 0.0);
         self.tabs(ui);
         let (x, y, w, h) = (20.0, 66.0, ui.w - 40.0, ui.h - 66.0 - 20.0);
