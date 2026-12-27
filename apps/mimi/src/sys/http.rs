@@ -120,6 +120,15 @@ pub fn download(url: &str, to: &std::path::Path, mut progress: impl FnMut(u64, O
     std::fs::rename(&tmp, to).map_err(|e| e.to_string())
 }
 
+/// скачать с места from; sink(место в файле, кусок). Сервер без докачки присылает всё сначала: место снова пойдёт с нуля
+#[allow(dead_code)] // зовёт apps/usb, который берёт этот файл через #[path]
+pub fn stream(url: &str, from: u64, mut sink: impl FnMut(u64, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
+    let (_s, _c, req, code, _) = talk(url, &range, None)?;
+    let mut at = match code { 206 => from, 200 => 0, c => return Err(format!("Сервер ответил {c}")) };
+    read_all(&req, |b| { sink(at, b)?; at += b.len() as u64; Ok(()) })
+}
+
 /// значение "key": "…" из JSON (простой поиск, без разбора всего документа)
 pub fn json_strings(json: &str, key: &str) -> Vec<String> {
     let pat = format!("\"{key}\"");
