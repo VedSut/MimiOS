@@ -279,6 +279,14 @@ pub fn create() -> HWND {
 /// GUID_SESSION_DISPLAY_STATUS: горит ли экран
 pub const DISPLAY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
+/// под каким окном держаться: экскурсия или установщик при первом входе, иначе поверх всех
+fn under() -> HWND {
+    crate::shell::tour::window().unwrap_or_else(|| {
+        let h = unsafe { FindWindowW(wide("MimiSetupWnd").as_ptr(), std::ptr::null()) };
+        if h.is_null() { HWND_TOPMOST } else { h }
+    })
+}
+
 fn place(h: HWND) {
     host::with_view(h, |v| {
         let p = unsafe { &mut *(v as *mut dyn View as *mut Pet) };
@@ -286,7 +294,7 @@ fn place(h: HWND) {
         let x = p.x as i32 - w / 2;
         let y = p.y as i32 - hh + p.low() as i32;
         p.last_pos = (x, y);
-        unsafe { SetWindowPos(h, crate::shell::tour::window().unwrap_or(HWND_TOPMOST), x, y, w, hh, SWP_NOACTIVATE); }
+        unsafe { SetWindowPos(h, under(), x, y, w, hh, SWP_NOACTIVATE); }
     });
 }
 
@@ -1525,7 +1533,7 @@ impl View for Pet {
         // окно двигаем, только когда Mimi правда сместилась
         if self.last_pos != (x, y) {
             self.last_pos = (x, y);
-            unsafe { SetWindowPos(hwnd, crate::shell::tour::window().unwrap_or(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE); }
+            unsafe { SetWindowPos(hwnd, under(), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE); }
         }
         if self.dark || self.locked { return false; }
         // за мышью и окном Mimi едет в каждом кадре монитора, а рисуется реже

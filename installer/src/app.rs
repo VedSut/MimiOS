@@ -1731,7 +1731,7 @@ impl App {
             let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
             let rows = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0).len() + (self.screen == Screen::PostDone) as usize;
             c.rrect(x, y0, w, 55.0 + 19.0 * rows.min(5) as f32, 16.0, DANGER_CHIP);
-            c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, "Эти драйверы не установились, их нужно поставить заново:");
+            c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, if self.screen == Screen::PostDone { "Без драйвера остались, поставь его вручную:" } else { "Эти драйверы не установились, их нужно поставить заново:" });
             let mut lines = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0);
             // при первом входе файлы остаются на диске: говорим, где их взять
             let room = if self.screen == Screen::PostDone { 4 } else { 5 };
