@@ -309,7 +309,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 { let m = logical(pt.x, pt.y); with_app(|a| a.mouse = m); }
-            if with_app(|a| a.tick()).is_some() { after_input(hwnd); }
+            if with_app(|a| { a.tick(); a.due() }) == Some(true) { after_input(hwnd); }
             0
         }
         WM_LBUTTONDOWN => {

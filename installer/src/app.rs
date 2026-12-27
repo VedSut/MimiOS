@@ -47,7 +47,7 @@ pub struct Line { pub key: &'static str, pub text: &'static str }
 
 fn line(s: Screen) -> Line {
     let (key, text) = match s {
-        Screen::Welcome => ("hello", "Привет! Я Мими. Помогу поставить систему, это совсем быстро!"),
+        Screen::Welcome => ("hello", "Привет! Я Mimi. Помогу поставить систему, это совсем быстро!"),
         Screen::Drivers => ("drivers", "Если нужны свои драйверы, добавь их здесь. А если нет, просто жми дальше."),
         Screen::Check => ("check", "Сейчас быстро проверю компьютер, чтобы ничего не сломалось на полпути."),
         Screen::Disk => ("disk", "Теперь выбери диск, на который ставим систему."),
@@ -62,7 +62,7 @@ fn line(s: Screen) -> Line {
         Screen::Error => ("error", "Ой... Что-то пошло не так. Давай посмотрим, в чём дело."),
         Screen::Repair => ("repair", "Что-то сломалось? Не страшно, сейчас починим. Выбери, что сделать."),
         Screen::Post => ("firstlogon", "С возвращением! Осталось чуть-чуть: ставлю программы и навожу красоту."),
-        Screen::PostDone => ("welcome", "Всё готово! Добро пожаловать в МимиОС. Хорошего тебе дня!"),
+        Screen::PostDone => ("welcome", "Всё готово! Добро пожаловать в MimiOS. Хорошего тебе дня!"),
     };
     Line { key, text }
 }
@@ -165,8 +165,8 @@ pub fn draw_side(c: &mut Canvas) {
     let f = Fonts::load();
     c.clear(BG);
     let (cx, cy) = (LW / 2.0, LH / 2.0);
-    c.soft_shadow(cx - 300.0, cy - 100.0, 600.0, 200.0, 32.0, 22.0, 34);
-    c.rrect(cx - 300.0, cy - 100.0, 600.0, 200.0, 32.0, CARD);
+    c.soft_shadow(cx - 300.0, cy - 108.0, 600.0, 220.0, 32.0, 22.0, 34);
+    c.rrect(cx - 300.0, cy - 108.0, 600.0, 220.0, 32.0, CARD);
     c.text_center(&f.extrabold, 30.0, cx, cy - 30.0, INK, "Установка идёт на другом экране");
     c.text_center(&f.medium, 19.0, cx, cy + 6.0, MUTED, "Щёлкни здесь или нажми F8, чтобы перенести её сюда");
     c.rrect(cx - 95.0, cy + 30.0, 190.0, 46.0, 23.0, ACCENT);
@@ -175,7 +175,7 @@ pub fn draw_side(c: &mut Canvas) {
 
 const MIMI_H: f32 = 560.0;
 /// высота спрайта и «обрезан нижним краем экрана» (поясные арты как в визуальных новеллах)
-const FACE_H: [(f32, bool); 4] = [(MIMI_H, false), (500.0, true), (MIMI_H, false), (590.0, true)];
+const FACE_H: [(f32, bool); 4] = [(MIMI_H, false), (460.0, true), (MIMI_H, false), (590.0, true)];
 const CX0: f32 = 520.0;
 const CY0: f32 = 112.0;
 const CX1: f32 = 1224.0;
@@ -929,6 +929,11 @@ impl App {
         }
     }
 
+    /// Пора ли рисовать кадр. Пока ставится система, Mimi двигается вдвое реже: процессор нужнее распаковке
+    pub fn due(&self) -> bool {
+        self.quit || self.screen_cmd.is_some() || !matches!(self.screen, Screen::Installing | Screen::Post) || !self.typing_done() || self.imgs.at.elapsed().as_millis() >= 55
+    }
+
     // ------------------------------------------------------------ отрисовка
 
     fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, a: Act) {
@@ -944,12 +949,14 @@ impl App {
         let w = c.text_width(&self.fonts.semibold, 19.0, label) + 56.0;
         let h = 50.0;
         let (bg, fg) = match (primary, a) {
-            (true, Act::Install) => (DANGER, CARD),
+            // пока меняется разметка, кнопки не отвечают
+            _ if self.screen == Screen::Disk && !self.panel && self.disk_busy() => (WELL, MUTED),
+            (true, Act::Install) | (false, Act::AskYes) => (DANGER, CARD),
             (true, _) => (ACCENT, CARD),
             (false, _) => (CHIP, ACCENT),
         };
         if self.focused(a) {
-            c.rrect_stroke(x - 4.0, y - 4.0, w + 8.0, h + 8.0, 29.0, 2.0, ACCENT.alpha(140));
+            c.rrect_stroke(x - 4.0, y - 4.0, w + 8.0, h + 8.0, 29.0, 2.0, ACCENT);
         }
         c.rrect(x, y, w, h, 25.0, bg);
         c.text_center(&self.fonts.semibold, 19.0, x + w / 2.0, y + 32.0, fg, label);
@@ -974,7 +981,7 @@ impl App {
         if let Some(i) = ORDER.iter().position(|x| *x == self.screen) {
             for k in 0..ORDER.len() {
                 let x = 1224.0 - (ORDER.len() - k) as f32 * 54.0 + 12.0;
-                c.rrect(x, 52.0, 42.0, 8.0, 4.0, if k <= i { ACCENT } else { Rgba::rgb(226, 211, 206) });
+                c.rrect(x, 52.0, 42.0, 8.0, 4.0, if k <= i { ACCENT } else { OFF });
             }
         }
 
@@ -982,7 +989,7 @@ impl App {
         {
             let label = if self.mons.len() > 1 { format!("Экран {} из {}", self.mon + 1, self.mons.len()) } else { "Экран".to_string() };
             let w = c.text_width(&f.semibold, 15.0, &label) + 54.0;
-            if self.focused(Act::Screens) { c.rrect_stroke(CX0 - 3.0, 37.0, w + 6.0, 40.0, 20.0, 2.0, ACCENT.alpha(140)); }
+            if self.focused(Act::Screens) { c.rrect_stroke(CX0 - 3.0, 37.0, w + 6.0, 40.0, 20.0, 2.0, ACCENT); }
             c.rrect(CX0, 40.0, w, 34.0, 17.0, CHIP);
             c.rrect_stroke(CX0 + 16.0, 49.0, 18.0, 12.0, 3.0, 1.8, ACCENT);
             c.rrect(CX0 + 21.0, 63.5, 8.0, 2.0, 1.0, ACCENT);
@@ -994,13 +1001,15 @@ impl App {
         let fc = face(self.screen);
         let (fh, cut) = FACE_H[fc as usize];
         // Mimi выглядывает из розовой карточки, которая уходит за нижний край
-        c.rrect(56.0, 206.0, 420.0, LH - 206.0 + 60.0, 32.0, Rgba::rgb(248, 210, 218));
+        // на экранах 4:3 под разметкой остаётся поле: Mimi стоит на нижнем крае окна, а не висит над ним
+        let low = c.oy / c.s;
+        c.rrect(56.0, 206.0 + low, 420.0, LH - 206.0 + 60.0, 32.0, HERO);
         let talking = !self.typing_done() && t > 0.2;
         let dt = self.imgs.at.elapsed().as_secs_f32();
         self.imgs.at = Instant::now();
         if self.imgs.last != Some(fc) { self.imgs.last = Some(fc); self.imgs.changed = Instant::now(); self.imgs.life.bump(1.0); }
         let since = self.imgs.changed.elapsed().as_secs_f32();
-        let (hx, hy) = (290.0, LH - fh * 0.82);
+        let (hx, hy) = (290.0, LH + low - fh * 0.82);
         let (dx, dy) = (self.mouse.0 - hx, self.mouse.1 - hy);
         let on = self.mouse.0 > -200.0 && self.mouse.0 < LW + 200.0;
         let inp = Input {
@@ -1017,8 +1026,8 @@ impl App {
             d.prepare(fh * c.s);
             let lw = d.size().0 * fh / 500.0;
             // поясной арт выходит из-за нижнего края
-            let feet = if cut { LH + 14.0 } else { LH - 36.0 };
-            if !cut { c.rrect(290.0 - lw * 0.3, LH - 50.0, lw * 0.6, 14.0, 7.0, Rgba(74, 47, 40, 40)); }
+            let feet = low + if cut { LH + 14.0 } else { LH - 36.0 };
+            if !cut { c.rrect(290.0 - lw * 0.3, LH + low - 50.0, lw * 0.6, 14.0, 7.0, Rgba(74, 47, 40, 40)); }
             c.doll(d, 290.0, feet, fh, (1.0 + e * 0.7, 1.0 - e), &motion);
         }
 
@@ -1078,7 +1087,7 @@ impl App {
         if self.mode != Mode::FirstLogon {
             let hint = if self.can_leave() { "Esc — выйти · Shift+F10 — командная строка" } else { "Shift+F10 — командная строка" };
             let w = c.text_width(&self.fonts.medium, 14.0, hint);
-            c.text(&self.fonts.medium, 14.0, CX1 - w, LH - 20.0, MUTED, hint);
+            c.text(&self.fonts.medium, 14.0, CX1 - w, LH + low - 20.0, MUTED, hint);
         }
 
         if self.ask.is_some() { self.draw_ask(c); }
@@ -1096,7 +1105,7 @@ impl App {
         self.hits.clear();
         self.focusables.clear();
         let f = self.fonts;
-        let (w, h) = (820.0, 508.0);
+        let (w, h) = (820.0, 530.0);
         let (x, y) = ((LW - w) / 2.0, (LH - h) / 2.0);
         c.rrect(-2000.0, -2000.0, LW + 4000.0, LH + 4000.0, 0.0, Rgba(51, 33, 28, 110));
         c.soft_shadow(x, y, w, h, 32.0, 26.0, 60);
@@ -1118,24 +1127,25 @@ impl App {
                 let (mx, my, mw, mh) = (ox + (m.x - l) as f32 * k + 4.0, oy + (m.y - t) as f32 * k + 4.0, m.w as f32 * k - 8.0, m.h as f32 * k - 8.0);
                 let on = i == self.mon;
                 let a = Act::Mon(i);
-                if self.focused(a) { c.rrect_stroke(mx - 4.0, my - 4.0, mw + 8.0, mh + 8.0, 18.0, 2.0, ACCENT.alpha(140)); }
+                if self.focused(a) { c.rrect_stroke(mx - 4.0, my - 4.0, mw + 8.0, mh + 8.0, 18.0, 2.0, ACCENT); }
                 c.rrect(mx, my, mw, mh, 14.0, if on { ACCENT } else { CARD });
                 if !on { c.rrect_stroke(mx, my, mw, mh, 14.0, 1.5, LINE); }
-                let cx = mx + mw / 2.0;
-                c.text_center(&f.extrabold, 34.0, cx, my + mh / 2.0 + 2.0, if on { CARD } else { INK }, &(i + 1).to_string());
-                c.text_center(&f.semibold, 13.5, cx, my + mh / 2.0 + 25.0, if on { CARD } else { MUTED }, &format!("{} × {}", m.w, m.h));
-                if !m.name.is_empty() && mw > 150.0 { c.text_center(&f.medium, 12.0, cx, my + mh / 2.0 + 43.0, if on { CARD } else { MUTED }, &m.name); }
+                let named = !m.name.is_empty() && mw > 150.0;
+                let (cx, cy) = (mx + mw / 2.0, my + mh / 2.0 - if named { 9.0 } else { 0.0 });
+                c.text_center(&f.extrabold, 34.0, cx, cy + 2.0, if on { CARD } else { INK }, &(i + 1).to_string());
+                c.text_center(&f.semibold, 14.0, cx, cy + 25.0, if on { CARD } else { MUTED }, &format!("{} × {}", m.w, m.h));
+                if named { c.text_center(&f.medium, 13.0, cx, cy + 44.0, if on { CARD } else { MUTED }, &c.ellipsize(&f.medium, 13.0, &m.name, mw - 16.0)); }
                 self.hit(mx, my, mw, mh, a);
             }
         }
         // разрешение выбранного экрана
-        let ry = y + 326.0;
+        let (ry, by) = (y + 326.0, y + h - 82.0);
         if let Some((at, ..)) = &self.trial {
             let left = 12u64.saturating_sub(at.elapsed().as_secs());
             c.text(&f.semibold, 17.0, x + 44.0, ry + 8.0, INK, "Всё хорошо видно?");
             c.text(&f.medium, 15.0, x + 44.0, ry + 32.0, MUTED, &format!("Если не ответить, прежнее разрешение вернётся через {left} с"));
-            let bw = self.button(c, x + 44.0, ry + 50.0, "Оставить", true, Act::KeepRes);
-            self.button(c, x + 44.0 + bw + 14.0, ry + 50.0, "Вернуть", false, Act::UndoRes);
+            let bw = self.button(c, x + 44.0, by, "Оставить", true, Act::KeepRes);
+            self.button(c, x + 44.0 + bw + 14.0, by, "Вернуть", false, Act::UndoRes);
             return;
         }
         if let Some(m) = mons.get(self.mon) {
@@ -1147,14 +1157,13 @@ impl App {
                 if rx + tw > x + w - 44.0 { rx = x + 44.0; yy += 40.0; }
                 let on = (*rw as i32, *rh as i32) == (m.w, m.h);
                 let a = Act::Res(i);
-                if self.focused(a) { c.rrect_stroke(rx - 3.0, yy - 3.0, tw + 6.0, 38.0, 19.0, 2.0, ACCENT.alpha(140)); }
+                if self.focused(a) { c.rrect_stroke(rx - 3.0, yy - 3.0, tw + 6.0, 38.0, 19.0, 2.0, ACCENT); }
                 c.rrect(rx, yy, tw, 32.0, 16.0, if on { ACCENT } else { BG });
                 c.text(&f.semibold, 14.0, rx + 14.0, yy + 21.0, if on { CARD } else { INK }, &label);
                 self.hit(rx, yy, tw, 32.0, a);
                 rx += tw + 8.0;
             }
         }
-        let by = y + h - 82.0;
         let bw = self.button(c, x + 44.0, by, "Готово", true, Act::ScreensOk);
         if crate::live(self.mode) { self.button(c, x + 44.0 + bw + 14.0, by, "Найти экраны", false, Act::FindMon); }
         if !self.panel_msg.is_empty() {
@@ -1165,6 +1174,13 @@ impl App {
     }
 
     fn draw_welcome(&mut self, c: &mut Canvas) {
+        for (i, t) in ["Проверю компьютер: диски, память, питание и сеть", "Спрошу, куда ставить. Без твоего согласия ничего не сотру", "Поставлю систему, программы и оформление"].iter().enumerate() {
+            let y = CY0 + 183.0 + i as f32 * 56.0;
+            c.rrect(CX0 + 48.0, y, CX1 - CX0 - 96.0, 48.0, 14.0, WELL);
+            c.circle(CX0 + 76.0, y + 24.0, 13.0, CHIP);
+            c.text_center(&self.fonts.bold, 15.0, CX0 + 76.0, y + 29.0, ACCENT, &(i + 1).to_string());
+            c.text(&self.fonts.semibold, 16.0, CX0 + 104.0, y + 29.5, INK, t);
+        }
         let y = CY1 - 86.0;
         let w = self.button(c, CX0 + 48.0, y, "Начнём", true, Act::Next);
         let label = if self.sound { "Звук включён" } else { "Без звука" };
@@ -1174,9 +1190,9 @@ impl App {
         let f = self.fonts;
         let tw = c.text_width(&f.semibold, 16.0, t);
         let (lx, ly) = (CX1 - 48.0 - tw, y + 32.0);
-        if self.focused(Act::Repair) { c.rrect_stroke(lx - 10.0, y + 6.0, tw + 20.0, 38.0, 19.0, 2.0, ACCENT.alpha(140)); }
+        if self.focused(Act::Repair) { c.rrect_stroke(lx - 10.0, y + 6.0, tw + 20.0, 38.0, 19.0, 2.0, ACCENT); }
         c.text(&f.semibold, 16.0, lx, ly, MUTED, t);
-        c.rrect(lx, ly + 5.0, tw, 1.2, 0.6, Rgba::rgb(214, 194, 188));
+        c.rrect(lx, ly + 5.0, tw, 1.2, 0.6, FAINT);
         self.hit(lx - 10.0, y + 6.0, tw + 20.0, 38.0, Act::Repair);
     }
 
@@ -1249,42 +1265,42 @@ impl App {
         let rh = 42.0;
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         if self.drivers.is_empty() {
-            c.rrect(x, y0, w, rh * 2.0, 16.0, Rgba::rgb(251, 246, 245));
+            c.rrect(x, y0, w, rh * 2.0, 16.0, WELL);
             c.text(&f.semibold, 17.0, x + 20.0, y0 + 36.0, INK, "Папка Drivers на флешке не найдена");
-            c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Положи драйверы (.inf) в X:\\Drivers или выбери папку вручную");
+            c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Создай её и положи туда драйверы (.inf) или выбери другую папку");
         } else {
             let total = self.drivers.len();
             let loaded = self.drivers.iter().filter(|d| d.load == LoadState::Loaded).count();
             let chosen = self.drivers.iter().filter(|d| d.checked).count();
-            let info = format!("Найдено: {total} · В систему: {chosen} · Загружено в установщик: {loaded}");
+            let info = format!("Найдено: {total} · Поставлю в систему: {chosen} · Уже работают здесь: {loaded}");
             c.text(&f.semibold, 14.0, x, y0 + 14.0, MUTED, &info);
             let y1 = y0 + 28.0;
             for (k, i) in (self.drv_scroll..total.min(self.drv_scroll + rows)).enumerate() {
                 let d = self.drivers[i].clone();
                 let ry = y1 + k as f32 * rh;
                 let foc = self.focused(Act::Driver(i));
-                c.rrect(x, ry, w, rh - 6.0, 12.0, if foc { CHIP } else { Rgba::rgb(251, 246, 245) });
+                if foc { c.rrect_stroke(x - 3.0, ry - 3.0, w + 6.0, rh, 15.0, 2.0, ACCENT); }
+                c.rrect(x, ry, w, rh - 6.0, 12.0, if foc { CHIP } else { WELL });
                 c.rrect(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, if d.checked { ACCENT } else { CARD });
-                if !d.checked { c.rrect_stroke(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, 1.5, Rgba::rgb(206, 186, 180)); }
+                if !d.checked { c.rrect_stroke(x + 12.0, ry + 9.0, 20.0, 20.0, 6.0, 1.5, FAINT); }
                 if d.checked { c.check(x + 12.0, ry + 9.0, 20.0, CARD); }
-                let name: String = d.name.chars().take(52).collect();
-                c.text(&f.semibold, 16.0, x + 44.0, ry + 25.0, INK, &name);
                 let (st, col) = match d.load {
-                    LoadState::Loaded => ("загружен", OK),
+                    LoadState::Loaded => ("работает", OK),
                     LoadState::Loading => ("загружаю…", ACCENT),
                     LoadState::Failed => ("не подошёл", DANGER),
                     _ => ("", MUTED),
                 };
                 let lost = sys::missing_text(&d.missing);
                 let (st, col) = if lost.is_empty() { (st, col) } else { (lost.as_str(), DANGER) };
-                let cls = if d.class.is_empty() { "?" } else { d.class.as_str() };
+                let cls = match d.class.to_lowercase().as_str() { "" => "устройство", "scsiadapter" | "hdc" => "диски", "net" => "сеть", "display" => "видеокарта", "media" => "звук", "system" => "плата", _ => d.class.as_str() };
                 let tag = if st.is_empty() { cls.to_string() } else { format!("{cls} · {st}") };
                 let tw = c.text_width(&f.medium, 14.0, &tag);
                 c.text(&f.medium, 14.0, x + w - tw - 14.0, ry + 24.0, col, &tag);
+                c.text(&f.semibold, 16.0, x + 44.0, ry + 25.0, INK, &c.ellipsize(&f.semibold, 16.0, &d.name, w - tw - 78.0));
                 self.hit(x, ry, w, rh - 6.0, Act::Driver(i));
             }
             if total > rows {
-                let more = format!("{}–{} из {} · колесо мыши", self.drv_scroll + 1, (self.drv_scroll + rows).min(total), total);
+                let more = format!("{}–{} из {}, крути колесо", self.drv_scroll + 1, (self.drv_scroll + rows).min(total), total);
                 let tw = c.text_width(&self.fonts.medium, 14.0, &more);
                 c.text(&self.fonts.medium, 14.0, x + w - tw, y0 + 14.0, MUTED, &more);
             }
@@ -1305,8 +1321,8 @@ impl App {
             Some(r) => for it in &r.items {
                 let lines = c.wrap(&f.medium, 14.5, &it.text, w - 66.0);
                 let h = 36.0 + lines.len() as f32 * 19.0;
-                c.rrect(x, y, w, h, 14.0, if it.level == Level::Warn { DANGER_CHIP } else { Rgba::rgb(251, 246, 245) });
-                c.circle(x + 26.0, y + h / 2.0, 11.0, match it.level { Level::Good => OK, Level::Note => Rgba::rgb(190, 168, 161), Level::Warn => DANGER });
+                c.rrect(x, y, w, h, 14.0, if it.level == Level::Warn { DANGER_CHIP } else { WELL });
+                c.circle(x + 26.0, y + h / 2.0, 11.0, match it.level { Level::Good => OK, Level::Note => FAINT, Level::Warn => DANGER });
                 if it.level == Level::Good { c.check(x + 16.0, y + h / 2.0 - 10.0, 20.0, CARD); }
                 else {
                     c.rrect(x + 24.7, y + h / 2.0 - 6.0, 2.6, 7.5, 1.3, CARD);
@@ -1317,7 +1333,7 @@ impl App {
                 y += h + 6.0;
             }
         }
-        let by = DISK_Y1 - 86.0;
+        let by = DISK_Y1 - 80.0;
         let warns = rep.as_ref().map(|r| r.warns()).unwrap_or(0);
         let mut bx = CX0 + 48.0;
         bx += self.button(c, bx, by, if warns > 0 { "Всё равно дальше" } else { "Дальше" }, true, Act::Next) + 14.0;
@@ -1333,7 +1349,7 @@ impl App {
         if self.disks.is_empty() {
             c.rrect(x, y0, w, 96.0, 16.0, DANGER_CHIP);
             c.text(&f.semibold, 17.0, x + 20.0, y0 + 38.0, INK, "Не вижу ни одного диска");
-            c.text(&f.medium, 15.0, x + 20.0, y0 + 66.0, MUTED, "Вернись назад и добавь драйвер контроллера (RAID, Intel RST, NVMe)");
+            c.text(&f.medium, 15.0, x + 20.0, y0 + 66.0, MUTED, "Вернись к шагу «Драйверы» и добавь драйвер диска: RAID, Intel RST или NVMe");
         }
         let top = self.list_top;
         let shown = Self::visible(&rows, top);
@@ -1342,13 +1358,12 @@ impl App {
             let (name, tag, info, kind) = match *row {
                 Row::Head(d) => {
                     let d = &self.disks[d];
-                    let model: String = d.model.chars().take(34).collect();
-                    c.text(&f.bold, 14.5, x + 4.0, ry + 20.0, MUTED, &format!("Диск {} · {}", d.num, model));
                     let mut t = sys::gib(d.size);
                     if !d.bus.is_empty() { t += &format!(" · {}", d.bus); }
                     if d.is_media { t = "установочная флешка".into(); } else if d.style == Style::Unknown { t = "разметка не читается".into(); }
                     let tw = c.text_width(&f.medium, 14.0, &t);
                     c.text(&f.medium, 14.0, x + w - tw - 14.0, ry + 20.0, MUTED, &t);
+                    c.text(&f.bold, 14.5, x + 4.0, ry + 20.0, MUTED, &c.ellipsize(&f.bold, 14.5, &format!("Диск {} · {}", d.num, d.model), w - tw - 40.0));
                     ry += HEAD_H;
                     continue;
                 }
@@ -1363,18 +1378,18 @@ impl App {
             let gap = matches!(row, Row::Gap(..));
             let sel = self.key_of(*row) == self.sel && self.sel.is_some();
             let h = ROW_H - 5.0;
-            c.rrect(x, ry, w, h, 12.0, if sel { CHIP } else { Rgba::rgb(251, 246, 245) });
+            c.rrect(x, ry, w, h, 12.0, if sel { CHIP } else { WELL });
             if sel { c.rrect_stroke(x, ry, w, h, 12.0, 2.0, ACCENT); }
-            else if self.focused(Act::Row(i)) { c.rrect_stroke(x, ry, w, h, 12.0, 2.0, ACCENT.alpha(140)); }
+            if self.focused(Act::Row(i)) { c.rrect_stroke(x - 3.5, ry - 3.5, w + 7.0, h + 7.0, 15.0, 2.0, ACCENT); }
             c.circle(x + 22.0, ry + h / 2.0, 8.0, if sel { ACCENT } else { CARD });
-            if sel { c.circle(x + 22.0, ry + h / 2.0, 3.2, CARD); } else { c.rrect_stroke(x + 14.0, ry + h / 2.0 - 8.0, 16.0, 16.0, 8.0, 1.5, Rgba::rgb(206, 186, 180)); }
+            if sel { c.circle(x + 22.0, ry + h / 2.0, 3.2, CARD); } else { c.rrect_stroke(x + 14.0, ry + h / 2.0 - 8.0, 16.0, 16.0, 8.0, 1.5, FAINT); }
             let plain = gap || kind != PKind::Data;
-            let name: String = name.chars().take(30).collect();
+            let name = c.ellipsize(&f.bold, 16.0, &name, 300.0);
             let nw = c.text(if plain { &f.medium } else { &f.bold }, 16.0, x + 42.0, ry + 23.0, if plain { MUTED } else { INK }, &name);
             if !tag.is_empty() {
-                let tw = c.text_width(&f.semibold, 12.5, tag) + 18.0;
+                let tw = c.text_width(&f.semibold, 13.0, tag) + 18.0;
                 c.rrect(x + 52.0 + nw, ry + 7.0, tw, 21.0, 10.5, if sel { CARD } else { CHIP });
-                c.text(&f.semibold, 12.5, x + 61.0 + nw, ry + 22.0, ACCENT, tag);
+                c.text(&f.semibold, 13.0, x + 61.0 + nw, ry + 22.0, ACCENT, tag);
             }
             let tw = c.text_width(&f.medium, 14.0, &info);
             c.text(&f.medium, 14.0, x + w - tw - 14.0, ry + 22.0, MUTED, &info);
@@ -1384,8 +1399,8 @@ impl App {
         // полоса прокрутки
         if shown < rows.len() {
             let k = LIST_H / rows.len() as f32;
-            c.rrect(x + w + 10.0, y0 - 4.0, 5.0, LIST_H, 2.5, Rgba::rgb(240, 228, 225));
-            c.rrect(x + w + 10.0, y0 - 4.0 + top as f32 * k, 5.0, shown as f32 * k, 2.5, Rgba::rgb(206, 186, 180));
+            c.rrect(x + w + 10.0, y0 - 4.0, 5.0, LIST_H, 2.5, LINE);
+            c.rrect(x + w + 10.0, y0 - 4.0 + top as f32 * k, 5.0, shown as f32 * k, 2.5, FAINT);
         }
         // действия с выбранной строкой
         let ay = y0 + LIST_H + 4.0;
@@ -1403,20 +1418,20 @@ impl App {
                     acts.push(("Создать раздел", Act::PCreate));
                     if !self.disks[d].parts.is_empty() { acts.push(("Очистить весь диск", Act::PClean)); }
                 }
-                _ => { c.text(&f.medium, 15.0, x + 4.0, ay + 25.0, MUTED, "Выбери раздел или свободное место"); }
+                _ => if !self.disks.is_empty() { c.text(&f.medium, 15.0, x + 4.0, ay + 25.0, MUTED, "Выбери раздел или свободное место"); }
             }
             let mut ax = x;
             for (t, a) in acts { ax += self.chip(c, ax, ay, t, false, a) + 8.0; }
         }
-        let y = DISK_Y1 - 72.0;
+        let y = DISK_Y1 - 80.0;
         let w1 = self.button(c, x, y, "Дальше", true, Act::Next);
-        let w2 = self.button(c, x + w1 + 12.0, y, "Обновить", false, Act::Refresh);
-        let w3 = self.button(c, x + w1 + w2 + 24.0, y, "Назад", false, Act::Back);
+        let w2 = self.button(c, x + w1 + 14.0, y, "Обновить", false, Act::Refresh);
+        let w3 = self.button(c, x + w1 + w2 + 28.0, y, "Назад", false, Act::Back);
         if !self.msg.is_empty() && self.ask.is_none() {
-            let mx = x + w1 + w2 + w3 + 42.0;
-            let lines = c.wrap(&f.semibold, 13.5, &self.msg, x + w - mx);
+            let mx = x + w1 + w2 + w3 + 44.0;
+            let lines = c.wrap(&f.semibold, 14.0, &self.msg, x + w - mx);
             let n = lines.len().min(3);
-            for (i, l) in lines.iter().take(3).enumerate() { c.text(&f.semibold, 13.5, mx, y + 30.0 - (n - 1) as f32 * 8.5 + i as f32 * 17.0, DANGER, l); }
+            for (i, l) in lines.iter().take(3).enumerate() { c.text(&f.semibold, 14.0, mx, y + 30.0 - (n - 1) as f32 * 8.5 + i as f32 * 17.0, DANGER, l); }
         }
     }
 
@@ -1439,8 +1454,8 @@ impl App {
         c.text(&f.extrabold, 28.0, x + 44.0, y + 60.0, INK, t);
         for (i, l) in c.wrap(&f.medium, 17.0, d, w - 88.0).iter().take(2).enumerate() { c.text(&f.medium, 17.0, x + 44.0, y + 94.0 + i as f32 * 25.0, INK, l); }
         let (mut bx, by) = (x + 44.0, y + h - 78.0);
-        bx += self.button(c, bx, by, "Выключить", true, Act::PowerOff) + 12.0;
-        bx += self.button(c, bx, by, "Перезагрузить", false, Act::Reboot) + 12.0;
+        bx += self.button(c, bx, by, "Выключить", true, Act::PowerOff) + 14.0;
+        bx += self.button(c, bx, by, "Перезагрузить", false, Act::Reboot) + 14.0;
         self.button(c, bx, by, "Остаться", false, Act::Stay);
     }
 
@@ -1477,10 +1492,10 @@ impl App {
             Ask::Create => ("Новый раздел", name, String::new(), "Создать"),
         };
         c.text(&f.extrabold, 28.0, x + 44.0, y + 60.0, INK, t);
-        c.text(&f.semibold, 17.0, x + 44.0, y + 92.0, ACCENT, &sub.chars().take(60).collect::<String>());
+        c.text(&f.semibold, 17.0, x + 44.0, y + 92.0, ACCENT, &c.ellipsize(&f.semibold, 17.0, &sub, w - 88.0));
         if ask == Ask::Create {
             let (fx, fy) = (x + 44.0, y + 118.0);
-            c.rrect(fx, fy, 170.0, 50.0, 14.0, Rgba::rgb(251, 246, 245));
+            c.rrect(fx, fy, 170.0, 50.0, 14.0, WELL);
             c.rrect_stroke(fx, fy, 170.0, 50.0, 14.0, 2.0, ACCENT);
             let tw = c.text(&f.semibold, 20.0, fx + 18.0, fy + 32.0, INK, &self.size);
             if (self.start.elapsed().as_millis() / 530) % 2 == 0 { c.rrect(fx + 20.0 + tw, fy + 13.0, 2.0, 24.0, 1.0, ACCENT); }
@@ -1506,16 +1521,20 @@ impl App {
             let (fx, fy) = pos[i];
             c.text(&self.fonts.semibold, 15.0, fx + 4.0, fy + 14.0, MUTED, labels[i]);
             let active = self.field == i;
-            c.rrect(fx, fy + 24.0, fw, 50.0, 14.0, Rgba::rgb(251, 246, 245));
+            c.rrect(fx, fy + 24.0, fw, 50.0, 14.0, WELL);
             c.rrect_stroke(fx, fy + 24.0, fw, 50.0, 14.0, if active { 2.0 } else { 1.2 }, if active { ACCENT } else { LINE });
             let shown = if i == 1 { "•".repeat(self.fields[i].chars().count()) } else { self.fields[i].clone() };
-            let tw = c.text(&self.fonts.semibold, 19.0, fx + 18.0, fy + 56.0, INK, &shown);
+            // длинное видно с конца, там же и курсор
+            let mut shown = shown.as_str();
+            while c.text_width(&self.fonts.semibold, 19.0, shown) > fw - 40.0 { shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..]; }
+            let tw = c.text(&self.fonts.semibold, 19.0, fx + 18.0, fy + 56.0, INK, shown);
             if active && blink { c.rrect(fx + 20.0 + tw, fy + 37.0, 2.0, 24.0, 1.0, ACCENT); }
             self.hit(fx, fy + 24.0, fw, 50.0, Act::Field(i));
         }
         let lay = format!("Раскладка: {} · сменить", crate::layout_name());
         let lw = c.text_width(&self.fonts.semibold, 15.0, &lay) + 32.0;
-        let (lx, ly) = (x + fw + 24.0, y0 + 116.0);
+        let (lx, ly) = (x + fw + 24.0, y0 + 121.0);
+        if self.focused(Act::Layout) { c.rrect_stroke(lx - 3.0, ly - 3.0, lw + 6.0, 46.0, 23.0, 2.0, ACCENT); }
         c.rrect(lx, ly, lw, 40.0, 20.0, CHIP);
         c.text(&self.fonts.semibold, 15.0, lx + 16.0, ly + 26.0, ACCENT, &lay);
         self.hit(lx, ly, lw, 40.0, Act::Layout);
@@ -1526,21 +1545,21 @@ impl App {
         if let Some(Act::Field(i)) = self.focusables.get(self.focus).copied() { self.field = i; }
     }
 
-    /// пилюля-переключатель: Some(ширина)
+    /// пилюля-переключатель, возвращает ширину; она не меняется от отметки, чтобы соседние не прыгали
     fn chip(&mut self, c: &mut Canvas, x: f32, y: f32, label: &str, on: bool, a: Act) -> f32 {
         let f = self.fonts;
         let h = 38.0;
         let tw = c.text_width(&f.semibold, 16.0, label);
-        let w = tw + if on { 58.0 } else { 36.0 };
-        if self.focused(a) { c.rrect_stroke(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 22.0, 2.0, ACCENT.alpha(140)); }
+        let w = tw + 42.0;
+        if self.focused(a) { c.rrect_stroke(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 22.0, 2.0, ACCENT); }
         if on {
             c.rrect(x, y, w, h, 19.0, ACCENT);
-            c.check(x + 14.0, y + 10.0, 18.0, CARD);
-            c.text(&f.semibold, 16.0, x + 40.0, y + 25.0, CARD, label);
+            c.check(x + 9.0, y + 10.0, 18.0, CARD);
+            c.text(&f.semibold, 16.0, x + 30.0, y + 25.0, CARD, label);
         } else {
-            c.rrect(x, y, w, h, 19.0, Rgba::rgb(251, 246, 245));
+            c.rrect(x, y, w, h, 19.0, WELL);
             c.rrect_stroke(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 19.0, 1.2, LINE);
-            c.text(&f.semibold, 16.0, x + 18.0, y + 25.0, INK, label);
+            c.text(&f.semibold, 16.0, x + 21.0, y + 25.0, INK, label);
         }
         self.hit(x, y, w, h, a);
         w
@@ -1552,8 +1571,8 @@ impl App {
         for i in 0..APPS.len() {
             let f = self.fonts;
             let on = self.apps[i];
-            let cw = c.text_width(&f.semibold, 16.0, APPS[i].0) + if on { 58.0 } else { 36.0 };
-            if x + cw > x0 + w { x = x0; y += 46.0; }
+            let cw = c.text_width(&f.semibold, 16.0, APPS[i].0) + 42.0;
+            if x + cw > x0 + w { x = x0; y += 45.0; }
             x += self.chip(c, x, y, APPS[i].0, on, Act::App(i)) + 8.0;
         }
         let n = self.apps.iter().filter(|a| **a).count();
@@ -1574,9 +1593,9 @@ impl App {
         c.text(&f.semibold, 14.0, x + 2.0, y0 + 10.0, MUTED, "Тема");
         let theme = self.theme;
         let mut cx = x;
-        cx += self.chip(c, cx, y0 + 20.0, "По времени суток", theme == 0, Act::Theme(0)) + 8.0;
-        cx += self.chip(c, cx, y0 + 20.0, "Светлая", theme == 1, Act::Theme(1)) + 8.0;
-        self.chip(c, cx, y0 + 20.0, "Тёмная", theme == 2, Act::Theme(2));
+        cx += self.chip(c, cx, y0 + 23.0, "По времени суток", theme == 0, Act::Theme(0)) + 8.0;
+        cx += self.chip(c, cx, y0 + 23.0, "Светлая", theme == 1, Act::Theme(1)) + 8.0;
+        self.chip(c, cx, y0 + 23.0, "Тёмная", theme == 2, Act::Theme(2));
         // аватары кружками
         let ax = x + w - 252.0;
         c.text(&f.semibold, 14.0, ax + 2.0, y0 + 10.0, MUTED, "Аватар");
@@ -1586,8 +1605,8 @@ impl App {
             let sel = self.avatar == k;
             let a = Act::Avatar(k);
             let bw = 122.0;
-            if self.focused(a) { c.rrect_stroke(bx - 3.0, y0 + 15.0, bw + 6.0, 54.0, 26.0, 2.0, ACCENT.alpha(140)); }
-            c.rrect(bx, y0 + 18.0, bw, 48.0, 24.0, if sel { CHIP } else { Rgba::rgb(251, 246, 245) });
+            if self.focused(a) { c.rrect_stroke(bx - 3.0, y0 + 15.0, bw + 6.0, 54.0, 26.0, 2.0, ACCENT); }
+            c.rrect(bx, y0 + 18.0, bw, 48.0, 24.0, if sel { CHIP } else { WELL });
             if sel { c.rrect_stroke(bx, y0 + 18.0, bw, 48.0, 24.0, 2.0, ACCENT); }
             if let Some(img) = self.thumbs.get(6 + k, scale) { let img = img.clone(); c.image_phys(&img, bx + 4.0, y0 + 22.0); }
             c.text(&f.semibold, 16.0, bx + 54.0, y0 + 48.0, INK, if k == 0 { "Astolfo" } else { "Mimi" });
@@ -1597,11 +1616,11 @@ impl App {
         let wy = y0 + 92.0;
         c.text(&f.semibold, 14.0, x + 2.0, wy, MUTED, "Обои");
         let rl = "Менять каждый день";
-        let rw = c.text_width(&f.semibold, 14.0, rl) + 40.0;
+        let rw = c.text_width(&f.semibold, 14.0, rl) + 28.0;
         let (rx, ry) = (x + w - rw, wy - 20.0);
-        if self.focused(Act::Rotate) { c.rrect_stroke(rx - 3.0, ry - 3.0, rw + 6.0, 34.0, 17.0, 2.0, ACCENT.alpha(140)); }
-        c.rrect(rx + 4.0, ry + 7.0, 16.0, 16.0, 5.0, if self.rotate { ACCENT } else { CARD });
-        if self.rotate { c.check(rx + 4.0, ry + 7.0, 16.0, CARD); } else { c.rrect_stroke(rx + 4.0, ry + 7.0, 16.0, 16.0, 5.0, 1.5, Rgba::rgb(206, 186, 180)); }
+        if self.focused(Act::Rotate) { c.rrect_stroke(rx - 7.0, ry - 1.0, rw + 16.0, 32.0, 16.0, 2.0, ACCENT); }
+        c.rrect(rx, ry + 7.0, 16.0, 16.0, 5.0, if self.rotate { ACCENT } else { CARD });
+        if self.rotate { c.check(rx, ry + 7.0, 16.0, CARD); } else { c.rrect_stroke(rx, ry + 7.0, 16.0, 16.0, 5.0, 1.5, FAINT); }
         c.text(&f.semibold, 14.0, rx + 28.0, ry + 20.0, INK, rl);
         self.hit(rx, ry, rw, 28.0, Act::Rotate);
         let n = WALLS.len();
@@ -1617,8 +1636,10 @@ impl App {
                 let iw = img.width() as f32 / scale;
                 c.image_phys(&img, tx + (tw - iw) / 2.0, ty);
             }
-            if sel { c.rrect_stroke(tx - 3.0, ty - 3.0, tw + 6.0, WALL_H + 6.0, 11.0, 2.5, ACCENT); }
-            else if self.focused(a) { c.rrect_stroke(tx - 3.0, ty - 3.0, tw + 6.0, WALL_H + 6.0, 11.0, 2.0, ACCENT.alpha(140)); }
+            // у белых обоев своего края не видно
+            c.rrect_stroke(tx, ty, tw, WALL_H, 8.0, 1.2, LINE);
+            if sel { c.rrect_stroke(tx - 0.5, ty - 0.5, tw + 1.0, WALL_H + 1.0, 8.0, 3.0, ACCENT); }
+            if self.focused(a) { c.rrect_stroke(tx - 4.0, ty - 4.0, tw + 8.0, WALL_H + 8.0, 12.0, 2.0, ACCENT); }
             self.hit(tx, ty, tw, WALL_H, a);
         }
         let y = DISK_Y1 - 80.0;
@@ -1630,16 +1651,17 @@ impl App {
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         if let Some((row, (di, _))) = self.sel_row().and_then(|r| self.target_of(r).map(|t| (r, t))) {
             let d = self.disks[di].clone();
-            c.rrect(x, y0, w, 112.0, 16.0, DANGER_CHIP);
+            let gap = matches!(row, Row::Gap(..));
+            c.rrect(x, y0, w, 112.0, 16.0, if gap { WELL } else { DANGER_CHIP });
             let (head, what, me) = match row {
                 Row::Part(_, p) => (format!("{} · {}", d.parts[p].title(), sys::size(d.parts[p].len)), "Файлы на этом разделе будут стёрты.", Some(p)),
                 Row::Gap(_, _, len) => (format!("Свободное место · {}", sys::size(len)), "Здесь появится новый раздел.", None),
                 Row::Head(_) => return,
             };
-            c.text(&self.fonts.bold, 18.0, x + 20.0, y0 + 34.0, INK, &format!("{head} · диск {}", d.num).chars().take(58).collect::<String>());
+            c.text(&self.fonts.bold, 18.0, x + 20.0, y0 + 34.0, INK, &c.ellipsize(&self.fonts.bold, 18.0, &format!("{head} · диск {}", d.num), w - 40.0));
             let keep: Vec<String> = d.parts.iter().enumerate().filter(|(i, p)| Some(*i) != me && p.kind == PKind::Data).map(|(_, p)| p.title().replace("  ", " ")).collect();
             let keep = if keep.is_empty() { String::new() } else { format!(" Не трогаю: {}.", keep.join(", ")) };
-            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 62.0, Rgba::rgb(150, 40, 60), &format!("{what}{keep}").chars().take(76).collect::<String>());
+            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 62.0, if gap { MUTED } else { DANGER }, &c.ellipsize(&self.fonts.medium, 15.0, &format!("{what}{keep}"), w - 40.0));
             let fw = if self.uefi() { "UEFI" } else { "BIOS" };
             c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 88.0, MUTED, &format!("Пользователь: {} · Компьютер: {} · {}", self.fields[0].trim(), self.fields[2].trim().to_uppercase(), fw));
             if self.report.lock().unwrap().as_ref().is_some_and(|r| r.bad.contains(&d.num)) {
@@ -1704,7 +1726,8 @@ impl App {
         if !failed.is_empty() {
             let f = self.fonts;
             let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
-            c.rrect(x, y0, w, 150.0, 16.0, DANGER_CHIP);
+            let rows = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0).len() + (self.screen == Screen::PostDone) as usize;
+            c.rrect(x, y0, w, 55.0 + 19.0 * rows.min(5) as f32, 16.0, DANGER_CHIP);
             c.text(&f.semibold, 16.0, x + 20.0, y0 + 30.0, INK, "Эти драйверы не установились, их нужно поставить заново:");
             let mut lines = c.wrap(&f.medium, 14.0, &failed.join("\n"), w - 40.0);
             // при первом входе файлы остаются на диске: говорим, где их взять
@@ -1786,3 +1809,6 @@ fn load_video(infs: Vec<(PathBuf, bool)>) -> String {
     for d in &dirs { slim::mark(d, false); }
     if many { "Второй экран найден" } else if ok { "Драйвер загружен, второго экрана не видно" } else if broken { "Драйвер видеокарты неполный" } else if big { "Экран включится после установки" } else { "Драйвер видеокарты не подошёл" }.into()
 }
+
+#[cfg(test)]
+mod tests;
