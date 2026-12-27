@@ -36,6 +36,8 @@ $MI = "$W\MimiOS"
 
 # ------------------------------------------------------------------ файлы
 Step 'files'
+# OneDrive удалён, а его ярлык для новых пользователей оставался в Пуске
+Remove-Item "$M\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\OneDrive.lnk" -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$MI\sounds", "$MI\conpty", "$W\Web\Screen" | Out-Null
 # консоль для Mimi Terminal: встроенная в Windows 10 не передаёт программам колесо мыши
 Copy-Item "$SRC\apps\mimi\assets\conpty\*" "$MI\conpty\" -Force

@@ -42,13 +42,20 @@ pub fn system_logs(l: char) -> Vec<PathBuf> {
     ["install.log", "firstlogon.log", "setupcomplete.log", "pe_dism.log", "pe_setupapi.log"].iter().map(|f| Path::new(&d).join(f)).collect()
 }
 
+/// сразу на диск, мимо кэша: флешку могут вынуть, как только появится «Отчёт лежит в…»
+fn put(p: &Path, b: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(p)?;
+    std::io::Write::write_all(&mut f, b)?;
+    f.sync_all()
+}
+
 /// записать отчёт в новую папку; возвращает её путь
 pub fn save(root: &Path, text: &str, logs: &[PathBuf]) -> std::io::Result<PathBuf> {
     let dir = (1..).map(|i| root.join("MimiReport").join(i.to_string())).find(|p| !p.exists()).unwrap();
     std::fs::create_dir_all(&dir)?;
     // метка UTF-8: Блокнот и старые программы не гадают с кодировкой
-    std::fs::write(dir.join("report.txt"), format!("\u{FEFF}{text}"))?;
-    for l in logs { if let (Ok(b), Some(n)) = (std::fs::read(l), l.file_name()) { std::fs::write(dir.join(n), &b[b.len().saturating_sub(4 << 20)..])?; } }
+    put(&dir.join("report.txt"), format!("\u{FEFF}{text}").as_bytes())?;
+    for l in logs { if let (Ok(b), Some(n)) = (std::fs::read(l), l.file_name()) { put(&dir.join(n), &b[b.len().saturating_sub(4 << 20)..])?; } }
     Ok(dir)
 }
 
