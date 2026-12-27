@@ -296,11 +296,7 @@ impl Reel {
         }
         if let Some(p) = &self.p { self.len = p.duration(); }
         match wp {
-            video::READY => {
-                self.wait = Some(Instant::now());
-                // на паузе плеер сам первый кадр не отдаёт, а перемотку в ноль пропускает
-                if !self.start && self.want.is_none() { self.seek(0.01); }
-            }
+            video::READY => self.wait = Some(Instant::now()),
             video::FAILED => self.bad = true,
             video::SEEKED => { self.busy = None; self.wait = Some(Instant::now()); }
             _ => {}
@@ -748,6 +744,25 @@ pub mod tests {
         frames(&mut r, 500);
         println!("после перемотки {:.2} из {:.2}", r.time(), r.len);
         assert!((r.time() - last).abs() < 0.5 && !r.playing());
+    }
+
+    /// на паузе виден первый кадр, а не чернота. MIMI_VIDEO=файл.mp4, первый кадр в нём не чёрный
+    #[test]
+    #[ignore]
+    fn paused_reel_is_not_black() {
+        VOLUME.with(|v| v.set(0.0));
+        let mut r = Reel::open(Path::new(&std::env::var("MIMI_VIDEO").expect("MIMI_VIDEO")), std::ptr::null_mut(), 0);
+        r.px = (800, 450);
+        let t = Instant::now();
+        while t.elapsed().as_secs() < 3 { r.said(0); r.tick(); std::thread::sleep(Duration::from_millis(2)); }
+        let lit = |r: &Reel| r.p.as_ref().unwrap().img().expect("кадр").pm.data().chunks(4).filter(|c| c[0] > 30).count();
+        assert!(lit(&r) > 1000);
+        let first = r.p.as_ref().unwrap().img().unwrap().pm.data().to_vec();
+        r.seek(r.len / 2.0);
+        let t = Instant::now();
+        while !r.tick() { assert!(t.elapsed().as_secs() < 6, "кадра после перемотки нет"); std::thread::sleep(Duration::from_millis(5)); }
+        println!("кадр после перемотки через {} мс", t.elapsed().as_millis());
+        assert!(lit(&r) > 1000 && r.p.as_ref().unwrap().img().unwrap().pm.data() != first);
     }
 
     /// настоящий файл: MIMI_VIDEO=файл.mp4 MIMI_OUT=папка cargo test --release cuts_a_file -- --ignored --nocapture

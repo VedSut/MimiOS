@@ -6,7 +6,7 @@ use windows::core::{implement, Interface, BSTR};
 use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{Common::*, IDXGIDevice};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows_sys::Win32::Foundation::HWND;
@@ -38,7 +38,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 struct Target { w: u32, h: u32, gpu: ID3D11Texture2D, cpu: ID3D11Texture2D }
 
-pub struct Player { engine: IMFMediaEngine, dev: ID3D11Device, ctx: ID3D11DeviceContext, target: Option<Target>, img: Option<Img> }
+pub struct Player { engine: IMFMediaEngine, dev: ID3D11Device, ctx: ID3D11DeviceContext, target: Option<Target>, img: Option<Img>, shown: bool, soft: bool }
 
 /// устройство видеокарты; без неё (виртуальная машина) — программный WARP
 pub fn device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -75,7 +75,9 @@ impl Player {
         let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_ALL)?;
         let engine = f.CreateInstance(flags, &at)?;
         engine.SetSource(&BSTR::from(path))?;
-        Ok(Player { engine, dev, ctx, target: None, img: None })
+        // 0x1414 — Microsoft: видеокарты нет, рисует процессор
+        let soft = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.VendorId == 0x1414;
+        Ok(Player { engine, dev, ctx, target: None, img: None, shown: false, soft })
     }
 
     pub fn play(&self) { unsafe { let _ = self.engine.Play(); } }
@@ -84,7 +86,13 @@ impl Player {
     pub fn time(&self) -> f64 { unsafe { self.engine.GetCurrentTime() } }
     /// 0 — ещё не известна
     pub fn duration(&self) -> f64 { let d = unsafe { self.engine.GetDuration() }; if d.is_finite() { d } else { 0.0 } }
-    pub fn seek(&self, t: f64) { unsafe { let _ = self.engine.SetCurrentTime(t.max(0.0)); } }
+    pub fn seek(&self, t: f64) {
+        unsafe {
+            let _ = self.engine.SetCurrentTime(t.max(0.0));
+            // без видеокарты плеер на паузе не отдаёт кадр после перемотки, пока не попросишь шагнуть
+            if self.soft && self.engine.IsPaused().as_bool() { if let Ok(e) = self.engine.cast::<IMFMediaEngineEx>() { let _ = e.FrameStep(true); } }
+        }
+    }
     pub fn volume(&self, v: f32) { unsafe { let _ = self.engine.SetVolume(v.clamp(0.0, 1.0) as f64); } }
     pub fn mute(&self, on: bool) { unsafe { let _ = self.engine.SetMuted(on); } }
     /// Убрать звуковые дорожки совсем: иначе и немое видео держит открытым устройство звука и не даёт компьютеру уснуть.
@@ -119,6 +127,9 @@ impl Player {
         if w == 0 || h == 0 || self.size().is_none() { return false; }
         unsafe {
             let fresh = self.fresh();
+            // размер известен раньше первого кадра: до него скопировалась бы чернота
+            self.shown |= fresh;
+            if !self.shown { return false; }
             let same = self.target.as_ref().is_some_and(|t| (t.w, t.h) == (w, h));
             if !fresh && same { return false; }
             self.copy(w, h, same).is_ok()
@@ -206,8 +217,9 @@ mod tests {
         assert!(n > 10 && p.time() > 1.0);
         p.pause();
         p.seek(p.duration() / 2.0);
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        assert!(p.frame(800, 450), "кадр после перемотки на паузе");
+        // без видеокарты кадр приходит почти через две секунды
+        let t = std::time::Instant::now();
+        while !p.frame(800, 450) { assert!(t.elapsed().as_secs() < 4, "кадр после перемотки на паузе"); std::thread::sleep(std::time::Duration::from_millis(5)); }
         assert!((p.time() - p.duration() / 2.0).abs() < 1.0);
         let d = p.img().unwrap();
         assert_eq!((d.w(), d.h()), (800, 450));
