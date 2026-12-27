@@ -286,7 +286,7 @@ Step 'unmount'
 Dism /Unmount-Image "/MountDir:$M" /Commit
 if (-not $SkipExport) {
   Step 'export install.esd'
-  Remove-Item "$ISO\sources\install.esd", "$ISO\sources\install.wim" -Force -ErrorAction SilentlyContinue
+  Remove-Item "$ISO\sources\install.esd", "$ISO\sources\install.wim", "$ISO\sources\install*.swm" -Force -ErrorAction SilentlyContinue
   Dism /Export-Image "/SourceImageFile:$WIM" /SourceIndex:1 "/DestinationImageFile:$ISO\sources\install.esd" /Compress:recovery "/DestinationName:MimiOS 10 Lite"
   '{0:N2} GB' -f ((Get-Item "$ISO\sources\install.esd").Length / 1GB)
 }
