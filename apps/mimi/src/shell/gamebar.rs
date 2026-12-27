@@ -61,7 +61,7 @@ fn open() {
     let m = monitor_of_fg();
     let fg = unsafe { GetForegroundWindow() } as isize;
     stats::game();
-    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); b.rec = replay::state(); b.film = replay::recording(); b.shelf.refresh(h); b.focus = focus::view(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
+    with_b(|b| { b.state = State::Full; b.back = fg; b.sample(); b.rec = replay::state(); b.film = replay::recording(); b.shelf.page = 0; b.shelf.refresh(h); b.focus = focus::view(); if let Some((v, mu)) = audio::get() { b.vol = v; b.muted = mu; } });
     stats::panel_open(true);
     let s = host::dpi_scale(h);
     let (w, hh) = ((W * s) as i32, (H * s) as i32);

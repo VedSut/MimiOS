@@ -102,7 +102,7 @@ fn bin(hwnd: isize, p: PathBuf) {
 }
 
 #[derive(Default)]
-pub struct Shelf { list: Option<Vec<Clip>>, looks: HashMap<PathBuf, Look>, rx: Option<Receiver<News>>, page: usize, open: Option<Clip>, reel: Option<Reel>, ask: bool, copied: bool }
+pub struct Shelf { list: Option<Vec<Clip>>, looks: HashMap<PathBuf, Look>, rx: Option<Receiver<News>>, pub(super) page: usize, open: Option<Clip>, reel: Option<Reel>, ask: bool, copied: bool }
 
 impl Shelf {
     /// перечитать папку в фоне; известные файлы второй раз не открываются
