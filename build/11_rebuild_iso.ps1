@@ -1,6 +1,7 @@
 ﻿# Пересборка ISO по готовому work\install.wim: свежие Mimi.exe, MimiSetup и звуки (07_shell),
 # среда установки (03_boot), сжатие в ESD (06_export), ISO (04_iso). Запускать от администратора.
-param([string]$Suffix = '', [switch]$IsoOnly)  # -IsoOnly: только упаковать ISO из готовых boot_final.wim и install.esd
+param([string]$Suffix = '', [switch]$IsoOnly, [switch]$Split)
+# -IsoOnly: только упаковать ISO из готовых boot_final.wim и install.esd; -Split: образ частями .swm, если .esd больше 4 ГБ
 $ErrorActionPreference = 'Stop'
 $B = 'D:\MimiOS-build'
 $status = "$B\work\11_rebuild.status"
@@ -26,7 +27,7 @@ try {
     Reset-MountDir "$B\srcmount"  # исходный образ, подключается только для чтения
     & "$PSScriptRoot\07_shell.ps1"
     & "$PSScriptRoot\03_boot.ps1"
-    & "$PSScriptRoot\06_export.ps1"
+    & "$PSScriptRoot\06_export.ps1" -Split:$Split
   }
   $r = & "$PSScriptRoot\04_iso.ps1" -Suffix $Suffix
   $r

@@ -1,4 +1,4 @@
-﻿# Шаг 4: собрать ISO только из нужного: загрузчики, boot.wim, install.esd, папка Drivers.
+﻿# Шаг 4: собрать ISO только из нужного: загрузчики, boot.wim, install.esd (или install*.swm), папка Drivers.
 param([switch]$Stub, [switch]$Wim, [string]$Suffix = '')  # -Wim: тестовая сборка, install.wim без сжатия в ESD
 $ErrorActionPreference = 'Stop'
 $B     = 'D:\MimiOS-build'
@@ -16,7 +16,12 @@ Copy-Item "$ISO\bootmgr", "$ISO\bootmgr.efi" $STAGE
 Copy-Item "$B\work\boot_final.wim" "$STAGE\sources\boot.wim"
 if ($Stub) { $name = 'MimiOS_stub_test.iso'; 'stub' | Set-Content "$STAGE\sources\install.esd" }
 elseif ($Wim) { $name = 'MimiOS_test_wim.iso'; Copy-Item "$B\work\install.wim" "$STAGE\sources\install.wim" }
-else { Copy-Item "$ISO\sources\install.esd" "$STAGE\sources\install.esd" }
+else {
+  # install.esd или части install*.swm (06_export -Split)
+  $img = Get-ChildItem "$ISO\sources\install*" -Include install.esd, install*.swm
+  if (-not $img) { throw "нет образа в $ISO\sources: сначала 06_export.ps1" }
+  $img | Copy-Item -Destination "$STAGE\sources\"
+}
 'MimiOS 10 Lite' | Set-Content -Encoding ASCII "$STAGE\mimios.tag"
 @"
 Сюда можно положить свои драйверы (папки с .inf-файлами).
