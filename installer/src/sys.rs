@@ -1010,7 +1010,7 @@ fn with_soft<T>(letter: char, f: impl FnOnce() -> T) -> Result<T, String> {
 pub fn find_installed(real: bool) -> Option<Installed> {
     // проверка вне WinPE: MIMI_REPAIR_DRIVE=R — копия системы на подставном диске
     let only = std::env::var("MIMI_REPAIR_DRIVE").ok().and_then(|v| v.chars().next()).map(|c| c.to_ascii_uppercase());
-    if !real && only.is_none() { return Some(Installed { letter: 'C', users: vec!["Yax".into()], shell_on: true }); }
+    if !real && only.is_none() { return Some(Installed { letter: 'C', users: vec!["Mimi".into()], shell_on: true }); }
     for l in drive_letters() {
         if l == 'X' || only.is_some_and(|o| o != l) { continue; }
         if Path::new(&format!("{l}:\\Windows\\MimiOS\\Mimi.exe")).exists() {

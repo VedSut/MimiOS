@@ -84,13 +84,13 @@ fn title(s: Screen) -> (&'static str, &'static str) {
         Screen::Disk => ("Куда ставим?", "выбери раздел, остальные останутся как есть"),
         Screen::Account => ("Знакомимся", "локальная учётная запись, без аккаунта Microsoft"),
         Screen::Apps => ("Программы", "скачаются при первом входе, если есть интернет"),
-        Screen::Look => ("Оформление", "тема, обои и аватар"),
+        Screen::Look => ("Оформление", "готовый набор или свои тема и обои"),
         Screen::Extras => ("Возможности", "то, что умеет MimiOS, кроме обычной Windows"),
         Screen::Wifi => ("Wi-Fi", "для программ, драйверов и свежей Mimi"),
         Screen::Confirm => ("Последний шаг", "проверь, что выбран правильный раздел"),
         Screen::Installing => ("Устанавливаю", "это займёт несколько минут"),
         Screen::Done => ("Готово!", "MimiOS установлена"),
-        Screen::Error => ("Что-то сломалось", "установка остановлена, диск можно проверить"),
+        Screen::Error => ("Что-то сломалось", "установка остановлена"),
         Screen::Repair => ("Починка", "для MimiOS, которая уже стоит на этом компьютере"),
         Screen::Post => ("Почти всё", "ставлю программы и навожу красоту"),
         Screen::PostDone => ("Добро пожаловать", "MimiOS готова к работе"),
@@ -339,7 +339,7 @@ impl App {
 
     /// для --shot: открыть экран с примерными данными, реплика уже напечатана
     pub fn debug_goto(&mut self, s: Screen) {
-        self.fields = ["Yax".into(), "secret".into(), "MIMI-PC".into()];
+        self.fields = ["Mimi".into(), "secret".into(), "MIMI-PC".into()];
         self.drivers_scanned = true;
         let mk = |n: &str, c: &str, st: LoadState| Driver { inf: PathBuf::from(n), name: n.into(), class: c.into(), checked: true, load: st, missing: Vec::new() };
         self.drivers = vec![
@@ -679,7 +679,7 @@ impl App {
             Act::Install => self.start_install(),
             Act::Reboot => {
                 // во время спасения файлов или правки реестра перезагрузка оборвала бы работу на середине
-                if self.screen != Screen::Repair || self.rstate.lock().unwrap().busy.is_none() { self.reboot(); }
+                if self.screen == Screen::Repair && self.rstate.lock().unwrap().busy.is_some() { self.msg = "Подожди, работа ещё идёт".into(); } else { self.msg.clear(); self.reboot(); }
             }
             Act::PowerOff => {
                 // в среде установки окно не закрываем: выход из него сам по себе означает перезагрузку
@@ -1077,11 +1077,12 @@ impl App {
         self.focusables.push(Act::Screens);
 
         // сообщение под карточкой
-        if !self.msg.is_empty() && self.screen != Screen::Error && !tall(self.screen) {
+        if !self.msg.is_empty() && !matches!(self.screen, Screen::Error | Screen::Disk) {
             let m = self.msg.clone();
+            let y = if tall(self.screen) { DISK_Y1 + 6.0 } else { CY1 + 24.0 };
             let tw = c.text_width(&self.fonts.semibold, 16.0, &m);
-            c.rrect(CX0, CY1 + 24.0, tw + 36.0, 36.0, 18.0, CHIP);
-            c.text(&self.fonts.semibold, 16.0, CX0 + 18.0, CY1 + 48.0, ACCENT, &m);
+            c.rrect(CX0, y, tw + 36.0, 36.0, 18.0, CHIP);
+            c.text(&self.fonts.semibold, 16.0, CX0 + 18.0, y + 24.0, ACCENT, &m);
         }
         // подсказка
         if self.mode != Mode::FirstLogon {
@@ -1206,31 +1207,31 @@ impl App {
         }
         match self.repair.clone() {
             None => {
-                c.rrect(x, y0, w, 84.0, 16.0, Rgba::rgb(251, 246, 245));
+                c.rrect(x, y0, w, 84.0, 16.0, WELL);
                 c.text(&f.semibold, 17.0, x + 20.0, y0 + 36.0, INK, "Установленная MimiOS не найдена");
-                c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Ищу папку Windows\\MimiOS на дисках этого компьютера");
+                c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Искала папку Windows\\MimiOS на всех дисках");
             }
             Some(inst) => {
-                c.text(&f.semibold, 14.0, x, y0 + 6.0, MUTED, &format!("Система на диске {}:  ·  пользователи: {}", inst.letter, if inst.users.is_empty() { "нет".into() } else { inst.users.join(", ") }));
+                c.text(&f.semibold, 14.0, x, y0 + 6.0, MUTED, &format!("Система на диске {}, пользователи: {}", inst.letter, if inst.users.is_empty() { "нет".into() } else { inst.users.join(", ") }));
                 let rows: [(&str, &str, &str, Act); 5] = [
                     ("Починить загрузчик", "Если компьютер не видит систему. Файлы на месте", "Починить", Act::RBoot),
                     if inst.shell_on { ("Выключить оболочку Mimi", "Вход с обычной панелью задач Windows", "Выключить", Act::RShell) }
                     else { ("Оболочка Mimi выключена", "Вход сейчас с панелью задач Windows", "Включить", Act::RShell) },
                     ("Сбросить настройки Mimi", "Как после установки, файлы на месте", "Сбросить", Act::RReset),
-                    ("Спасти файлы на флешку", "Документы, рабочий стол, фото → MimiRescue", "Скопировать", Act::RRescue),
+                    ("Спасти файлы на флешку", "Документы, рабочий стол и фото в папку MimiRescue", "Скопировать", Act::RRescue),
                     ("Собрать отчёт", "Журналы установки на флешку, без паролей", "Собрать", Act::RReport),
                 ];
                 let rh = 44.0;
                 for (k, (t, d, b, a)) in rows.iter().enumerate() {
                     let ry = y0 + 16.0 + k as f32 * (rh + 4.0);
-                    let foc = self.focused(*a);
-                    c.rrect(x, ry, w, rh, 14.0, if foc { CHIP } else { Rgba::rgb(251, 246, 245) });
+                    if self.focused(*a) { c.rrect_stroke(x - 3.0, ry - 3.0, w + 6.0, rh + 6.0, 17.0, 2.0, ACCENT); }
+                    c.rrect(x, ry, w, rh, 14.0, WELL);
                     c.text(&f.semibold, 15.5, x + 18.0, ry + 19.0, INK, t);
-                    c.text(&f.medium, 13.0, x + 18.0, ry + 36.0, MUTED, d);
+                    c.text(&f.medium, 14.0, x + 18.0, ry + 36.5, MUTED, d);
                     let busy = st.busy.is_some();
                     let bw = c.text_width(&f.semibold, 14.5, b) + 32.0;
                     let bx = x + w - 10.0 - bw;
-                    c.rrect(bx, ry + 6.0, bw, 32.0, 16.0, if busy { Rgba::rgb(238, 226, 223) } else if *a == Act::RShell && !inst.shell_on { ACCENT } else { CARD });
+                    c.rrect(bx, ry + 6.0, bw, 32.0, 16.0, if busy { OFF } else if *a == Act::RShell && !inst.shell_on { ACCENT } else { CARD });
                     if !busy && !(*a == Act::RShell && !inst.shell_on) { c.rrect_stroke(bx + 0.5, ry + 6.5, bw - 1.0, 31.0, 15.5, 1.2, LINE); }
                     let fg = if busy { MUTED } else if *a == Act::RShell && !inst.shell_on { CARD } else { ACCENT };
                     c.text_center(&f.semibold, 14.5, bx + bw / 2.0, ry + 27.0, fg, b);
@@ -1668,7 +1669,7 @@ impl App {
                 c.text(&self.fonts.bold, 15.0, x + 4.0, y0 + 164.0, DANGER, "Этот диск сообщает, что скоро откажет. Лучше выбрать другой");
             }
             let n = self.apps.iter().filter(|a| **a).count();
-            let progs = if n == 0 { "без доп. программ".to_string() } else { format!("программ: {n}") };
+            let progs = if n == 0 { "без дополнительных программ".to_string() } else { format!("программ: {n}") };
             let look = match self.pack { Some(i) => format!("набор «{}»", more::PACKS[i].0), None => format!("тема {}", ["по времени суток", "светлая", "тёмная"][self.theme as usize]) };
             c.text(&self.fonts.medium, 15.0, x + 4.0, y0 + 140.0, MUTED, &format!("После установки: {progs} · {look} · аватар {}", if self.avatar == 0 { "Astolfo" } else { "Mimi" }));
         }
@@ -1690,11 +1691,12 @@ impl App {
         let p = self.prog.lock().unwrap().clone();
         let (x, w) = (CX0 + 48.0, CX1 - CX0 - 96.0);
         let y = y0 + 6.0;
-        c.rrect(x, y, w, 14.0, 7.0, Rgba::rgb(240, 228, 225));
+        c.rrect(x, y, w, 14.0, 7.0, LINE);
         c.rrect(x, y, (w * p.pct / 100.0).max(14.0), 14.0, 7.0, ACCENT);
         let pct = format!("{:.0}%", p.pct);
         c.text(&self.fonts.extrabold, 40.0, x, y + 72.0, INK, &pct);
-        c.text(&self.fonts.semibold, 18.0, x + 110.0, y + 64.0, MUTED, &p.label);
+        let pw = c.text_width(&self.fonts.extrabold, 40.0, &pct);
+        c.text(&self.fonts.semibold, 18.0, x + pw + 16.0, y + 64.0, MUTED, &p.label);
         if self.screen == Screen::Installing {
             if let Some(e) = p.ends {
                 let t = format!("Осталось {}", sys::minutes(e.saturating_duration_since(Instant::now()).as_secs()));
@@ -1705,12 +1707,13 @@ impl App {
                 let t = format!("{:.0} МБ/с", p.speed.max(1.0));
                 let tw = c.text_width(&self.fonts.medium, 15.0, &t);
                 c.text(&self.fonts.medium, 15.0, x + w - tw, y + 90.0, MUTED, &t);
-                if p.speed < SLOW { c.text(&self.fonts.medium, 15.0, x, y + 244.0, MUTED, "Флешка читается медленно. Так бывает, просто дождись конца."); }
-            }
+                }
+            let slow = p.step == 1 && p.speed > 0.0 && p.speed < SLOW;
+            c.text(&self.fonts.medium, 15.0, x, y + 256.0, MUTED, if slow { "Флешка читается медленно, но всё идёт как надо. Не выключай компьютер." } else { "Не выключай компьютер и не вынимай флешку." });
             for (i, st) in sys::STEPS.iter().enumerate() {
                 let done = i < p.step;
                 let cur = i == p.step;
-                let col = if done { OK } else if cur { ACCENT } else { Rgba::rgb(216, 198, 192) };
+                let col = if done { OK } else if cur { ACCENT } else { OFF };
                 let ry = y + 104.0 + i as f32 * 27.0;
                 c.circle(x + 8.0, ry, 8.0, col);
                 if done { c.check(x, ry - 8.0, 16.0, CARD); }
@@ -1761,9 +1764,10 @@ impl App {
             c.rrect(qx, qy, q, q, 10.0, CARD);
             for (i, _) in m.iter().enumerate().filter(|m| *m.1) { c.rrect(qx + (i % SIDE + 3) as f32 * k, qy + (i / SIDE + 3) as f32 * k, k, k, 0.0, INK); }
         }
-        let lines = c.wrap(&self.fonts.medium, 14.0, &self.msg, w - 40.0 - 140.0);
-        for (i, l) in lines.iter().take(7).enumerate() {
-            c.text(&self.fonts.medium, 14.0, x + 20.0, y0 + 28.0 + i as f32 * 19.0, Rgba::rgb(120, 30, 50), l);
+        let mut lines = c.wrap(&self.fonts.medium, 15.0, &self.msg, w - 40.0 - 140.0);
+        if lines.len() > 6 { lines.truncate(6); lines[5] += "…"; }
+        for (i, l) in lines.iter().enumerate() {
+            c.text(&self.fonts.medium, 15.0, x + 20.0, y0 + 30.0 + i as f32 * 20.0, Rgba::rgb(120, 30, 50), l);
         }
         let (t, col) = match &self.saved {
             None => ("Наведи камеру телефона на код: там можно рассказать о проблеме".to_string(), MUTED),
@@ -1771,7 +1775,7 @@ impl App {
             Some(Err(t)) => (t.clone(), DANGER),
         };
         c.text(&self.fonts.medium, 15.0, x, y0 + 174.0, col, &t);
-        let y = CY1 - 80.0;
+        let y = CY1 - 86.0;
         let w1 = self.button(c, CX0 + 48.0, y, "Попробовать снова", true, Act::Retry);
         let w2 = self.button(c, CX0 + 48.0 + w1 + 14.0, y, "Сохранить отчёт", false, Act::Report);
         self.button(c, CX0 + 48.0 + w1 + w2 + 28.0, y, "Перезагрузить", false, Act::Reboot);

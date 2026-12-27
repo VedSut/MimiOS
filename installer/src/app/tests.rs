@@ -5,10 +5,10 @@ fn scene(name: &str) -> App {
     let screen = match name.split('_').next().unwrap() {
         "drivers" => Screen::Drivers, "check" => Screen::Check, "disk" => Screen::Disk, "account" => Screen::Account, "apps" => Screen::Apps, "look" => Screen::Look,
         "confirm" => Screen::Confirm, "installing" => Screen::Installing, "done" => Screen::Done, "repair" => Screen::Repair, "error" => Screen::Error,
-        "post" => Screen::Post, "postdone" => Screen::PostDone, _ => Screen::Welcome,
+        "post" => Screen::Post, "extras" => Screen::Extras, "wifi" => Screen::Wifi, "postdone" => Screen::PostDone, _ => Screen::Welcome,
     };
     crate::audio::MUTE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut a = App::new(if matches!(screen, Screen::Post | Screen::PostDone) { Mode::FirstLogon } else { Mode::Demo });
+    let mut a = App::new(if matches!(screen, Screen::Post | Screen::PostDone | Screen::Wifi) { Mode::FirstLogon } else { Mode::Demo });
     // показ первого входа меняет ход работы сам: картинке он не нужен
     a.prog = Default::default();
     a.sound = false;
@@ -41,11 +41,16 @@ fn scene(name: &str) -> App {
         "disk_bye" => a.debug_bye(),
         "account_msg" => { a.fields = ["Александра Константиновна".into(), "0123456789012345678901234567890!".into(), "WWWWWWWWWWWWWWW".into()]; a.field = 1; a.msg = "Имя пользователя и имя компьютера должны отличаться".into(); a.want_focus = Some(Act::Layout); }
         "apps_all" => { a.apps = [true; 18]; a.want_focus = Some(Act::App(3)); }
+        "look_pack" => { a.act(Act::Pack(2)); a.want_focus = Some(Act::Pack(4)); }
+        "extras_all" => { a.extras = [true; EXTRAS.len()]; a.want_focus = Some(Act::Extra(1)); }
+        "wifi_bad" => { a.debug_wifi_bad(); a.want_focus = Some(Act::NetPw); }
+        "error_saved" => a.saved = Some(Ok("Отчёт лежит в E:\\MimiReport\\1".into())),
         "look_two" => { a.theme = 2; a.avatar = 1; a.wall = 3; a.rotate = true; a.want_focus = Some(Act::Wall(1)); }
         "confirm_bad" => { a.fields[0] = "Александра Конст".into(); a.apps = [true; 18]; a.report.lock().unwrap().replace(Report { items: vec![], bad: vec![0] }); }
         "confirm_gap" => { gap(&mut a); a.want_focus = Some(Act::Install); }
         "repair_none" => a.repair = None,
         "repair_busy" => a.rstate.lock().unwrap().busy = Some("Копирую фото: 124 из 2048".into()),
+        "repair_wait" => { a.rstate.lock().unwrap().busy = Some("Копирую фото: 124 из 2048".into()); a.msg = "Подожди, работа ещё идёт".into(); }
         "repair_off" => { if let Some(i) = &mut a.repair { i.shell_on = false; } let mut s = a.rstate.lock().unwrap(); s.ok = true; s.msg = "Готово, оболочка выключена".into(); drop(s); a.want_focus = Some(Act::RReset); }
         "done_fail" | "postdone_fail" => a.debug_failed(),
         "error_bye" => a.debug_bye(),
@@ -55,11 +60,11 @@ fn scene(name: &str) -> App {
     a
 }
 
-const SCENES: [&str; 43] = [
+const SCENES: [&str; 50] = [
     "welcome", "welcome_repair", "welcome_screens", "welcome_screens1", "welcome_trial", "drivers", "drivers_none", "drivers_msg", "check", "check_wait",
     "disk", "disk_none", "disk_gap", "disk_long", "disk_msg", "disk_busy", "disk_format", "disk_delete", "disk_efi", "disk_clean", "disk_create", "disk_createbad", "disk_bye",
-    "account", "account_msg", "apps", "apps_all", "look", "look_two", "confirm", "confirm_bad", "confirm_gap", "installing", "done", "done_fail",
-    "repair", "repair_none", "repair_busy", "repair_off", "error", "error_long", "post", "postdone",
+    "account", "account_msg", "apps", "apps_all", "look", "look_two", "look_pack", "extras", "extras_all", "wifi", "wifi_bad", "confirm", "confirm_bad", "confirm_gap", "installing", "done", "done_fail",
+    "repair", "repair_none", "repair_busy", "repair_off", "error", "error_long", "error_saved", "repair_wait", "post", "postdone",
 ];
 
 /// картинки для глаз: MIMI_SHOTS=папка, при желании MIMI_SIZES=1280x720,1024x768

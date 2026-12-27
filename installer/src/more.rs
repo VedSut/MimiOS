@@ -20,7 +20,6 @@ pub const PACKS: [(&str, &str, Option<usize>, u8); 6] = [
 /// без ответа столько секунд — дальше без интернета: компьютер могли оставить одного
 const PATIENCE: u64 = 240;
 const NET_ROWS: usize = 4;
-const SOFT: Rgba = Rgba::rgb(251, 246, 245);
 
 pub struct Net {
     seen: Arc<Mutex<(Vec<WifiNet>, bool)>>,
@@ -52,23 +51,15 @@ impl App {
     pub(super) fn draw_packs(&mut self, c: &mut Canvas, x: f32, y0: f32, w: f32) -> f32 {
         let f = self.fonts;
         c.text(&f.semibold, 14.0, x + 2.0, y0 + 10.0, MUTED, "Готовый набор: цвет, обои, звуки и курсор");
-        // подписи разной длины делят ряд так, чтобы он занял всю ширину
-        let pad = |c: &Canvas| (w - 8.0 * 2.0 - PACKS[..3].iter().map(|p| c.text_width(&f.semibold, 15.0, p.0)).sum::<f32>()) / 3.0;
-        for row in 0..2 {
-            let names = &PACKS[row * 3..row * 3 + 3];
-            let p = if row == 0 { pad(c) } else { (w - 16.0 - names.iter().map(|p| c.text_width(&f.semibold, 15.0, p.0)).sum::<f32>()) / 3.0 };
-            let (mut cx, y) = (x, y0 + 18.0 + row as f32 * 38.0);
-            for (k, n) in names.iter().enumerate() {
-                let i = row * 3 + k;
-                let (a, on) = (Act::Pack(i), self.pack == Some(i));
-                let cw = c.text_width(&f.semibold, 15.0, n.0) + p;
-                if self.focused(a) { c.rrect_stroke(cx - 3.0, y - 3.0, cw + 6.0, 38.0, 19.0, 2.0, ACCENT.alpha(140)); }
-                c.rrect(cx, y, cw, 32.0, 16.0, if on { ACCENT } else { SOFT });
-                if !on { c.rrect_stroke(cx + 0.5, y + 0.5, cw - 1.0, 31.0, 15.5, 1.2, LINE); }
-                c.text_center(&f.semibold, 15.0, cx + cw / 2.0, y + 21.5, if on { CARD } else { INK }, n.0);
-                self.hit(cx, y, cw, 32.0, a);
-                cx += cw + 8.0;
-            }
+        let cw = (w - 16.0) / 3.0;
+        for (i, n) in PACKS.iter().enumerate() {
+            let (cx, y) = (x + (i % 3) as f32 * (cw + 8.0), y0 + 18.0 + (i / 3) as f32 * 38.0);
+            let (a, on) = (Act::Pack(i), self.pack == Some(i));
+            if self.focused(a) { c.rrect_stroke(cx - 3.0, y - 3.0, cw + 6.0, 38.0, 19.0, 2.0, ACCENT); }
+            c.rrect(cx, y, cw, 32.0, 16.0, if on { ACCENT } else { WELL });
+            if !on { c.rrect_stroke(cx + 0.5, y + 0.5, cw - 1.0, 31.0, 15.5, 1.2, LINE); }
+            c.text_center(&f.semibold, 15.0, cx + cw / 2.0, y + 21.5, if on { CARD } else { INK }, n.0);
+            self.hit(cx, y, cw, 32.0, a);
         }
         102.0
     }
@@ -78,11 +69,12 @@ impl App {
         let (x, w, rh) = (CX0 + 48.0, CX1 - CX0 - 96.0, 46.0);
         for (i, (_, t, d, _)) in EXTRAS.iter().enumerate() {
             let (a, on, y) = (Act::Extra(i), self.extras[i], y0 + i as f32 * (rh + 5.0));
-            c.rrect(x, y, w, rh, 14.0, if self.focused(a) { CHIP } else { SOFT });
+            if self.focused(a) { c.rrect_stroke(x - 3.0, y - 3.0, w + 6.0, rh + 6.0, 17.0, 2.0, ACCENT); }
+            c.rrect(x, y, w, rh, 14.0, WELL);
             c.text(&f.semibold, 16.0, x + 18.0, y + 20.0, INK, t);
-            c.text(&f.medium, 13.5, x + 18.0, y + 38.0, MUTED, d);
+            c.text(&f.medium, 14.0, x + 18.0, y + 38.0, MUTED, d);
             let (sx, sy) = (x + w - 62.0, y + 11.0);
-            c.rrect(sx, sy, 44.0, 24.0, 12.0, if on { ACCENT } else { Rgba::rgb(222, 206, 200) });
+            c.rrect(sx, sy, 44.0, 24.0, 12.0, if on { ACCENT } else { FAINT });
             c.circle(sx + if on { 32.0 } else { 12.0 }, sy + 12.0, 9.0, CARD);
             self.hit(x, y, w, rh, a);
         }
@@ -187,33 +179,34 @@ impl App {
         // Tab доходит и до сетей за краем списка
         self.net.top = self.net.top.min(list.len().saturating_sub(NET_ROWS));
         if list.is_empty() {
-            c.rrect(x, y0, w, 84.0, 16.0, SOFT);
+            c.rrect(x, y0, w, 84.0, 16.0, WELL);
             c.text(&f.semibold, 17.0, x + 20.0, y0 + 36.0, INK, "Ищу сети…");
             c.text(&f.medium, 15.0, x + 20.0, y0 + 62.0, MUTED, "Можно подключить и кабель: я замечу его сама");
         }
         for (k, n) in list.iter().enumerate().skip(self.net.top).take(NET_ROWS) {
             let (a, on, y) = (Act::Net(k), self.net.sel.as_ref() == Some(&n.ssid), y0 + (k - self.net.top) as f32 * rh);
-            if self.focused(a) { c.rrect_stroke(x - 2.0, y - 2.0, w + 4.0, rh - 1.0, 14.0, 2.0, ACCENT.alpha(140)); }
-            c.rrect(x, y, w, rh - 5.0, 12.0, if on { CHIP } else { SOFT });
-            c.text(&f.semibold, 16.0, x + 18.0, y + 23.0, INK, &n.ssid.chars().take(34).collect::<String>());
+            if self.focused(a) { c.rrect_stroke(x - 3.0, y - 3.0, w + 6.0, rh + 1.0, 15.0, 2.0, ACCENT); }
+            c.rrect(x, y, w, rh - 5.0, 12.0, if on { CHIP } else { WELL });
+            if on { c.rrect_stroke(x + 0.75, y + 0.75, w - 1.5, rh - 6.5, 11.5, 1.5, ACCENT); }
+            c.text(&f.semibold, 16.0, x + 18.0, y + 23.0, INK, &c.ellipsize(&f.semibold, 16.0, &n.ssid, w - 200.0));
             let t = if !n.profile.is_empty() { "сохранена" } else if n.secured { "с паролем" } else { "без пароля" };
             let tw = c.text_width(&f.medium, 14.0, t);
             c.text(&f.medium, 14.0, x + w - 62.0 - tw, y + 23.0, MUTED, t);
             for b in 0..4 {
                 let h = 5.0 + b as f32 * 4.0;
-                c.rrect(x + w - 44.0 + b as f32 * 7.0, y + 26.0 - h, 5.0, h, 2.0, if n.signal > [0, 20, 45, 70][b] { ACCENT } else { Rgba::rgb(222, 206, 200) });
+                c.rrect(x + w - 44.0 + b as f32 * 7.0, y + 26.0 - h, 5.0, h, 2.0, if n.signal > [0, 20, 45, 70][b] { ACCENT } else { OFF });
             }
             self.hit(x, y, w, rh - 5.0, a);
         }
         if list.len() > NET_ROWS {
-            let t = format!("{}–{} из {} · колесо мыши", self.net.top + 1, self.net.top + NET_ROWS, list.len());
+            let t = format!("{}–{} из {} · крути колесо", self.net.top + 1, self.net.top + NET_ROWS, list.len());
             let tw = c.text_width(&f.medium, 14.0, &t);
             c.text(&f.medium, 14.0, x + w - tw, CY0 + 100.0, MUTED, &t);
         }
         if self.needs_pw() {
             let (y, fw) = (y0 + NET_ROWS as f32 * rh + 8.0, w - 236.0);
             let on = self.focused(Act::NetPw);
-            c.rrect(x, y, fw, 46.0, 14.0, SOFT);
+            c.rrect(x, y, fw, 46.0, 14.0, WELL);
             c.rrect_stroke(x, y, fw, 46.0, 14.0, if on { 2.0 } else { 1.2 }, if on { ACCENT } else { LINE });
             if self.net.pw.is_empty() && !on { c.text(&f.medium, 16.0, x + 18.0, y + 29.0, MUTED, "Пароль от Wi-Fi"); }
             // длинный пароль виден с конца, там же и курсор
@@ -226,7 +219,7 @@ impl App {
             let mut bx = x + fw + 12.0;
             for (t, a) in [(if self.net.peek { "Скрыть" } else { "Показать" }, Act::Peek), (crate::layout_name(), Act::Layout)] {
                 let cw = if a == Act::Layout { x + w - bx } else { 128.0 };
-                if self.focused(a) { c.rrect_stroke(bx - 3.0, y, cw + 6.0, 46.0, 23.0, 2.0, ACCENT.alpha(140)); }
+                if self.focused(a) { c.rrect_stroke(bx - 3.0, y, cw + 6.0, 46.0, 23.0, 2.0, ACCENT); }
                 c.rrect(bx, y + 3.0, cw, 40.0, 20.0, CHIP);
                 c.text_center(&f.semibold, 15.0, bx + cw / 2.0, y + 28.5, ACCENT, t);
                 self.hit(bx, y + 3.0, cw, 40.0, a);
@@ -237,6 +230,8 @@ impl App {
         let w1 = self.button(c, x, y, "Подключиться", true, Act::NetGo);
         let w2 = self.button(c, x + w1 + 14.0, y, "Без интернета", false, Act::NetSkip);
         let (t, col) = if self.net.busy.is_some() { ("Подключаюсь…".to_string(), ACCENT) } else { (self.net.msg.clone(), DANGER) };
-        for (i, l) in c.wrap(&f.semibold, 14.0, &t, w - w1 - w2 - 34.0).iter().take(2).enumerate() { c.text(&f.semibold, 14.0, x + w1 + w2 + 34.0, y + 22.0 + i as f32 * 19.0, col, l); }
+        let lines = c.wrap(&f.semibold, 14.0, &t, w - w1 - w2 - 34.0);
+        let top = if lines.len() > 1 { 21.0 } else { 30.5 };
+        for (i, l) in lines.iter().take(2).enumerate() { c.text(&f.semibold, 14.0, x + w1 + w2 + 34.0, y + top + i as f32 * 19.0, col, l); }
     }
 }
