@@ -30,9 +30,9 @@ fn freq() -> f64 { let mut f = 0i64; unsafe { QueryPerformanceFrequency(&mut f);
 fn clock() -> f64 { let mut t = 0i64; unsafe { QueryPerformanceCounter(&mut t); } t as f64 / freq() }
 
 #[repr(C)]
-struct Props { p: EVENT_TRACE_PROPERTIES, name: [u16; 64] }
+pub(super) struct Props { pub(super) p: EVENT_TRACE_PROPERTIES, name: [u16; 64] }
 
-fn props() -> Box<Props> {
+pub(super) fn props() -> Box<Props> {
     let mut b: Box<Props> = Box::new(unsafe { std::mem::zeroed() });
     b.p.Wnode.BufferSize = std::mem::size_of::<Props>() as u32;
     b.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
@@ -65,7 +65,7 @@ unsafe extern "system" fn on_event(r: *mut EVENT_RECORD) {
     }
 }
 
-fn enable(s: CONTROLTRACE_HANDLE, g: &GUID, key: u64, ids: &[u16]) -> bool {
+pub(super) fn enable(s: CONTROLTRACE_HANDLE, g: &GUID, key: u64, ids: &[u16]) -> bool {
     // пропускать только нужные события, остальных у видеоядра тысячи в секунду
     let mut f = vec![1u8, 0];
     f.extend((ids.len() as u16).to_le_bytes());

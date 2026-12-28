@@ -296,8 +296,8 @@ impl Terminal {
             self.menu.show(x, 50.0, vec![
                 MenuItem::new("PowerShell", Some(Ic::Terminal)).hint("Ctrl+T"),
                 MenuItem::new("Командная строка", Some(Ic::ChevRight)),
-                MenuItem::new("PowerShell от администратора", Some(Ic::Shield)).sep().off(self.admin),
-                MenuItem::new("Командная строка от администратора", Some(Ic::Shield)).off(self.admin),
+                MenuItem::new("PowerShell от администратора", Some(Ic::Shield)).sep(),
+                MenuItem::new("Командная строка от администратора", Some(Ic::Shield)),
             ], 1);
         }
         if let Some(i) = close { self.close_tab(i); }
@@ -584,6 +584,8 @@ impl View for Terminal {
             match (self.menu.tag, i) {
                 (1, 0) => self.want = Some(Shell::Ps),
                 (1, 1) => self.want = Some(Shell::Cmd),
+                // окно уже с правами: новая вкладка получит их сама
+                (1, n) if self.admin => self.want = Some(if n == 3 { Shell::Cmd } else { Shell::Ps }),
                 (1, n) => { let c = n == 3; host::later(move || { open_admin(c); }); }
                 (2, 0) => { self.copy(); }
                 (2, 1) => self.paste(),

@@ -371,6 +371,12 @@ pub fn from_cmd_copydata(lp: LPARAM) -> bool {
         "phone" => phone::open(),
         c if c.starts_with("phone-give:") => phone::give(&c[11..]),
         "night" => crate::sys::quick::sync_night(true),
+        c if c.starts_with("files:") => {
+            let (dir, sel) = c[6..].split_once('|').unwrap_or((&c[6..], ""));
+            let mut a = vec!["--files", crate::files::RELAYED, dir];
+            if !sel.is_empty() { a.extend(["--select", sel]); }
+            spawn_mimi(&a);
+        }
         c if c.starts_with("say:") => say::answer(&c[4..]),
         c if c.starts_with("wall:") => crate::wall::said(&c[5..]),
         c if c.starts_with("replay:") => gamebar::replay_said(&c[7..]),

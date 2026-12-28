@@ -312,12 +312,6 @@ fn ansi(b: &[u8]) -> String {
     String::from_utf16_lossy(&w[..n.max(0) as usize])
 }
 
-/// COM на всё время работы. CoInitializeEx здесь не годится: поток закончится и закроет COM, а windows-rs помнит адреса своих фабрик
-fn com() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
-}
-
 /// Картинка с диска не больше max точек по длинной стороне, повёрнутая как снимали; второе — настоящий размер
 fn picture(path: &Path, max: u32) -> Option<(Img, (u32, u32))> {
     use windows::core::{w, Interface, PCWSTR, PROPVARIANT};

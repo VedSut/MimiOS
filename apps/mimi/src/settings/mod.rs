@@ -2,7 +2,7 @@
 
 pub mod features;
 pub mod persona;
-mod autoruns;
+pub(crate) mod autoruns;
 mod focus;
 mod games;
 mod guard;
@@ -38,7 +38,7 @@ enum Sub { None, App(String), Wifi(String), Adapter(String), Zone, Packs, /** п
 
 /// какой выпадающий список сейчас открыт
 #[derive(Clone, Copy)]
-enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize), Knob(usize), /** схема в профиле: true — после игры */ Plan(bool), Autorun(usize) }
+enum MenuFor { Modes, Timeout(windows_sys::core::GUID, windows_sys::core::GUID, bool), Button(windows_sys::core::GUID), Wheel, Evening, Morning, Pack(usize), Knob(usize), /** схема в профиле: true — после игры */ Plan(bool), Autorun }
 
 const PAGES: &[(Page, &str, Ic, &str)] = &[
     (Page::Look, "Оформление", Ic::Palette, "look"),
@@ -1328,7 +1328,7 @@ impl View for Settings {
                 MenuFor::Pack(k) => self.pack_menu(k, i),
                 MenuFor::Knob(k) => self.knob_menu(k, i),
                 MenuFor::Plan(rest) => self.plan_menu(rest, i),
-                MenuFor::Autorun(k) => self.autorun_menu(k, i),
+                MenuFor::Autorun => self.autorun_menu(i),
                 MenuFor::Modes => {}
             }
             if !matches!(self.menu_for, MenuFor::Modes) { self.menu_for = MenuFor::Modes; } else

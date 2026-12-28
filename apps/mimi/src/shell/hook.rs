@@ -233,10 +233,34 @@ pub fn install(target: HWND) {
     // оба перехвата — в своём потоке: пока оболочка рисует или ждёт систему, ввод не должен ждать её,
     // а слишком медленный перехват Windows отключает
     std::thread::spawn(|| unsafe {
-        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), h, 0);
-        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), h, 0);
+        use windows_sys::Win32::System::Threading::*;
+        // игра на старте занимает все ядра: ответить надо раньше неё. Работы здесь на микросекунды
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let mut hooks = catch();
+        SetTimer(std::ptr::null_mut(), 0, RENEW, None);
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 { if msg.message == WM_TIMER { hooks = renew(hooks); } }
     });
+}
+
+/// как часто ставить перехват заново, мс
+const RENEW: u32 = 2000;
+
+unsafe fn catch() -> [HHOOK; 2] {
+    let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+    [SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), h, 0), SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), h, 0)]
+}
+
+/// Перехват теряется молча: не успели ответить под нагрузкой — Windows его снимает, а программа, поставившая свой позже
+/// (Rockstar Launcher вместе с GTA 5), может не передать клавиши дальше. Тогда Win открывает Пуск Windows, а Win+G молчит.
+/// Узнать об этом нельзя, поэтому ставим заново: новый перехват всегда первый в очереди.
+/// Пока поток здесь, клавиши ждут его, поэтому двойного нажатия не бывает
+unsafe fn renew(old: [HHOOK; 2]) -> [HHOOK; 2] {
+    let mut new = catch();
+    for i in 0..2 {
+        // не поставился — остаётся прежний
+        if new[i].is_null() { new[i] = old[i]; continue; }
+        if !old[i].is_null() && UnhookWindowsHookEx(old[i]) == 0 && i == 0 { crate::util::log("hook: the keyboard hook was gone"); reset(); }
+    }
+    new
 }

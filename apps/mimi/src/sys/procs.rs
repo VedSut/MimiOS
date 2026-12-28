@@ -89,14 +89,49 @@ impl Sampler {
     }
 }
 
-pub fn kill(pid: u32) -> Result<(), String> {
+/// завершить процесс; уже закрывшийся — не ошибка. Ошибка — причина для человека, с маленькой буквы
+pub fn kill(pid: u32) -> Result<(), &'static str> {
     unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() { return Err("Нет прав на завершение этого процесса".into()); }
-        let ok = TerminateProcess(h, 1) != 0;
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return if GetLastError() == ERROR_INVALID_PARAMETER { Ok(()) } else { Err(if crate::util::is_admin() { "Windows защищает эту программу" } else { "нужны права администратора" }) }; }
+        let (mut vital, mut code) = (0, 0);
+        // без такого процесса Windows падает в синий экран; объявить себя таким может и вирус
+        let r = if IsProcessCritical(h, &mut vital) != 0 && vital != 0 { Err("без этой программы Windows сразу упадёт") }
+            else if TerminateProcess(h, 1) != 0 || GetExitCodeProcess(h, &mut code) != 0 && code != STILL_ACTIVE as u32 { Ok(()) }
+            else { Err("Windows не даёт её закрыть") };
         CloseHandle(h);
-        if ok { Ok(()) } else { Err("Процесс не завершился".into()) }
+        r
     }
+}
+
+/// сколько байт каждый процесс прочитал с диска и записал с самого запуска; None — нет прав администратора.
+/// GetProcessIoCounters не годится: считает и обмен через каналы, у браузеров это лишние мегабайты
+pub fn disk() -> Option<HashMap<u32, u64>> {
+    #[link(name = "ntdll")] extern "system" { fn NtQuerySystemInformation(what: i32, out: *mut u8, len: u32, ret: *mut u32) -> i32; }
+    let mut buf: Vec<u64> = vec![0; 128 * 1024];
+    loop {
+        let mut need = 0u32;
+        let r = unsafe { NtQuerySystemInformation(148, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut need) };
+        if r == 0 { return Some(parse(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, (need as usize).min(buf.len() * 8)) })); }
+        // 0xC0000004 — мало места: список успевает вырасти, поэтому с запасом
+        if r as u32 != 0xC000_0004 || buf.len() > 8 << 20 { return None; }
+        buf = vec![0; (need as usize / 8 + 16 * 1024).max(buf.len() * 2)];
+    }
+}
+
+/// запись процесса (256 байт), за ней потоки (по 136) и счётчики: прочитано и записано
+fn parse(b: &[u8]) -> HashMap<u32, u64> {
+    let u4 = |at: usize| b.get(at..at + 4).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+    let u8_ = |at: usize| b.get(at..at + 8).map(|v| u64::from_le_bytes(v.try_into().unwrap()));
+    let mut disk = HashMap::new();
+    let mut at = 0;
+    while let (Some(next), Some(threads), Some(pid)) = (u4(at), u4(at + 4), u8_(at + 0x50)) {
+        let ext = at + 256 + threads as usize * 136;
+        if let (Some(r), Some(w)) = (u8_(ext), u8_(ext + 8)) { disk.insert(pid as u32, r.saturating_add(w)); }
+        if next == 0 { break; }
+        at += next as usize;
+    }
+    disk
 }
 
 /// общая загрузка ЦП по GetSystemTimes
@@ -130,5 +165,54 @@ pub fn memory() -> (u64, u64) {
         m.dwLength = std::mem::size_of_val(&m) as u32;
         windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut m);
         (m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_system_list() {
+        let rec = |next: u32, threads: u32, pid: u64, r: u64, w: u64| {
+            let mut v = vec![0u8; 256 + threads as usize * 136 + 16];
+            v[..4].copy_from_slice(&next.to_le_bytes());
+            v[4..8].copy_from_slice(&threads.to_le_bytes());
+            v[0x50..0x58].copy_from_slice(&pid.to_le_bytes());
+            let e = v.len() - 16;
+            v[e..e + 8].copy_from_slice(&r.to_le_bytes());
+            v[e + 8..].copy_from_slice(&w.to_le_bytes());
+            v
+        };
+        let b = [rec(256 + 272 + 16, 2, 8, 100, 5), rec(0, 1, 12, 7, 0)].concat();
+        assert_eq!(parse(&b), HashMap::from([(8, 105), (12, 7)]));
+        // оборванный ответ не роняет
+        assert!(parse(&b[..300]).is_empty());
+    }
+
+    /// программа успела закрыться сама: это не ошибка, хотя номер ещё занят
+    #[test]
+    fn kill_after_the_end() {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd").args(["/c", "exit"]).creation_flags(0x0800_0000).spawn().unwrap();
+        c.wait().unwrap();
+        assert_eq!(kill(c.id()), Ok(()));
+    }
+
+    /// настоящая запись файла; нужны права администратора
+    #[test]
+    #[ignore]
+    fn real_disk() {
+        use std::io::Write;
+        let me = std::process::id();
+        let a = disk().expect("нет прав администратора")[&me];
+        let f = std::env::temp_dir().join("mimi_disk_test.bin");
+        let mut h = std::fs::File::create(&f).unwrap();
+        h.write_all(&vec![7u8; 20 << 20]).unwrap();
+        h.sync_all().unwrap();
+        let b = disk().unwrap()[&me];
+        let _ = std::fs::remove_file(&f);
+        println!("записано 20 МБ, насчитано {} КБ", (b - a) / 1024);
+        assert!(b - a >= 20 << 20 && b - a < 40 << 20);
     }
 }

@@ -77,8 +77,8 @@ pub fn list() -> Vec<Win> {
         let class = class_of(h);
         let key = if let Some(m) = super::apps::MimiApp::from_class(&class) {
             m.key().to_string()
-        } else if class == "MimiDraw" || class == "MimiClip" {
-            // окна самой Mimi.exe, которые закрепить нельзя: без картинки или видео они пустые
+        } else if matches!(class.as_str(), "MimiDraw" | "MimiClip" | "MimiProps") {
+            // окна самой Mimi.exe, которые закрепить нельзя: без картинки, видео или программы они пустые
             format!("win:{class}")
         } else if exe.to_lowercase().ends_with("applicationframehost.exe") {
             format!("uwp:{}", title_of(h))
@@ -101,9 +101,9 @@ pub fn foreground_root() -> isize {
 pub fn activate(h: isize) {
     let h = h as HWND;
     unsafe {
-        // зависшая программа не ответит, и вместе с ней встала бы вся оболочка
-        let hung = IsHungAppWindow(h) != 0;
-        if IsIconic(h) != 0 { if hung { ShowWindowAsync(h, SW_RESTORE); } else { ShowWindow(h, SW_RESTORE); } }
+        // ответа окна не ждём: зависшая или замороженная программа не ответит, и вместе с ней встала бы вся оболочка.
+        // Спрашивать IsHungAppWindow мало: первые пять секунд Windows ещё считает такое окно живым
+        if IsIconic(h) != 0 { ShowWindowAsync(h, SW_RESTORE); }
         if SetForegroundWindow(h) == 0 {
             // обход блокировки переднего плана: короткое нажатие Alt
             let mut inp: [INPUT; 2] = std::mem::zeroed();
@@ -115,7 +115,7 @@ pub fn activate(h: isize) {
             SendInput(2, inp.as_ptr(), std::mem::size_of::<INPUT>() as i32);
             SetForegroundWindow(h);
         }
-        if !hung { BringWindowToTop(h); }
+        SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
     }
 }
 

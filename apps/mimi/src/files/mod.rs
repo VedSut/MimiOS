@@ -3,6 +3,7 @@
 pub mod fs;
 pub mod native;
 mod peek;
+pub mod props;
 
 use crate::art::{self, Pose};
 use crate::gfx::{Rgba, F};
@@ -108,6 +109,9 @@ pub struct Files {
     peek: Option<peek::Peek>,
 }
 
+/// окно открыла оболочка по просьбе другого окна Mimi Files
+pub const RELAYED: &str = "--relayed";
+
 pub fn run(args: &[String]) {
     host::init_process();
     let mut start: Option<PathBuf> = None;
@@ -118,6 +122,13 @@ pub fn run(args: &[String]) {
         if a.eq_ignore_ascii_case("--select") { select = args.get(i + 1).map(PathBuf::from); i += 2; continue; }
         if !a.starts_with("--") && !a.is_empty() { start = Some(PathBuf::from(a.trim_matches('"'))); }
         i += 1;
+    }
+    // Из окна с меньшими правами Windows не даёт перетащить файл в окно с большими. Поэтому права у всех окон
+    // одни, как у Проводника: откроет оболочка. RELAYED — уже открыла, второй раз не просим
+    if !args.iter().any(|a| a == RELAYED) && below_explorer() {
+        let full = |p: &Option<PathBuf>| p.as_ref().map(|p| if p.exists() { std::path::absolute(p).unwrap_or_else(|_| p.clone()) } else { p.clone() }.to_string_lossy().to_string()).unwrap_or_default();
+        unsafe { AllowSetForegroundWindow(u32::MAX); }
+        if shell_cmd(&format!("files:{}|{}", full(&start), full(&select))) { return; }
     }
     let loc = match start {
         Some(p) if p.to_string_lossy().contains("645FF040-5081-101B-9F08-00AA002F954E") => Loc::Bin,
@@ -393,8 +404,15 @@ impl Files {
     fn paste(&mut self) {
         let Some(d) = self.loc.dir().map(|d| d.to_path_buf()) else { return };
         let (files, cut) = clipboard_files();
-        if files.is_empty() { return; }
         let h = self.hwnd;
+        if files.is_empty() {
+            host::later(move || {
+                if !native::clip_inside().is_some_and(|o| native::hand_over(&o, &d)) { return; }
+                host::with_view(h, |v| { let f = unsafe { &mut *(v as *mut dyn View as *mut Files) }; f.reload(); });
+                host::redraw(h);
+            });
+            return;
+        }
         host::later(move || {
             // буфер очищаем, только если файлы и правда переехали
             if cut { if fs::move_to(h, &files, &d) { clipboard_set_text(""); } } else { fs::copy_to(h, &files, &d); }
@@ -502,7 +520,7 @@ impl Files {
             return;
         }
         let can = self.loc.dir().is_some();
-        let has = !clipboard_files().0.is_empty();
+        let has = !clipboard_files().0.is_empty() || native::clip_inside().is_some();
         self.ctx = Ctx::Blank;
         self.menu.show(x, y, vec![
             MenuItem::new("Вставить", Some(Ic::Paste)).hint("Ctrl+V").off(!can || !has),
@@ -1258,6 +1276,9 @@ fn open_away(path: PathBuf, dir: Option<String>) {
 impl View for Files {
     fn frame(&mut self, ui: &mut Ui) {
         let p = ui.p;
+        // клавиши разбираются после того, как список нарисован: без второго кадра выделение и вопрос об удалении
+        // ждали бы случайной перерисовки, до секунды
+        if !ui.inp.keys.is_empty() || !ui.inp.chars.is_empty() { ui.animate(); }
         {
             let mut d = self.drop.borrow_mut();
             d.targets.clear();

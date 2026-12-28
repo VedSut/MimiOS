@@ -732,6 +732,8 @@ pub fn menu(ui: &mut Ui, m: &mut Menu) -> Option<usize> {
     // щелчок мимо закрывает
     if (ui.inp.pressed || ui.inp.rpressed) && !ui.inside(x, y, w, h) { m.open = false; ui.inp.used = true; }
     if res.is_some() { m.open = false; }
+    // закрытое меню уже нарисовано: без нового кадра оно висело бы на экране
+    if !m.open { ui.animate(); }
     res
 }
 
@@ -781,6 +783,8 @@ pub fn chrome(ui: &mut Ui, x0: f32) -> ChromeAct {
 /// затемнение и карточка по центру (модальный диалог); возвращает (x, y) карточки
 pub fn modal(ui: &mut Ui, w: f32, h: f32) -> (f32, f32) {
     let p = ui.p;
+    // щелчок или клавиша могут закрыть окошко, а этот кадр его ещё рисует: без следующего оно висело бы на экране до секунды
+    if ui.inp.released || !ui.inp.keys.is_empty() { ui.animate(); }
     ui.layer = 1;
     ui.overlay(0.0, 0.0, ui.w, ui.h);
     let t = crate::host::ease_out(ui.appear(0x40DA1 ^ (w as u64) << 8 ^ h as u64, 0.18));

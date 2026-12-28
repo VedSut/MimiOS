@@ -230,7 +230,11 @@ fn end(h: isize) {
 fn place(h: isize, r: RECT) {
     unsafe {
         let hw = h as HWND;
-        if IsZoomed(hw) != 0 { ShowWindow(hw, SW_RESTORE); }
+        if IsZoomed(hw) != 0 {
+            // без ожидания: замороженная программа не ответит, и встала бы вся оболочка. Живой хватает нескольких миллисекунд
+            ShowWindowAsync(hw, SW_RESTORE);
+            for _ in 0..20 { if IsZoomed(hw) == 0 { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        }
         for _ in 0..2 {
             let (mut wr, mut vr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
             GetWindowRect(hw, &mut wr);

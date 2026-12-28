@@ -155,6 +155,8 @@ pub struct DropState {
     pub hover: Option<PathBuf>,
     pub over: bool,
     pub files: Vec<PathBuf>,
+    /// файлов на диске ещё нет: источник отдаёт их содержимым (папка внутри zip в Проводнике, вложение письма)
+    pub inside: bool,
     pub effect: u32,
     /// после переноса папку нужно перечитать
     pub changed: bool,
@@ -191,6 +193,34 @@ pub fn files_of(d: &IDataObject) -> Vec<PathBuf> {
     out
 }
 
+/// в источнике есть содержимое файлов без путей
+fn has_inside(d: &IDataObject) -> bool {
+    let f = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(PCWSTR(wide("FileGroupDescriptorW").as_ptr())) } as u16;
+    let fe = FORMATETC { cfFormat: f, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    unsafe { d.QueryGetData(&fe).is_ok() }
+}
+
+/// Файлы без путей достаёт сама Windows: отдаём источник папке, как если бы его бросили в неё в Проводнике.
+/// Прогресс и вопросы о замене — её же
+pub fn hand_over(d: &IDataObject, dest: &Path) -> bool {
+    let (at, copy) = (POINTL::default(), MODIFIERKEYS_FLAGS(0x8));
+    let r = (|| unsafe {
+        let it: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&dest.to_string_lossy()).as_ptr()), None)?;
+        let t: IDropTarget = it.BindToHandler(None, &BHID_SFUIObject)?;
+        let mut e = DROPEFFECT_COPY;
+        t.DragEnter(d, MODIFIERKEYS_FLAGS(copy.0 | 1), at, &mut e)?;
+        if e == DROPEFFECT_NONE { let _ = t.DragLeave(); return Ok(false); }
+        e = DROPEFFECT_COPY;
+        t.Drop(d, copy, at, &mut e)?;
+        windows::core::Result::Ok(true)
+    })();
+    if let Err(e) = &r { crate::util::log(&format!("files from inside: {e}")); }
+    r.unwrap_or(false)
+}
+
+/// то же в буфере обмена: Ctrl+C внутри zip
+pub fn clip_inside() -> Option<IDataObject> { unsafe { OleGetClipboard().ok() }.filter(has_inside) }
+
 impl Target {
     fn locate(&self, pt: &POINTL) -> Option<PathBuf> {
         let mut st = self.st.borrow_mut();
@@ -207,7 +237,7 @@ impl Target {
     fn effect(&self, keys: MODIFIERKEYS_FLAGS, dest: &Option<PathBuf>) -> DROPEFFECT {
         let st = self.st.borrow();
         let Some(dest) = dest else { return DROPEFFECT_NONE };
-        if st.files.is_empty() { return DROPEFFECT_NONE; }
+        if st.files.is_empty() { return if st.inside { DROPEFFECT_COPY } else { DROPEFFECT_NONE }; }
         if st.files.iter().all(|f| f.parent() == Some(dest.as_path())) && st.hover.is_none() { return DROPEFFECT_NONE; }
         if keys.0 & 0x8 != 0 { return DROPEFFECT_COPY; } // Ctrl
         if keys.0 & 0x4 != 0 { return DROPEFFECT_MOVE; } // Shift
@@ -225,7 +255,9 @@ impl Target {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, pdataobj: Option<&IDataObject>, grfkeystate: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let files = pdataobj.map(files_of).unwrap_or_default();
-        { let mut st = self.st.borrow_mut(); st.files = files; st.over = true; }
+        let inside = files.is_empty() && pdataobj.is_some_and(has_inside);
+        // папка подсвечивается, только если бросок и правда сработает
+        { let mut st = self.st.borrow_mut(); st.over = inside || !files.is_empty(); st.files = files; st.inside = inside; }
         let dest = self.locate(pt);
         let e = permitted(self.effect(grfkeystate, &dest), unsafe { *pdweffect });
         unsafe {
@@ -249,7 +281,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; st.files.clear(); }
+        { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; st.files.clear(); st.inside = false; }
         if let Some(hp) = &self.helper { unsafe { let _ = hp.DragLeave(); } }
         self.redraw();
         Ok(())
@@ -265,7 +297,14 @@ impl IDropTarget_Impl for Target_Impl {
             // перенос выполняем сами, источнику сообщаем «ничего», чтобы он не удалял исходники повторно
             *pdweffect = if e == DROPEFFECT_MOVE { DROPEFFECT_NONE } else { e };
         }
-        let (files, hwnd) = { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; (std::mem::take(&mut st.files), st.hwnd) };
+        let (files, inside, hwnd) = { let mut st = self.st.borrow_mut(); st.over = false; st.hover = None; (std::mem::take(&mut st.files), std::mem::take(&mut st.inside), st.hwnd) };
+        if let (true, true, Some(d), Some(dest)) = (files.is_empty(), inside, pdataobj, &dest) {
+            // источник жив, только пока мы не ответили
+            if e == DROPEFFECT_NONE || !hand_over(d, dest) { unsafe { *pdweffect = DROPEFFECT_NONE; } }
+            self.st.borrow_mut().changed = true;
+            self.redraw();
+            return Ok(());
+        }
         if let (Some(dest), true) = (dest, e != DROPEFFECT_NONE) {
             let st = self.st.clone();
             // временные файлы архиватор удалит, как только мы ответим: их забираем, не откладывая
@@ -308,6 +347,38 @@ pub fn drag_out(hwnd: windows_sys::Win32::Foundation::HWND, paths: &[PathBuf]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// бросок из zip, открытого в Проводнике: путей у файлов нет, папку с содержимым достаёт Windows
+    #[test]
+    fn takes_files_out_of_zip() {
+        let d = std::env::temp_dir().join(format!("mimi_zip_{}", std::process::id()));
+        let (src, to) = (d.join("src"), d.join("to"));
+        std::fs::create_dir_all(src.join("mods")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(src.join("mods").join("a.jar"), "мод").unwrap();
+        std::fs::write(src.join("b.txt"), "текст").unwrap();
+        let zip = d.join("t.zip");
+        assert!(std::process::Command::new(r"C:\Windows\System32\tar.exe").arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&src).args(["mods", "b.txt"]).status().unwrap().success());
+        unsafe { OleInitialize(None).unwrap(); }
+        let (folder, kids, _keep) = parent_and_children(&[zip.join("mods"), zip.join("b.txt")]).unwrap();
+        let data: IDataObject = unsafe { folder.GetUIObjectOf(HWND::default(), &kids, None).unwrap() };
+        assert!(files_of(&data).is_empty() && has_inside(&data));
+        assert!(hand_over(&data, &to));
+        // Windows копирует в своём потоке, а источник отвечает через наш
+        let (a, b) = (to.join("mods").join("a.jar"), to.join("b.txt"));
+        for _ in 0..200 {
+            let mut m = MSG::default();
+            unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+            if a.exists() && b.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(&b).unwrap().as_str()), ("мод", "текст"));
+        // обычные файлы идут прежним путём
+        let (folder, kids, _keep) = parent_and_children(&[src.join("b.txt")]).unwrap();
+        let data: IDataObject = unsafe { folder.GetUIObjectOf(HWND::default(), &kids, None).unwrap() };
+        assert_eq!(files_of(&data), [src.join("b.txt")]);
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn archiver_only_copies() {

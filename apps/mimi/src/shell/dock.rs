@@ -141,7 +141,17 @@ fn check_full() {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(fg, &mut pid); }
     let own = pid == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
-    set_full(away().rude && !own && !plain_max(fg));
+    set_full(away().rude && !own && !plain_max(fg) && (screen_filler(fg) || screen_filler(in_middle())));
+}
+
+/// Проводник говорит, когда программа заняла экран, но о конце сообщает не всегда: игру свернули или она сменила окно
+/// на старте, а док остался бы спрятан. Поэтому сверяемся с тем, что на экране на самом деле
+fn screen_filler(h: HWND) -> bool { !h.is_null() && !super::hook::class_is(h, "WorkerW") && !super::hook::class_is(h, "Progman") && super::focus::fills(h) }
+
+/// окно посреди основного монитора: игра видна, даже когда щёлкнули по другому монитору
+fn in_middle() -> HWND {
+    let m = primary_monitor();
+    unsafe { GetAncestor(WindowFromPoint(POINT { x: (m.left + m.right) / 2, y: (m.top + m.bottom) / 2 }), GA_ROOT) }
 }
 
 /// какие окна заходят на пилюлю дока
@@ -324,10 +334,11 @@ impl Dock {
                             match w.key.as_str() {
                                 "win:MimiDraw" => "Правка снимков".into(),
                                 "win:MimiClip" => "Обрезка видео".into(),
+                                "win:MimiProps" => "Свойства".into(),
                                 k => if k.starts_with("uwp:") || stem.is_empty() { w.title.clone() } else { title_case(&stem) }
                             }
                         });
-                        let icon = if let Some(m) = MimiApp::from_key(&w.key) { IconSrc::Mimi(m) } else if w.key == "win:MimiDraw" { IconSrc::Glyph(Ic::Pencil) } else if w.key == "win:MimiClip" { IconSrc::Glyph(Ic::Cut) } else if w.key.starts_with("uwp:") || w.exe.is_empty() { IconSrc::Glyph(Ic::Apps) } else { IconSrc::Shell(w.exe.clone()) };
+                        let icon = if let Some(m) = MimiApp::from_key(&w.key) { IconSrc::Mimi(m) } else if w.key == "win:MimiDraw" { IconSrc::Glyph(Ic::Pencil) } else if w.key == "win:MimiClip" { IconSrc::Glyph(Ic::Cut) } else if w.key == "win:MimiProps" { IconSrc::Glyph(Ic::Info) } else if w.key.starts_with("uwp:") || w.exe.is_empty() { IconSrc::Glyph(Ic::Apps) } else { IconSrc::Shell(w.exe.clone()) };
                         out.push(AppItem { key: w.key.clone(), name, icon, wins: Vec::new(), pinned: false, active: false, flash: false, drop: false });
                         out.len() - 1
                     }

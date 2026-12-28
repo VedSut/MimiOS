@@ -88,6 +88,8 @@ pub fn lnk_target(p: &Path) -> Option<(String, bool)> {
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
+    // без COM ярлык молча остаётся без цели, а зовут отсюда и простые фоновые потоки
+    com();
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let pf: IPersistFile = sl.cast().ok()?;
@@ -259,5 +261,16 @@ pub fn draw_icon(c: &mut Canvas, ld: &mut Loader, src: &IconSrc, name: &str, x: 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// поток, в котором COM никто не готовил: ярлык там молча оставался без цели
+    #[test]
+    fn shortcuts_open_in_any_thread() {
+        let menu = std::path::PathBuf::from(super::env("ProgramData")).join(r"Microsoft\Windows\Start Menu\Programs");
+        let v = std::thread::spawn(move || { let mut v = Vec::new(); super::scan(&menu, 0, &mut v); v }).join().unwrap();
+        assert!(v.iter().any(|a| a.key.ends_with(".exe")), "{v:?}");
     }
 }

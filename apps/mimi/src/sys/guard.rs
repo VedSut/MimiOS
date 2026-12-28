@@ -514,6 +514,15 @@ fn pid(id: u32) -> Option<Pid> {
     }
 }
 
+/// тот же процесс, и он ещё работает: завершённый остаётся виден, пока его кто-то держит открытым
+fn alive(p: Pid) -> bool { with_access(p, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe { let mut c = 0; GetExitCodeProcess(h, &mut c) != 0 && c == STILL_ACTIVE as u32 }).unwrap_or(false) }
+
+/// записанные в реестре процессы, которые ещё живы: номер мог достаться уже другой программе
+fn pids_at(root: windows_sys::Win32::System::Registry::HKEY, name: &str) -> Vec<Pid> {
+    reg_multi(root, REG, name).iter().filter_map(|l| { let (a, b) = l.split_once('|')?; Some(Pid { id: a.parse().ok()?, born: b.parse().ok()? }) }).filter(|p| alive(*p)).collect()
+}
+fn save_pids(root: windows_sys::Win32::System::Registry::HKEY, name: &str, v: &[Pid]) -> bool { reg_set_multi(root, REG, name, &v.iter().map(|p| format!("{}|{}", p.id, p.born)).collect::<Vec<_>>()) }
+
 /// системные процессы и сама Mimi неприкосновенны: остановишь — встанет вся Windows
 fn may_freeze(id: u32, exe: &str) -> bool { id > 4 && id != std::process::id() && !exe.is_empty() && (hands(exe) || !genuine(exe)) }
 
@@ -872,8 +881,7 @@ pub fn cases() -> Vec<Case> { CASES.lock().map(|c| c.clone()).unwrap_or_default(
 fn note_frozen() {
     let mut l: Vec<Pid> = CASES.lock().map(|c| c.iter().flat_map(|c| c.frozen.clone()).collect()).unwrap_or_default();
     if let Ok(h) = HOLD.lock() { l.extend(h.iter()); }
-    let v: Vec<String> = l.iter().map(|p| format!("{}|{}", p.id, p.born)).collect();
-    reg_set_multi(HKLM, REG, "Frozen", &v);
+    save_pids(HKLM, "Frozen", &l);
 }
 
 fn journal(s: &str) {
@@ -889,34 +897,81 @@ pub fn log_lines() -> Vec<(String, String)> { reg_multi(HKLM, REG, "Journal").it
 /// заморозить и сразу записать это: упадёт оболочка — новая разморозит. Лишняя разморозка безвредна
 fn hold(v: Vec<Pid>) -> Vec<Pid> {
     if v.is_empty() { return v; }
-    let_go(&v);
+    // дольше ждать нельзя: программа в это время работает. У подозрительной берём только текст
+    let_go(&v, 150, || set_clipboard(&clipboard_text().unwrap_or_default()));
     if let Ok(mut h) = HOLD.lock() { h.extend(&v); }
     note_frozen();
     v.into_iter().filter(|p| freeze(*p)).collect()
 }
-/// программа, которую сейчас остановят, последней положила что-то в буфер обмена: забрать его себе, иначе никто не сможет копировать.
-/// Обычно это не так, и проверка ничего не стоит
-fn let_go(v: &[Pid]) {
-    let mut id = 0;
-    unsafe {
-        let h = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
-        if h.is_null() { return; }
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, &mut id);
-    }
-    if !v.iter().any(|p| p.id == id) { return; }
+/// программа, которую сейчас остановят, последней положила что-то в буфер обмена или держит его открытым: забрать его себе, иначе никто не сможет копировать.
+/// Обычно это не так, и проверка ничего не стоит. false — за ms миллисекунд не вышло
+fn let_go(v: &[Pid], ms: u64, take: impl FnOnce() -> bool + Send + 'static) -> bool {
+    use windows_sys::Win32::System::DataExchange::{GetClipboardOwner, GetOpenClipboardWindow};
+    let theirs = |h: HWND| { let mut id = 0; unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, &mut id); } v.iter().any(|p| p.id == id) };
+    if !unsafe { theirs(GetClipboardOwner()) || theirs(GetOpenClipboardWindow()) } { return true; }
     let (tx, rx) = channel();
-    std::thread::spawn(move || { let t = clipboard_text().unwrap_or_default(); set_clipboard(&t); let _ = tx.send(()); });
-    // дольше ждать нельзя: программа в это время работает
-    let _ = rx.recv_timeout(std::time::Duration::from_millis(150));
+    std::thread::spawn(move || { let _ = tx.send(take()); });
+    rx.recv_timeout(std::time::Duration::from_millis(ms)).unwrap_or(false)
 }
+
+/// Что остановил человек. Записано в HKCU, потому что Монитор бывает и без прав. По самим процессам этого не узнать:
+/// программы из Microsoft Store Windows усыпляет сама, а остановленный дважды надо и отпускать дважды
+fn paused() -> Vec<Pid> { pids_at(HKCU, "Paused") }
+
+/// номера всего, что сейчас остановлено: человеком или самим Guard
+pub fn stopped() -> Vec<u32> { [paused(), pids_at(HKLM, "Frozen"), pids_at(HKLM, "Left")].concat().iter().map(|p| p.id).collect() }
+
+/// процессы программы, запущенные прямо сейчас
+fn running(exe: &str) -> Vec<Pid> {
+    let exe = exe.to_lowercase();
+    all().iter().filter(|p| p.0 != std::process::id() && p.2.to_lowercase() == exe).filter_map(|p| pid(p.0)).collect()
+}
+
+/// остановленное самим Guard Монитор не трогает: иначе это обход защиты
+fn held(v: &[Pid]) -> Result<(), &'static str> {
+    let by = |name| pids_at(HKLM, name).iter().any(|p| v.contains(p));
+    if by("Frozen") { return Err("Программу остановил Mimi Guard. Ответьте на его вопрос."); }
+    if by("Left") { return Err("Mimi Guard остановил эту программу, но завершить её нельзя. Перезагрузите компьютер."); }
+    Ok(())
+}
+
+fn refused(why: &'static str) -> Result<(), &'static str> { Err(if is_admin() { why } else { "Не получилось: нужны права администратора." }) }
+
+/// остановить программу по просьбе человека (Mimi Monitor): либо все её процессы, либо ни одного. Ошибка — текст для него же
+pub fn pause(exe: &str) -> Result<(), &'static str> {
+    const NO: &str = "Не получилось: программа не даёт себя остановить.";
+    let (old, mut v) = (paused(), running(exe));
+    if v.is_empty() { return Err("Программа уже закрылась."); }
+    held(&v)?;
+    v.retain(|p| !old.contains(p));
+    if v.iter().any(|p| with_proc(*p, |_| ()).is_none() && alive(*p)) { return refused(NO); }
+    if !let_go(&v, 2000, clipboard_adopt) { return Err("Эта программа держит буфер обмена. Скопируйте что-нибудь в другой и попробуйте снова."); }
+    // запись раньше остановки: оборвётся посередине — разморозить всё равно будет можно
+    if !save_pids(HKCU, "Paused", &[&old[..], &v].concat()) { return Err("Не получилось: Windows не даёт сохранить, что заморожено."); }
+    let done: Vec<Pid> = v.iter().copied().take_while(|p| freeze(*p) || !alive(*p)).collect();
+    if done.len() == v.len() { return Ok(()); }
+    done.iter().for_each(|p| thaw(*p));
+    save_pids(HKCU, "Paused", &old);
+    refused(NO)
+}
+
+/// вернуть к работе то, что остановил человек. Новые копии программы не заморожены, их не трогаем
+pub fn resume(exe: &str) -> Result<(), &'static str> {
+    let (mut left, v) = (paused(), running(exe));
+    held(&v)?;
+    left.retain(|p| !v.contains(p) || with_proc(*p, |h| unsafe { NtResumeProcess(h) } >= 0) != Some(true));
+    save_pids(HKCU, "Paused", &left);
+    if left.iter().any(|p| v.contains(p) && alive(*p)) { refused("Не получилось разморозить программу.") } else { Ok(()) }
+}
+
 fn unhold() { if let Ok(mut h) = HOLD.lock() { h.clear(); } note_frozen(); }
 
 /// разморозить всё, что осталось от прошлой оболочки
 fn thaw_left() {
-    let v = reg_multi(HKLM, REG, "Frozen");
+    let v = pids_at(HKLM, "Frozen");
     if v.is_empty() { return; }
-    for l in v { if let Some((a, b)) = l.split_once('|') { if let (Ok(id), Ok(born)) = (a.parse(), b.parse()) { thaw(Pid { id, born }); } } }
-    reg_set_multi(HKLM, REG, "Frozen", &[]);
+    for p in v { thaw(p); }
+    save_pids(HKLM, "Frozen", &[]);
 }
 
 /// номер включения: выключили — начатая работа не должна ничего заморозить
@@ -978,8 +1033,12 @@ pub fn decide(id: u64, v: Verdict) -> Result<(), String> {
             nobody = all.is_empty() && !c.autostart();
             // сначала остановить всех, потом завершать: иначе один сторож перезапустит другого
             all.iter().filter(|p| !frozen.contains(p)).for_each(|p| { freeze(*p); });
-            let left = all.iter().filter(|p| !finish(**p)).count();
-            if left > 0 { r = Err("Программа объявила себя частью Windows: завершить её нельзя, компьютер упадёт. Она осталась замороженной. Перезагрузи компьютер".into()); }
+            let left: Vec<Pid> = all.iter().copied().filter(|p| !finish(*p)).collect();
+            if !left.is_empty() {
+                r = Err("Программа объявила себя частью Windows: завершить её нельзя, компьютер упадёт. Она осталась замороженной. Перезагрузи компьютер".into());
+                // отдельно от «Frozen»: оттуда новая оболочка всё размораживает
+                save_pids(HKLM, "Left", &[pids_at(HKLM, "Left"), left].concat());
+            }
             if v == Verdict::Jail && c.can_jail() && take(&c.exe).is_err() { r = Err("Программа остановлена, но её файл занят и остался на месте".into()); }
         }
     }
@@ -1375,6 +1434,16 @@ mod tests {
         assert!(!may_freeze(std::process::id(), r"C:\a.exe") && !may_freeze(4, "x") && !may_freeze(500, &format!(r"{w}\System32\lsass.exe")) && may_freeze(500, r"C:\a.exe"));
     }
 
+    /// номер из записи мог достаться другой программе: такую запись не слушаем
+    #[test]
+    fn remembers_who_is_stopped() {
+        let me = pid(std::process::id()).unwrap();
+        assert!(alive(me) && !alive(Pid { id: me.id, born: 1 }));
+        assert!(save_pids(HKCU, "Test", &[me, Pid { id: me.id, born: 1 }]));
+        assert_eq!(pids_at(HKCU, "Test"), [me]);
+        reg_delete_value(HKCU, REG, "Test");
+    }
+
     #[test]
     fn swapped_wallets() {
         let (a, b) = ("0x52908400098527886E0F7030069857D2E4169EE7", "0x8617E340B3D01FA5F11F306F4090FD50E238070D");
@@ -1503,6 +1572,48 @@ mod tests {
         assert!(!ch.wait().unwrap().success());
         println!("критический процесс завершён, Windows жива");
         for e in ["exe", "tick"] { let _ = std::fs::remove_file(exe.with_extension(e)); }
+    }
+
+    /// заморозка по просьбе человека на своей программе без окна: работает она или стоит, видно по загрузке процессора
+    #[test]
+    #[ignore = "замораживает собственные дочерние процессы"]
+    fn live_pause() {
+        use std::os::windows::process::CommandExt;
+        struct Child(std::process::Child);
+        impl Drop for Child { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        let exe = std::env::temp_dir().join("Mimi Пауза.exe");
+        std::fs::copy(windir().join(r"System32\cmd.exe"), &exe).unwrap();
+        let path = exe.to_string_lossy().into_owned();
+        let run = || Child(std::process::Command::new(&exe).args(["/d", "/c", "for /l %i in (0,0,1) do @rem"]).creation_flags(0x0800_0000).spawn().unwrap());
+        let mut look = crate::sys::procs::Sampler::new();
+        let mut busy = |c: &Child| { look.sample(); std::thread::sleep(Duration::from_millis(400)); look.sample().iter().find(|p| p.pid == c.0.id()).unwrap().cpu > 0.5 };
+        let a = run();
+        assert!(busy(&a), "учебная программа не работает");
+        // двойной щелчок не останавливает дважды
+        assert_eq!((pause(&path), pause(&path.to_uppercase())), (Ok(()), Ok(())));
+        assert!(!busy(&a) && stopped() == [a.0.id()]);
+        // вторая копия работает сама по себе, а первая возвращается с одного раза
+        let b = run();
+        assert!(busy(&b));
+        assert_eq!(resume(&path), Ok(()));
+        assert!(busy(&a) && busy(&b) && stopped().is_empty());
+        // теперь обе
+        assert_eq!(pause(&path), Ok(()));
+        assert!(!busy(&a) && !busy(&b) && stopped().len() == 2);
+        assert_eq!(resume(&path), Ok(()));
+        // остановленное самим Guard Монитор не трогает
+        if is_admin() {
+            for n in ["Frozen", "Left"] {
+                save_pids(HKLM, n, &[pid(a.0.id()).unwrap()]);
+                assert!(stopped() == [a.0.id()] && pause(&path).is_err() && resume(&path).is_err() && busy(&b));
+                save_pids(HKLM, n, &[]);
+            }
+            unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKLM, wide(REG).as_ptr()); }
+        }
+        drop((a, b));
+        assert_eq!(pause(&path), Err("Программа уже закрылась."));
+        let _ = std::fs::remove_file(&exe);
+        unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKCU, wide(REG).as_ptr()); }
     }
 
     /// шифровальщик и подмена кошелька на учебной программе. Меняет буфер обмена, поэтому запускать в виртуальной машине

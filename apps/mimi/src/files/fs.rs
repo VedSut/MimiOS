@@ -177,7 +177,13 @@ pub fn free_name(dir: &Path, base: &str, ext: &str) -> PathBuf {
     dir.join(format!("{base}{ext}"))
 }
 
+/// у программы своё окно, у всего остального — окно Windows
 pub fn properties(paths: &[PathBuf]) {
+    if let [p] = paths { if super::props::fits(p) { spawn_mimi(&["--props", &p.to_string_lossy()]); return; } }
+    windows_properties(paths);
+}
+
+pub fn windows_properties(paths: &[PathBuf]) {
     if paths.len() > 1 && multi_properties(paths) { return; }
     if let Some(p) = paths.first() {
         let w = wide(&p.to_string_lossy());

@@ -342,11 +342,11 @@ impl Desk {
     fn snap(&mut self) -> Vec<(rules::Proc, f32, u64)> {
         if !self.sampled.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) { self.sampler.sample(); std::thread::sleep(Duration::from_millis(400)); }
         self.sampled = Some(Instant::now());
-        let me = who(std::process::id());
+        let (me, base) = (who(std::process::id()), focus::trust_level());
         self.sampler.sample().into_iter().map(|p| {
             let w = who(p.pid);
-            // свои — того же человека, в том же сеансе и без прав администратора
-            let ours = matches!((&w, &me), (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1 && a.2 <= 0x2000);
+            // свои — того же человека, в том же сеансе и с правами не выше Проводника: без UAC высокие права у всех
+            let ours = matches!((&w, &me), (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1 && a.2 <= base);
             (rules::Proc { id: (p.pid, w.map_or(0, |w| w.3)), ppid: p.ppid, exe: if p.path.is_empty() { p.name } else { p.path }, ours, cmd: String::new() }, p.cpu, p.mem)
         }).collect()
     }
@@ -491,9 +491,10 @@ unsafe fn born(h: HANDLE) -> u64 {
 /// завершить именно этот процесс: время запуска сверяется по той же ручке. None — его уже нет
 fn finish(id: rules::Id) -> Option<bool> {
     unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, id.0);
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, id.0);
         if h.is_null() { return if GetLastError() == ERROR_INVALID_PARAMETER { None } else { Some(false) }; }
-        let r = (born(h) == id.1).then(|| TerminateProcess(h, 1) != 0);
+        // дочерний процесс мог уже закрываться сам вслед за главным: это не отказ
+        let r = (born(h) == id.1).then(|| TerminateProcess(h, 1) != 0 || WaitForSingleObject(h, 1000) == WAIT_OBJECT_0);
         CloseHandle(h);
         r
     }
@@ -844,4 +845,16 @@ mod tests {
             host::set_dark(false);
         }
     }
+
+    /// у Проводника права обычной программы: и с UAC, и без него он «свой»
+    #[test]
+    fn ordinary_programs_are_ours() {
+        let v = Desk::new().snap();
+        if let Some(p) = v.iter().find(|p| rules::file(&p.0.exe) == "explorer.exe" && who(p.0.id.0).is_some_and(|w| w.0 == who(std::process::id()).unwrap().0)) { assert!(p.0.ours); }
+    }
+
+    /// что телефон увидит на этом компьютере; ничего не закрывает
+    #[test]
+    #[ignore]
+    fn real_apps() { for a in Desk::new().apps() { println!("{} | остановить: {:?} | замок: {}", a.str("name"), a.flag("kill"), a.str("lock")); } }
 }

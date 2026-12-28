@@ -62,10 +62,11 @@ pub struct Pal {
     pub on_nav: Rgba,
     /// выключенный переключатель, пустая часть шкалы
     pub off: Rgba,
-    /// графики: память, диск, сеть (процессор — цвет акцента)
+    /// графики: память, диск, сеть, видеокарта (процессор — цвет акцента)
     pub g_mem: Rgba,
     pub g_disk: Rgba,
     pub g_net: Rgba,
+    pub g_gpu: Rgba,
 }
 
 /// палитра «Какао»: нейтральные цвета постоянны, акцент приходит из обоев или настроек
@@ -84,7 +85,7 @@ pub fn palette(dark: bool, accent: Rgba) -> Pal {
             shadow: c(74, 47, 40), glass: Rgba(255, 252, 251, 250), voice: c(74, 47, 40), on_voice: c(252, 243, 238),
             side: c(74, 47, 40), side_in: c(94, 64, 55), side_hover: c(88, 59, 50), on_side: c(247, 234, 229), side_muted: c(206, 180, 170),
             glow: tone(accent, 0.86, 0.06, 0.10), hero: tone(accent, 0.875, 0.05, 0.075), on_hero: c(74, 47, 40), nav: c(74, 47, 40), on_nav: white, off: c(228, 213, 209),
-            g_mem: c(138, 90, 68), g_disk: c(66, 146, 124), g_net: c(196, 136, 40),
+            g_mem: c(138, 90, 68), g_disk: c(66, 146, 124), g_net: c(196, 136, 40), g_gpu: c(107, 111, 168),
         }
     } else {
         let ac = tone(accent, 0.74, 0.08, 0.14);
@@ -98,7 +99,7 @@ pub fn palette(dark: bool, accent: Rgba) -> Pal {
             shadow: c(0, 0, 0), glass: Rgba(44, 31, 27, 250), voice: c(247, 232, 224), on_voice: c(74, 47, 40),
             side: c(24, 16, 14), side_in: c(48, 34, 29), side_hover: c(42, 30, 26), on_side: c(247, 234, 229), side_muted: c(178, 151, 141),
             glow: tone(accent, 0.84, 0.06, 0.11), hero: tone(accent, 0.40, 0.05, 0.075), on_hero: c(255, 242, 238), nav: c(247, 232, 224), on_nav: c(58, 37, 31), off: c(84, 64, 56),
-            g_mem: c(210, 160, 132), g_disk: c(116, 194, 172), g_net: c(228, 178, 92),
+            g_mem: c(210, 160, 132), g_disk: c(116, 194, 172), g_net: c(228, 178, 92), g_gpu: c(156, 160, 214),
         }
     }
 }
@@ -323,6 +324,11 @@ impl Canvas {
 
     pub fn pop_clip(&mut self) {
         self.clip = self.clip_stack.pop().unwrap_or_default();
+    }
+
+    /// точка вне обрезки: нарисованного там не видно
+    pub fn hides(&self, x: f32, y: f32) -> bool {
+        self.clip.is_some_and(|(cx, cy, cw, ch)| x < cx || y < cy || x >= cx + cw || y >= cy + ch)
     }
 
     /// Точки, которые обрезка оставляет видимыми (левый верх включая, правый низ исключая)
@@ -820,11 +826,14 @@ mod tests {
         a.push_clip(10.0, 10.0, 30.0, 30.0);
         a.rect(0.0, 0.0, 40.0, 40.0, c);
         assert_eq!((px(&a, 5, 5), px(&a, 15, 15), px(&a, 25, 25)), (0, 255, 0));
+        // мышь видит ровно то же, что глаз
+        assert_eq!((a.hides(5.0, 5.0), a.hides(15.0, 15.0), a.hides(25.0, 25.0)), (true, false, true));
         a.pop_clip();
         a.rect(0.0, 0.0, 40.0, 40.0, c);
         assert_eq!((px(&a, 5, 5), px(&a, 25, 25)), (255, 0));
         a.pop_clip();
         a.rect(0.0, 0.0, 40.0, 40.0, c);
         assert_eq!(px(&a, 25, 25), 255);
+        assert!(!a.hides(25.0, 25.0));
     }
 }

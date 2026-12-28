@@ -41,6 +41,8 @@ pub struct Dev {
     pub power: Power,
     /// минут работы до разрядки
     pub left: Option<u32>,
+    /// `left` посчитано по первому же проценту и ещё уточнится
+    pub rough: bool,
     /// когда ответило в последний раз, секунды UNIX
     pub at: i64,
     /// сейчас не отвечает: показан последний известный заряд
@@ -72,14 +74,14 @@ impl Dev {
             (Power::Charging, ..) => ("Заряжается".into(), String::new()),
             (Power::Full, ..) => ("Заряжено полностью".into(), String::new()),
             (_, Level::Rough(_), _) => ("Процентов устройство не сообщает".into(), "Только уровень, поэтому и время не посчитать".into()),
-            (_, _, None) => ("Пока не знаю, на сколько хватит".into(), "Нужно понаблюдать пару часов".into()),
+            (_, _, None) => ("Пока не знаю, на сколько хватит".into(), "Нужно понаблюдать около часа".into()),
             (_, _, Some(m)) if m < 60 => ("Осталось меньше часа".into(), String::new()),
             (_, _, Some(m)) => {
                 let h = (m + 30) / 60;
                 // точнее, чем знаем, не говорим
                 let h = if h < 24 { h } else if h < 100 { (h + 2) / 5 * 5 } else { (h + 5) / 10 * 10 };
                 let days = (h + 4) / 8;
-                (format!("Примерно {} работы", plural(h as usize, "час", "часа", "часов")), if h < 24 { String::new() } else { format!("Это {} по 8 часов", plural(days as usize, "день", "дня", "дней")) })
+                (format!("{} {} работы", if self.rough { "Грубо" } else { "Примерно" }, plural(h as usize, "час", "часа", "часов")), if h < 24 { String::new() } else { format!("Это {} по 8 часов", plural(days as usize, "день", "дня", "дней")) })
             }
         }
     }
@@ -135,11 +137,21 @@ impl Track {
         ch
     }
 
+    /// по скольким секундам и процентам считать
+    fn span(&self) -> Option<(u32, u32)> {
+        let (a, b) = (self.first?, self.last?);
+        Some((b.0.checked_sub(a.0)?, b.1.checked_sub(a.1)?))
+    }
+
+    /// меньше часа или двух процентов: оценка есть, но грубая
+    pub fn rough(&self) -> bool { self.span().is_some_and(|(dt, dd)| dt < 3600 || dd < 2) }
+
     /// минут работы до нуля; None — данных мало
     pub fn left(&self) -> Option<u32> {
-        let (a, b) = (self.first?, self.last?);
-        let (dt, dd) = (b.0.checked_sub(a.0)? as f64, b.1.checked_sub(a.1)? as f64);
-        if dt < 3600.0 || dd < 2.0 { return None; }
+        let (a, (dt, dd)) = (self.first?, self.span()?);
+        // два падения подряд — ещё разброс, а не расход
+        if dt < 20 * 60 || dd < 1 { return None; }
+        let (dt, dd) = (dt as f64, dd as f64);
         // процент долго не меняется — значит, расход стал меньше
         let step = dd / self.n.max(1) as f64;
         let span = dt.max((self.t.saturating_sub(a.0)) as f64 * dd / (dd + step));
@@ -225,14 +237,14 @@ impl Model {
                 _ => { self.climbs.remove(&f.id); if r.power == Power::Unsaid { Power::Battery } else { r.power } }
             };
             let plugged = power != Power::Battery;
-            let mut d = Dev { name: if f.name.is_empty() { plain_name(f.kind).into() } else { f.name }, id: f.id, kind: f.kind, level, power, left: None, at: unix, asleep: false };
+            let mut d = Dev { name: if f.name.is_empty() { plain_name(f.kind).into() } else { f.name }, id: f.id, kind: f.kind, level, power, left: None, rough: false, at: unix, asleep: false };
             let day = (unix / 86400).max(0) as u32;
             let new = !self.tracks.contains_key(&d.id);
             let t = self.tracks.entry(d.id.clone()).or_insert_with(|| Track { pct: match level { Level::Percent(p) | Level::About(p) => p, _ => 0 }, ..Default::default() });
             dirty |= new || t.day != day;
             t.day = day;
             let pct = match level {
-                Level::Percent(p) | Level::About(p) => { dirty |= t.step(p, plugged, dt.map(|v| v as u32)); if !plugged { d.left = t.left(); } p }
+                Level::Percent(p) | Level::About(p) => { dirty |= t.step(p, plugged, dt.map(|v| v as u32)); if !plugged { d.left = t.left(); d.rough = t.rough(); } p }
                 Level::Rough(_) => { let p = (d.frac() * 100.0) as u8; if plugged || p >= 30 { dirty |= t.warned != 0; t.warned = 0; } p }
             };
             if let Some(very) = t.warn(pct, plugged) { notes.push(warning(&d, very)); dirty = true; }
@@ -360,7 +372,7 @@ fn wait(every: Option<u64>, was_game: &mut bool) -> bool {
 #[cfg(test)]
 pub fn sample() -> Vec<Dev> {
     let now = crate::shell::remind::now_unix();
-    let d = |id: &str, name: &str, kind, level, power, left| Dev { id: id.into(), name: name.into(), kind, level, power, left, at: now - 20, asleep: false };
+    let d = |id: &str, name: &str, kind, level, power, left| Dev { id: id.into(), name: name.into(), kind, level, power, left, rough: false, at: now - 20, asleep: false };
     vec![
         d("k", "Клавиатура", Kind::Keyboard, Level::Percent(100), Power::Battery, Some(110 * 60)),
         d("m", "Мышь ATK", Kind::Mouse, Level::Percent(55), Power::Battery, Some(37 * 60)),
@@ -393,6 +405,22 @@ mod tests {
         for i in 1..=300u32 { let p = 90 - (i / 100 * 10) as u8; t.step(p, false, Some(M)); }
         let h = t.left().unwrap() as f64 / 60.0;
         assert!((h - 30.0).abs() < 2.0, "{h}"); // 60 % по 2 % в час
+    }
+
+    #[test]
+    fn rough_comes_first() {
+        // 1 % в час: первое падение ещё ничего не говорит, второе даёт грубую оценку, третье — обычную
+        let mut t = Track { pct: 80, ..Default::default() };
+        drain(&mut t, 20, 20);
+        assert_eq!(t.left(), None);
+        drain(&mut t, 20, 20);
+        assert!(t.rough() && (t.left().unwrap() as i32 - 78 * 60).abs() < 3 * 60, "{:?}", t.left());
+        drain(&mut t, 20, 20);
+        assert!(!t.rough() && t.left().is_some());
+        // процент дёрнулся два раза подряд
+        let mut t = Track { pct: 80, ..Default::default() };
+        drain(&mut t, 3, 1);
+        assert_eq!(t.left(), None);
     }
 
     #[test]
@@ -542,13 +570,15 @@ mod tests {
         let mut d = sample()[1].clone();
         let mut t = |level, power, left| { d.level = level; d.power = power; d.left = left; (d.level_text(), d.tip(), d.left_text()) };
         let s = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(t(Level::Percent(55), Power::Battery, None), ("55%".into(), "Мышь ATK: 55%".into(), s("Пока не знаю, на сколько хватит", "Нужно понаблюдать пару часов")));
+        assert_eq!(t(Level::Percent(55), Power::Battery, None), ("55%".into(), "Мышь ATK: 55%".into(), s("Пока не знаю, на сколько хватит", "Нужно понаблюдать около часа")));
         assert_eq!(t(Level::About(55), Power::Charging, None), ("около 55%".into(), "Мышь ATK: около 55%, заряжается".into(), s("Заряжается", "")));
         assert_eq!(t(Level::Rough(Rough::Mid), Power::Battery, None).1, "Мышь ATK: заряд средний");
         assert_eq!(t(Level::Percent(5), Power::Battery, Some(40)).2, s("Осталось меньше часа", ""));
         assert_eq!(t(Level::Percent(5), Power::Battery, Some(130)).2, s("Примерно 2 часа работы", ""));
         assert_eq!(t(Level::Percent(80), Power::Battery, Some(91 * 60)).2, s("Примерно 90 часов работы", "Это 11 дней по 8 часов"));
         let mut d = sample()[1].clone();
+        d.rough = true;
+        assert_eq!(d.left_text(), s("Грубо 35 часов работы", "Это 4 дня по 8 часов"));
         d.at = 1000;
         assert_eq!(d.when_text(1010), "Обновлено только что");
         assert_eq!(d.when_text(1000 + 180), "Обновлено 3 минуты назад");

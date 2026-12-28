@@ -479,7 +479,7 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
 /// Файлы и Терминал — обычные: из них запускают чужие программы и команды. Mimi Care тоже: она принимает файлы из сети.
 /// Рисование на снимках, обрезка видео и живые обои разбирают чужие картинки и видео, поэтому и они без высших прав
 pub fn spawn_mimi(args: &[&str]) -> bool {
-    if matches!(args.first(), Some(&"--files" | &"--terminal" | &"--care" | &"--virustotal" | &"--draw" | &"--pin" | &"--clip" | &"--wall")) && is_admin() {
+    if matches!(args.first(), Some(&"--files" | &"--terminal" | &"--care" | &"--virustotal" | &"--draw" | &"--pin" | &"--clip" | &"--props" | &"--wall")) && is_admin() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
         let line = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
         return match spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { Some(h) => { unsafe { CloseHandle(h); } true } None => false };
@@ -504,6 +504,22 @@ pub fn quote_arg(a: &str) -> String {
     o.push_str(&"\\".repeat(back * 2));
     o.push('"');
     o
+}
+
+/// Проводник работает с более высокими правами, чем мы: такое бывает без UAC, если нас открыла программа,
+/// которая сама себе права снизила (Firefox)
+pub fn below_explorer() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let pid = user_pid();
+    if pid == 0 { return false; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return false; }
+        let lv = crate::link::spawn::who(h).map(|w| w.1);
+        CloseHandle(h);
+        // не показали права — значит, они выше наших
+        lv.is_none_or(|l| crate::link::spawn::level() < l)
+    }
 }
 
 /// Процесс этого человека с обычными правами: Проводник, а пока он закрыт на время игры — sihost, он есть всегда
@@ -569,6 +585,12 @@ pub fn spawn_user(exe: &str, args: &str, dir: Option<&str>, window: bool) -> Opt
     }
 }
 
+/// COM на всё время работы. CoInitializeEx здесь не годится: поток закончится и закроет COM, а windows-rs помнит адреса своих фабрик
+pub fn com() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
+}
+
 // ------------------------------------------------------------------ буфер обмена
 
 /// открыть буфер; другая программа могла занять его на миг, поэтому несколько попыток (до ~120 мс)
@@ -602,6 +624,46 @@ pub fn clipboard_text() -> Option<String> {
         };
         CloseClipboard();
         r
+    }
+}
+
+/// Забрать содержимое буфера себе: программу, которая его положила, сейчас остановят, и отдать его она уже не сможет.
+/// Остаётся всё, что лежит там как память. false — забрать не вышло, буфер прежний
+pub fn clipboard_adopt() -> bool {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if !clipboard_open() { return false; }
+        let ids = |v: &[&str]| v.iter().map(|n| RegisterClipboardFormatW(wide(n).as_ptr())).collect::<Vec<_>>();
+        // эти два ведут обратно в остановленную программу: вставка в любую другую повисла бы
+        let own = ids(&["DataObject", "Ole Private Data"]);
+        // «это пароль, не запоминать»: такая метка нужна, даже если внутри пусто
+        let marks = ids(&["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]);
+        let (mut got, mut any, mut f) = (Vec::new(), false, 0);
+        loop {
+            f = EnumClipboardFormats(f);
+            if f == 0 { break; }
+            any = true;
+            // за этими номерами не память, а рисунки; обычную картинку Windows сама сделает из DIB
+            if matches!(f, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF) || own.contains(&f) { continue; }
+            let h = GetClipboardData(f);
+            let n = if h.is_null() { 0 } else { GlobalSize(h) };
+            if n == 0 && !marks.contains(&f) { continue; }
+            let c = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, if n == 0 { 4 } else { n });
+            if c.is_null() { continue; }
+            if n > 0 {
+                let (from, to) = (GlobalLock(h) as *const u8, GlobalLock(c) as *mut u8);
+                if !from.is_null() && !to.is_null() { std::ptr::copy_nonoverlapping(from, to, n); }
+                GlobalUnlock(h);
+                GlobalUnlock(c);
+            }
+            got.push((f, c));
+        }
+        let ok = !any || got.iter().any(|g| !marks.contains(&g.0));
+        if ok { EmptyClipboard(); }
+        for (f, c) in got { if !ok || SetClipboardData(f, c).is_null() { GlobalFree(c); } }
+        CloseClipboard();
+        ok
     }
 }
 
@@ -830,6 +892,33 @@ mod quote_tests {
         for (a, q) in [("--files", "--files"), (r"C:\Мои файлы", r#""C:\Мои файлы""#), (r"D:\a b\", r#""D:\a b\\""#), ("", "\"\""), (r#"a"b"#, r#""a\"b""#)] {
             assert_eq!(super::quote_arg(a), q);
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+
+    /// буфер переходит к нам целиком: текст, свой вид данных и метка «это пароль», но без хвостов прежнего хозяина
+    #[test]
+    #[ignore = "меняет буфер обмена"]
+    fn adopts_everything() {
+        let id = |n: &str| unsafe { RegisterClipboardFormatW(wide(n).as_ptr()) };
+        let (page, own, mark) = (id("HTML Format"), id("DataObject"), id("ExcludeClipboardContentFromMonitorProcessing"));
+        let put = |f: u32, b: &[u8]| unsafe { let h = GlobalAlloc(GMEM_MOVEABLE, b.len()); std::ptr::copy_nonoverlapping(b.as_ptr(), GlobalLock(h) as *mut u8, b.len()); GlobalUnlock(h); SetClipboardData(f, h); };
+        assert!(set_clipboard_then("привет", || { put(page, b"<b>1</b>"); put(own, b"12345678"); put(mark, b"0"); put(8, &[7; 5000]); }));
+        assert!(clipboard_adopt());
+        assert_eq!(clipboard_text().as_deref(), Some("привет"));
+        assert!(clipboard_open());
+        unsafe {
+            let get = |f: u32| { let h = GetClipboardData(f); if h.is_null() { return Vec::new(); } let v = std::slice::from_raw_parts(GlobalLock(h) as *const u8, GlobalSize(h)).to_vec(); GlobalUnlock(h); v };
+            let (a, b, c, d) = (get(page), get(own), get(mark), get(8));
+            EmptyClipboard();
+            CloseClipboard();
+            assert!(a.starts_with(b"<b>1</b>") && b.is_empty() && !c.is_empty() && d.starts_with(&[7; 5000]));
+        }
+        assert!(clipboard_adopt(), "пустой буфер забирать нечего");
     }
 }
 

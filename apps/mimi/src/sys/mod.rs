@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod mixer;
 pub mod net;
+pub mod netuse;
 pub mod power;
 pub mod periph;
 pub mod procs;

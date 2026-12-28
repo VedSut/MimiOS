@@ -300,6 +300,7 @@ fn run(act: Act, index: i32, files: Vec<String>, at: (i32, i32)) {
             Act::Link => { if let Some(d) = desk() { d.invoke(Some("link")); } }
             Act::Room => crate::room::ask(&files[0]),
             Act::VirusTotal => crate::sys::virustotal::check(&files),
+            Act::Props if files.len() == 1 && crate::files::props::fits(std::path::Path::new(&files[0])) => crate::files::fs::properties(&[(&files[0]).into()]),
             Act::Props => { if let Some(d) = desk() { d.invoke(Some("properties")); } }
             Act::EmptyBin => { if let Some(d) = desk() { d.invoke(Some("empty")); } }
             Act::Wallpaper => { if let Some(f) = files.first() { crate::settings::set_wallpaper(f); } }

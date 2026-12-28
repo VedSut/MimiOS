@@ -845,7 +845,9 @@ pub fn force_foreground(h: HWND) {
         let fg = GetForegroundWindow();
         let ft = GetWindowThreadProcessId(fg, std::ptr::null_mut());
         let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-        if ft != 0 && ft != me {
+        // общий ввод с программой, которая не отвечает, остановил бы и нас
+        let mut r = 0usize;
+        if ft != 0 && ft != me && SendMessageTimeoutW(fg, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &mut r) != 0 {
             windows_sys::Win32::System::Threading::AttachThreadInput(me, ft, 1);
             SetForegroundWindow(h);
             BringWindowToTop(h);
@@ -1232,8 +1234,10 @@ impl<'a> Ui<'a> {
     }
 
     fn blocked(&self) -> bool {
-        if self.layer > 0 { return false; }
         let (mx, my) = (self.inp.mx, self.inp.my);
+        // строка, уехавшая под край списка, не видна и щелчков не ловит
+        if self.c.hides(mx, my) { return true; }
+        if self.layer > 0 { return false; }
         self.prev_overlays.iter().any(|r| mx >= r.0 && my >= r.1 && mx < r.0 + r.2 && my < r.1 + r.3)
     }
 

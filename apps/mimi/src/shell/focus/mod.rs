@@ -344,7 +344,7 @@ fn token(h: &Handle) -> Option<Token> {
 }
 
 /// выше этого уровня — «с правами администратора»: столько прав у Проводника, с ними же откроем программу обратно
-fn trust_level() -> u32 {
+pub fn trust_level() -> u32 {
     // в жёстком режиме Проводник закрыт: помним, какие права у него были
     static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x2000);
     let mut pid = 0u32;
