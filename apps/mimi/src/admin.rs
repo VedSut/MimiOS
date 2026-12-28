@@ -43,6 +43,7 @@ pub fn run(args: &[String]) -> i32 {
         "update" => args.get(1).map(|a| crate::sys::update::admin_replace(a)).unwrap_or(2),
         "update-setup" => crate::sys::update::admin_setup(),
         "update-back" => crate::sys::update::admin_back(),
+        "shortcut" => crate::files::props::admin_save(&args[1..]),
         "uninstall-quiet" => 0,
         _ => 2,
     }
