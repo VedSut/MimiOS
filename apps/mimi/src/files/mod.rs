@@ -378,18 +378,16 @@ impl Files {
 
     fn new_folder(&mut self) {
         let Some(d) = self.loc.dir().map(|d| d.to_path_buf()) else { return };
-        let p = fs::free_name(&d, "Новая папка", "");
-        match std::fs::create_dir(&p) {
-            Ok(()) => { self.select_after = Some(p); self.reload(); self.start_rename(); }
+        match fs::claim(&d, "Новая папка", "", |p| std::fs::create_dir(p)) {
+            Ok(p) => { self.select_after = Some(p); self.reload(); self.start_rename(); }
             Err(e) => self.toast(format!("Не получилось создать папку: {e}")),
         }
     }
 
     fn new_text(&mut self) {
         let Some(d) = self.loc.dir().map(|d| d.to_path_buf()) else { return };
-        let p = fs::free_name(&d, "Новый текстовый документ", ".txt");
-        match std::fs::write(&p, b"") {
-            Ok(()) => { self.select_after = Some(p); self.reload(); self.start_rename(); }
+        match fs::claim(&d, "Новый текстовый документ", ".txt", fs::new_file) {
+            Ok(p) => { self.select_after = Some(p); self.reload(); self.start_rename(); }
             Err(e) => self.toast(format!("Не получилось создать файл: {e}")),
         }
     }
@@ -1186,7 +1184,7 @@ impl Files {
                 if !self.grid && (k.vk == VK_LEFT || k.vk == VK_RIGHT) { continue; }
                 ui.key(k.vk);
                 let any = self.sel.iter().any(|s| *s);
-                let ni = if !any { 0 } else { (self.cur as isize + d).clamp(0, n as isize - 1) as usize };
+                let ni = if !any { if k.vk == VK_END { n - 1 } else { 0 } } else { (self.cur as isize + d).clamp(0, n as isize - 1) as usize };
                 if k.shift { self.range_select(ni, false); } else { self.select_only(ni); }
                 self.reveal = true;
             }

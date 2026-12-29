@@ -1052,16 +1052,19 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn dir_size(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+pub fn dir_size(p: &Path) -> u64 { tally(p).1 }
+
+/// сколько в папке файлов и байт
+fn tally(p: &Path) -> (u64, u64) {
+    let Ok(rd) = std::fs::read_dir(p) else { return (0, 0) };
     rd.flatten().map(|e| {
         let ft = e.file_type();
         match ft {
-            Ok(t) if t.is_symlink() => 0,
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Ok(t) if t.is_symlink() => (0, 0),
+            Ok(t) if t.is_dir() => tally(&e.path()),
+            _ => (1, e.metadata().map(|m| m.len()).unwrap_or(0)),
         }
-    }).sum()
+    }).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 fn human(b: u64) -> String {
@@ -1134,31 +1137,31 @@ fn repair_real(inst: &Installed, job: RepairJob, st: &RepairShared) -> Result<St
         }
         RepairJob::Rescue => {
             let Some((media, _)) = find_media() else { return Err("Флешка MimiOS не найдена".into()) };
-            let folders = ["Desktop", "Documents", "Pictures", "Downloads", "Music", "Videos"];
-            let users = user_dirs(l);
-            let total: u64 = users.iter().flat_map(|(_, d)| folders.iter().map(move |f| dir_size(&d.join(f)))).sum();
-            let free = free_space(media);
-            if total + 64 * 1024 * 1024 > free {
-                return Err(format!("На флешке мало места: нужно {}, свободно {}", human(total), human(free)));
-            }
-            let dest_root = format!("{media}:\\MimiRescue");
-            let mut failed = 0;
-            for (name, dir) in &users {
-                for f in folders {
-                    let src = dir.join(f);
-                    if !src.exists() { continue; }
-                    st.lock().unwrap().busy = Some(format!("Копирую {name}\\{f}…"));
-                    let dst = format!("{dest_root}\\{name}\\{f}");
-                    let src = src.to_string_lossy().to_string();
-                    // /XJ: без петель вроде «Мои рисунки»; коды robocopy до 8 — успех
-                    let c = run_quiet("robocopy.exe", &[&src, &dst, "/E", "/XJ", "/R:0", "/W:0", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"]).map(|r| r.0).unwrap_or(16);
-                    if c >= 8 { failed += 1; }
-                }
-            }
-            let m = format!("Скопировано {} в {media}:\\MimiRescue", human(total));
-            if failed > 0 { Err(format!("{m}, но {failed} папок с ошибками")) } else { Ok(m) }
+            rescue(&user_dirs(l), Path::new(&format!("{media}:\\")), free_space(media), st)
         }
     }
+}
+
+/// личные файлы — на флешку. Каждый раз в новую папку: прежняя копия может оказаться единственной целой
+fn rescue(users: &[(String, PathBuf)], to: &Path, free: u64, st: &RepairShared) -> Result<String, String> {
+    let list: Vec<(String, PathBuf)> = users.iter().flat_map(|(n, d)| ["Desktop", "Documents", "Pictures", "Downloads", "Music", "Videos"].map(|f| (format!("{n}\\{f}"), d.join(f)))).filter(|x| x.1.exists()).collect();
+    let (files, total) = list.iter().map(|x| tally(&x.1)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    if files == 0 { return Err("Ничего не скопировано: личных файлов не нашлось или диск не читается".into()); }
+    if total + 64 * 1024 * 1024 > free {
+        return Err(format!("На флешке мало места: нужно {}, свободно {}", human(total), human(free)));
+    }
+    let root = (1..).map(|i| to.join(if i == 1 { "MimiRescue".into() } else { format!("MimiRescue {i}") })).find(|p| !p.exists()).unwrap();
+    let mut failed = 0;
+    for (name, src) in &list {
+        st.lock().unwrap().busy = Some(format!("Копирую {name}…"));
+        // /XJ: без петель вроде «Мои рисунки»; коды robocopy до 8 — успех
+        let c = run_quiet("robocopy.exe", &[&src.to_string_lossy(), &root.join(name).to_string_lossy(), "/E", "/XJ", "/R:0", "/W:0", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"]).map(|r| r.0).unwrap_or(16);
+        if c >= 8 { failed += 1; }
+    }
+    // считаем то, что правда лежит на флешке
+    let (got, size) = tally(&root);
+    let m = format!("Скопировано файлов: {got} ({}), папка {}", human(size), root.display());
+    if failed > 0 || got < files { Err(format!("{m}. Всего файлов было {files}, папок с ошибками: {failed}")) } else { Ok(m) }
 }
 
 /// записать загрузчик заново. Повреждённый список систем (BCD) мешает bcdboot: откладываем его и пробуем ещё раз
@@ -1213,6 +1216,24 @@ pub fn size(b: u64) -> String { if b < 1 << 30 { format!("{} МБ", b >> 20) } e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescue_keeps_the_first_copy() {
+        let d = std::env::temp_dir().join(format!("mimi_rescue_{}", std::process::id()));
+        let (docs, usb) = (d.join(r"Аня\Documents"), d.join("usb"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&usb).unwrap();
+        let go = || rescue(&[("Аня".into(), d.join("Аня"))], &usb, u64::MAX, &Default::default());
+        // копировать нечего — это не успех, и пустая папка на флешке не нужна
+        assert!(go().is_err() && !usb.join("MimiRescue").exists());
+        std::fs::write(docs.join("отчёт.txt"), "первый").unwrap();
+        assert!(go().unwrap().starts_with("Скопировано файлов: 1 "));
+        std::fs::write(docs.join("отчёт.txt"), "второй").unwrap();
+        assert!(go().unwrap().ends_with("MimiRescue 2"));
+        let read = |n: &str| std::fs::read_to_string(usb.join(n).join(r"Аня\Documents\отчёт.txt")).unwrap();
+        assert_eq!((read("MimiRescue"), read("MimiRescue 2")), ("первый".into(), "второй".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn time_left() {

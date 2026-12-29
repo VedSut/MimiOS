@@ -272,17 +272,6 @@ pub fn can_paste() -> bool {
     unsafe { IsClipboardFormatAvailable(15) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(wide("Shell IDList Array").as_ptr())) != 0 }
 }
 
-/// свободное имя на рабочем столе: «Новая папка», «Новая папка (2)»…
-pub fn free_name(base: &str, ext: &str) -> String {
-    let d = user_dirs().desktop;
-    let mut n = 1;
-    loop {
-        let name = if n == 1 { format!("{base}{ext}") } else { format!("{base} ({n}){ext}") };
-        if !d.join(&name).exists() { return name; }
-        n += 1;
-    }
-}
-
 /// открыть файл, программу или адрес от имени Проводника, то есть с обычными правами
 pub fn explorer_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Option<&str>) -> bool { explorer_open_as(target, args, verb, dir, 1) }
 

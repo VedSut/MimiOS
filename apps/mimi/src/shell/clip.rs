@@ -19,12 +19,14 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 const MAX: usize = 25;
 const MAX_BYTES: usize = 160 << 20;
+/// закреплённое лежит в реестре: текст больше этого остаётся закреплённым только до перезагрузки
+const PIN_BYTES: usize = 2 << 20;
 const W: f32 = 380.0;
 const H: f32 = 470.0;
 const PAD: f32 = 16.0;
 
 #[derive(Clone)]
-enum Data { Text(String), Image { dib: Rc<Vec<u8>>, thumb: Rc<Img>, size: (i32, i32) } }
+enum Data { Text(Rc<str>), Image { dib: Rc<Vec<u8>>, thumb: Rc<Img>, size: (i32, i32) } }
 
 #[derive(Clone)]
 struct Clip { id: u64, data: Data, pinned: bool }
@@ -46,7 +48,7 @@ pub fn create(dock: HWND) -> HWND {
     let pins = reg_multi(HKCU, MIMI_KEY, "ClipPins");
     CLIPS.with(|c| {
         let mut c = c.borrow_mut();
-        for t in pins { c.push(Clip { id: next_id(), data: Data::Text(t), pinned: true }); }
+        for t in pins { c.push(Clip { id: next_id(), data: Data::Text(t.into()), pinned: true }); }
     });
     let mut sp = Spec::layered("MimiClip");
     sp.noactivate = false;
@@ -56,7 +58,7 @@ pub fn create(dock: HWND) -> HWND {
 }
 
 fn save_pins() {
-    let v: Vec<String> = CLIPS.with(|c| c.borrow().iter().filter(|c| c.pinned).filter_map(|c| if let Data::Text(t) = &c.data { Some(t.clone()) } else { None }).collect());
+    let v: Vec<String> = CLIPS.with(|c| c.borrow().iter().filter(|c| c.pinned).filter_map(|c| match &c.data { Data::Text(t) if t.len() <= PIN_BYTES => Some(t.to_string()), _ => None }).collect());
     reg_set_multi(HKCU, MIMI_KEY, "ClipPins", &v);
 }
 
@@ -70,30 +72,30 @@ pub fn on_update() {
         if IsClipboardFormatAvailable(fmt_id("ExcludeClipboardContentFromMonitorProcessing")) != 0 || IsClipboardFormatAvailable(fmt_id("Clipboard Viewer Ignore")) != 0 { return; }
     }
     let data = if let Some(t) = clipboard_text() {
-        let t: String = t.chars().take(20000).collect();
         if t.trim().is_empty() { return; }
-        Data::Text(t)
+        Data::Text(t.into())
     } else if let Some(dib) = read_dib() {
         let Some((thumb, size)) = dib_thumb(&dib, 300) else { return };
         Data::Image { dib: Rc::new(dib), thumb: Rc::new(thumb), size }
     } else { return };
-    CLIPS.with(|c| {
-        let mut c = c.borrow_mut();
-        let pinned = match &data {
-            Data::Text(t) => c.iter().position(|x| matches!(&x.data, Data::Text(y) if y == t)),
-            Data::Image { dib, .. } => c.iter().position(|x| matches!(&x.data, Data::Image { dib: d, .. } if d.len() == dib.len() && **d == **dib)),
-        }.map(|i| c.remove(i).pinned).unwrap_or(false);
-        c.insert(0, Clip { id: next_id(), data, pinned });
-        // лишнее незакреплённое — в конец и прочь
-        while c.iter().filter(|x| !x.pinned).count() > MAX {
-            if let Some(i) = c.iter().rposition(|x| !x.pinned) { c.remove(i); } else { break; }
-        }
-        // картинки хранятся целиком (снимок 4K — 33 МБ): общий предел, старые уходят первыми, последняя остаётся
-        let size = |c: &Vec<Clip>| c.iter().map(|x| if let Data::Image { dib, .. } = &x.data { dib.len() } else { 0 }).sum::<usize>();
-        while size(&c) > MAX_BYTES {
-            match c.iter().rposition(|x| !x.pinned && matches!(x.data, Data::Image { .. })) { Some(i) if i > 0 => { c.remove(i); } _ => break }
-        }
-    });
+    CLIPS.with(|c| remember(&mut c.borrow_mut(), data));
+}
+
+fn remember(c: &mut Vec<Clip>, data: Data) {
+    let pinned = match &data {
+        Data::Text(t) => c.iter().position(|x| matches!(&x.data, Data::Text(y) if y == t)),
+        Data::Image { dib, .. } => c.iter().position(|x| matches!(&x.data, Data::Image { dib: d, .. } if d.len() == dib.len() && **d == **dib)),
+    }.map(|i| c.remove(i).pinned).unwrap_or(false);
+    c.insert(0, Clip { id: next_id(), data, pinned });
+    // лишнее незакреплённое — в конец и прочь
+    while c.iter().filter(|x| !x.pinned).count() > MAX {
+        if let Some(i) = c.iter().rposition(|x| !x.pinned) { c.remove(i); } else { break; }
+    }
+    // всё хранится целиком (снимок 4K — 33 МБ): общий предел, старое крупное уходит первым, последнее остаётся
+    let size = |x: &Clip| match &x.data { Data::Text(t) => t.len(), Data::Image { dib, .. } => dib.len() };
+    while c.iter().map(size).sum::<usize>() > MAX_BYTES {
+        match c.iter().rposition(|x| !x.pinned && size(x) > 1 << 20) { Some(i) if i > 0 => { c.remove(i); } _ => break }
+    }
 }
 
 fn read_dib() -> Option<Vec<u8>> {
@@ -229,7 +231,7 @@ fn paste(c: Clip, prev: isize) {
     }
 }
 
-fn card_h(c: &Clip) -> f32 { match &c.data { Data::Text(t) => if t.chars().count() > 80 || t.contains('\n') { 82.0 } else { 58.0 }, Data::Image { .. } => 112.0 } }
+fn card_h(c: &Clip) -> f32 { match &c.data { Data::Text(t) => if t.chars().nth(80).is_some() || t.contains('\n') { 82.0 } else { 58.0 }, Data::Image { .. } => 112.0 } }
 
 impl View for ClipView {
     fn dismiss(&mut self, _hwnd: HWND) { host::later(close); }
@@ -333,8 +335,9 @@ impl View for ClipView {
         }
         scroll_end(ui, 0xC11C, &mut self.sc, lx, ly, lw, lh, cy - top0);
         if let Some(id) = pin {
-            CLIPS.with(|c| { if let Some(x) = c.borrow_mut().iter_mut().find(|x| x.id == id) { x.pinned = !x.pinned; } });
+            let big = CLIPS.with(|c| c.borrow_mut().iter_mut().find(|x| x.id == id).is_some_and(|x| { x.pinned = !x.pinned; x.pinned && matches!(&x.data, Data::Text(t) if t.len() > PIN_BYTES) }));
             save_pins();
+            if big { host::later(|| super::notify::here("Закреплено до перезагрузки", "Текст слишком большой, чтобы хранить его дольше.", "", None)); }
         }
         if let Some(id) = del {
             let was_pinned = CLIPS.with(|c| { let mut c = c.borrow_mut(); let p = c.iter().any(|x| x.id == id && x.pinned); c.retain(|x| x.id != id); p });
@@ -350,5 +353,23 @@ impl View for ClipView {
 
     fn activated(&mut self, hwnd: HWND, active: bool) {
         if !active && host::now() - self.shown_at > 0.3 { let _ = hwnd; host::later(close); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_stays_whole() {
+        let mut c = Vec::new();
+        let long = "x".repeat(20_000) + "END";
+        // общее начало, разный конец: это две записи
+        for t in [long.clone(), "x".repeat(20_000) + "ДРУГОЙ", long.clone()] { remember(&mut c, Data::Text(t.into())); }
+        assert!(c.len() == 2 && matches!(&c[0].data, Data::Text(t) if **t == *long));
+        // общий предел: уходит старое крупное, мелкое, закреплённое и последнее остаются
+        c[1].pinned = true;
+        for k in ["а", "б", "в"] { remember(&mut c, Data::Text(k.repeat(MAX_BYTES / 4).into())); }
+        assert_eq!(c.iter().map(|x| if let Data::Text(t) = &x.data { t.len() } else { 0 }).collect::<Vec<_>>(), [MAX_BYTES / 2, 20_003, 20_012]);
     }
 }

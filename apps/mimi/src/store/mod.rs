@@ -64,8 +64,9 @@ const SIDE: f32 = 232.0;
 fn hit(e: &Entry, name: &str) -> bool {
     let n = name.to_lowercase();
     e.detect.iter().any(|d| {
-        let d = d.to_lowercase();
-        n.starts_with(&d) && !n[d.len()..].chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false)
+        let Some(rest) = n.strip_prefix(&d.to_lowercase()) else { return false };
+        // «Git LFS», «Git Extensions» — другие программы, сам он зовётся «Git» или «Git version 2…»
+        !rest.starts_with(|c: char| c.is_alphanumeric()) && (e.name != "Git" || rest.is_empty() || rest.starts_with(" version"))
     })
 }
 

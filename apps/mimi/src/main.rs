@@ -39,14 +39,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let low: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let mode = low.first().cloned().unwrap_or_else(|| "--shell".into());
-    // раньше остальных: в словах помощника бывает имя набора, а назвать его можно и «taskmgr.exe»
-    if mode == "--looks" { std::process::exit(settings::packs::helper(&args[1..])); }
-    // вызов через «Debugger» для taskmgr.exe: Mimi.exe --monitor C:\Windows\System32\Taskmgr.exe
-    if low.iter().any(|a| a.ends_with("taskmgr.exe")) || mode == "--monitor" {
-        monitor::run();
-        return;
-    }
     match mode.as_str() {
+        // вызов через «Debugger» для taskmgr.exe: Mimi.exe --monitor C:\Windows\System32\Taskmgr.exe
+        "--monitor" => monitor::run(),
+        "--looks" => std::process::exit(settings::packs::helper(&args[1..])),
         "--shell" => shell::run(),
         "--open" => { let a = |i: usize| args.get(i).map(|s| s.as_str()).filter(|s| !s.is_empty()); if let (Some(t), false) = (a(1), util::is_admin()) { util::shell_open(t, a(2), a(3), a(4)); } }
         "--files" => files::run(&args[1..]),

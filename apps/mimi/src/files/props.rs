@@ -48,7 +48,8 @@ fn read_link(p: &Path) -> windows::core::Result<Lnk> { fields(&open_link(p)?.0) 
 fn fields(l: &windows::Win32::UI::Shell::IShellLinkW) -> windows::core::Result<Lnk> {
     use windows::core::Interface;
     use windows::Win32::UI::Shell::*;
-    let mut b = vec![0u16; 4096];
+    // длиннее строк в ярлыке не бывает: обрезанная при сохранении потеряла бы конец
+    let mut b = vec![0u16; 1 << 16];
     let mut n = Lnk::default();
     unsafe {
         l.GetPath(&mut b, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
@@ -105,10 +106,23 @@ fn admin_line(p: &Path, n: &Lnk) -> String {
     ["--admin", "shortcut", &p, &n.target, &n.args, &n.dir, &n.note, &n.icon, &no, &key, &show, if n.admin { "1" } else { "0" }].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
 }
 
-fn save_link(p: &Path, n: &Lnk) -> Result<(), &'static str> {
-    let there = |s: &str| Path::new(&expand_env(s)).exists();
-    if !there(&n.target) { return Err("Такой программы нет, проверьте путь"); }
-    if !n.dir.is_empty() && !there(&n.dir) { return Err("Такой рабочей папки нет"); }
+/// Пока окно открыто, ярлык могли поменять в другом: те правки остаются, наши ложатся рядом. None — поменяли одно и то же
+fn merge(old: &Lnk, new: &Lnk, now: Lnk) -> Option<Lnk> {
+    fn one<T: PartialEq + Clone>(old: &T, new: &T, now: T) -> Option<T> { if new == old || *new == now { Some(now) } else if now == *old { Some(new.clone()) } else { None } }
+    let (icon, icon_no) = one(&(old.icon.clone(), old.icon_no), &(new.icon.clone(), new.icon_no), (now.icon, now.icon_no))?;
+    Some(Lnk { target: one(&old.target, &new.target, now.target)?, args: one(&old.args, &new.args, now.args)?, dir: one(&old.dir, &new.dir, now.dir)?, note: one(&old.note, &new.note, now.note)?, icon, icon_no,
+        key: one(&old.key, &new.key, now.key)?, show: one(&old.show, &new.show, now.show)?, admin: one(&old.admin, &new.admin, now.admin)? })
+}
+
+/// old — каким ярлык был, когда открыли окно
+fn save_link(p: &Path, old: &Lnk, new: &Lnk) -> Result<(), &'static str> {
+    let now = read_link(p).map_err(|_| "Ярлык не читается")?;
+    let n = &merge(old, new, now).ok_or("Ярлык уже поменяли в другом окне, откройте свойства заново")?;
+    let (target, dir) = (expand_env(&n.target), expand_env(&n.dir));
+    if !Path::new(&target).exists() { return Err("Такой программы нет, проверьте путь"); }
+    // окно показывает сведения о программе: о документе или папке ему сказать нечего
+    if !is_exe(Path::new(&target)) { return Err("Здесь нужна программа, файл .exe"); }
+    if !dir.is_empty() && !Path::new(&dir).is_dir() { return Err("Такой рабочей папки нет"); }
     match write_link(p, n) {
         Ok(()) => Ok(()),
         // E_ACCESSDENIED
@@ -203,9 +217,9 @@ fn on(h: HWND, f: impl FnOnce(&mut Props)) { host::with_view(h, |v| f(unsafe { &
 /// вне кадра: запрос прав и окна выбора ждут человека
 fn save(h: HWND) {
     let mut job = None;
-    on(h, |v| job = v.sheet.as_ref().filter(|s| s.changed()).map(|s| (s.file.clone(), s.now())));
-    let Some((file, new)) = job else { return };
-    let r = save_link(&file, &new);
+    on(h, |v| job = v.sheet.as_ref().filter(|s| s.changed()).map(|s| (s.file.clone(), s.old.clone(), s.now())));
+    let Some((file, old, new)) = job else { return };
+    let r = save_link(&file, &old, &new);
     on(h, |v| {
         if let Err(e) = r { v.say(e); return; }
         // ярлык могли направить на другую программу
@@ -383,7 +397,7 @@ mod tests {
         let old = read_link(&file).unwrap();
         assert!(old.target.eq_ignore_ascii_case(&exe) && old.args.is_empty() && old.key == 0 && !old.admin, "{old:?}");
         let new = Lnk { args: r#"-windowed "D:Мои игры\""#.into(), dir: windir().to_string_lossy().into_owned(), note: "Проверка".into(), icon: exe.clone(), icon_no: 1, key: 0x647, show: 3, admin: true, ..old.clone() };
-        save_link(&file, &new).unwrap();
+        save_link(&file, &old, &new).unwrap();
         assert_eq!(read_link(&file).unwrap(), new);
         assert_eq!((key_name(new.key).as_str(), key_name(0x75).as_str(), key_name(0).as_str()), ("Ctrl + Alt + G", "F6", "Нет"));
         // та же правка через --admin: параметры доходят такими же
@@ -391,7 +405,17 @@ mod tests {
         let args: Vec<String> = unsafe { let mut n = 0; let a = windows_sys::Win32::UI::Shell::CommandLineToArgvW(line.as_ptr(), &mut n); (3..n as usize).map(|i| from_pwstr(*a.add(i))).collect() };
         assert_eq!(admin_save(&args), 0);
         assert_eq!(read_link(&file).unwrap(), old);
-        assert!(save_link(&file, &Lnk { target: r"C:нет.exe".into(), ..old.clone() }).is_err());
+        for bad in [Lnk { target: r"C:нет.exe".into(), ..old.clone() }, Lnk { target: windir().join("win.ini").to_string_lossy().into_owned(), ..old.clone() }, Lnk { dir: exe.clone(), ..old.clone() }] { assert!(save_link(&file, &old, &bad).is_err()); }
+        assert_eq!(read_link(&file).unwrap(), old);
+        // длинные параметры не теряют конец
+        let long = Lnk { args: "a".repeat(5000) + "END", ..old.clone() };
+        save_link(&file, &old, &long).unwrap();
+        assert_eq!(read_link(&file).unwrap().args, long.args);
+        // второе окно открыто со старым содержимым: чужая правка остаётся, а спорная не затирается
+        save_link(&file, &old, &Lnk { note: "Второе".into(), ..old.clone() }).unwrap();
+        assert_eq!(read_link(&file).unwrap(), Lnk { note: "Второе".into(), ..long.clone() });
+        assert!(save_link(&file, &old, &Lnk { args: "-другое".into(), ..old.clone() }).is_err());
+        write_link(&file, &old).unwrap();
         assert_eq!(admin_save(&[]), 2);
         let k = |vk, ctrl, alt| hotkey(&host::Key { vk, ctrl, shift: false, alt });
         assert_eq!((k(0x43, true, false), k(0x43, true, true), k(0x75, false, false), k(0x11, true, false)), (Some(0x643), Some(0x643), Some(0x75), None));

@@ -155,11 +155,27 @@ unsafe fn gpu() -> Option<IMFDXGIDeviceManager> {
     Some(m)
 }
 
-/// Вырезать кусок from…to (секунды) в новый файл. limit — предел в байтах. Недописанное за собой убирает
-pub fn cut(src: &Path, dst: &Path, i: &Info, from: f64, to: f64, limit: Option<f64>, work: &Work) -> std::result::Result<(), String> {
+/// Вырезать кусок from…to (секунды) в новый файл. limit — предел в байтах. Чужих файлов не трогает: если имя dst
+/// за это время заняли, берёт следующее. Ответ — где видео лежит. Недописанное за собой убирает
+pub fn cut(src: &Path, dst: &Path, i: &Info, from: f64, to: f64, limit: Option<f64>, work: &Work) -> std::result::Result<PathBuf, String> {
+    use crate::files::fs::{claim, new_file};
     ready();
+    let bad = |e: std::io::Error| { log(&format!("clip save: {e}")); "Не получилось сохранить файл.".to_string() };
+    let (dir, text) = (dst.parent().unwrap_or(Path::new(".")), |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned());
+    let part = claim(dir, &text(dst.file_name()), ".part", new_file).map_err(bad)?;
+    let r = squeeze(src, &part, i, from, to, limit, work).and_then(|_| claim(dir, &text(dst.file_stem()), ".mp4", |p| move_new(&part, p)).map_err(bad));
+    if r.is_err() { let _ = std::fs::remove_file(&part); }
+    r
+}
+
+/// std::fs::rename молча заменил бы готовый файл
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (a, b) = (wide(&from.to_string_lossy()), wide(&to.to_string_lossy()));
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn squeeze(src: &Path, part: &Path, i: &Info, from: f64, to: f64, limit: Option<f64>, work: &Work) -> std::result::Result<(), String> {
     let dur = to - from;
-    let part = PathBuf::from(format!("{}.part", dst.display()));
     let mut aim = limit;
     let mut last = String::new();
     for _ in 0..5 {
@@ -168,21 +184,19 @@ pub fn cut(src: &Path, dst: &Path, i: &Info, from: f64, to: f64, limit: Option<f
             return Err(format!("Для такого размера это слишком длинно. Оставь не больше {}:{:02}.", most / 60, most % 60));
         };
         // видеокарта занята, не умеет такой размер или её нет — сжимает программа
-        let r = unsafe { gpu() }.map_or(Err(E_ABORT.into()), |g| unsafe { encode(src, &part, i, from, to, &p, Some(&g), work) })
-            .or_else(|e| if work.stop.load(Ordering::Relaxed) { Err(e) } else { log(&format!("clip gpu: {e}")); unsafe { encode(src, &part, i, from, to, &p, None, work) } });
-        let size = std::fs::metadata(&part).map_or(0, |m| m.len()) as f64;
+        let r = unsafe { gpu() }.map_or(Err(E_ABORT.into()), |g| unsafe { encode(src, part, i, from, to, &p, Some(&g), work) })
+            .or_else(|e| if work.stop.load(Ordering::Relaxed) { Err(e) } else { log(&format!("clip gpu: {e}")); unsafe { encode(src, part, i, from, to, &p, None, work) } });
+        let size = std::fs::metadata(part).map_or(0, |m| m.len()) as f64;
         match r {
-            Ok(()) if limit.is_none_or(|l| size <= l) => return std::fs::rename(&part, dst).map_err(|e| { let _ = std::fs::remove_file(&part); log(&format!("clip rename: {e}")); "Не получилось сохранить файл.".into() }),
+            Ok(()) if limit.is_none_or(|l| size <= l) => return Ok(()),
             // кодировщик вышел за расчёт: ещё раз, поправив цель на промах
             Ok(()) => { aim = aim.map(|a| a * (limit.unwrap_or(size) / size) * 0.97); last = "Не получилось уложиться в размер. Попробуй кусок короче.".into(); }
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
                 if work.stop.load(Ordering::Relaxed) { return Err(String::new()); }
                 log(&format!("clip: {e}"));
                 return Err("Не получилось обработать видео. Проверь, есть ли место на диске.".into());
             }
         }
-        let _ = std::fs::remove_file(&part);
     }
     Err(last)
 }
@@ -399,7 +413,7 @@ const LIMITS: [Option<f64>; 3] = [None, Some(10e6), Some(50e6)];
 #[derive(Default)]
 struct Found { info: Option<Option<Info>>, pics: Vec<(usize, Raw)> }
 
-struct Job { work: Arc<Work>, thread: Option<JoinHandle<std::result::Result<(), String>>>, dst: PathBuf, copy: bool }
+struct Job { work: Arc<Work>, thread: Option<JoinHandle<std::result::Result<PathBuf, String>>>, copy: bool }
 
 enum Step { Pick, Busy(Job), Done(PathBuf, bool), Failed(String) }
 
@@ -442,9 +456,9 @@ impl Cutter {
         // целое видео как есть и так готово
         if self.size == 0 && self.whole() { if copy && clipboard_set_files(&[self.path.clone()], false) { self.step = Step::Done(self.path.clone(), true); } return; }
         let (work, dst) = (Arc::new(Work::default()), out_name(&self.path, self.size));
-        let (w, src, d, from, to, limit) = (work.clone(), self.path.clone(), dst.clone(), self.from, self.to, LIMITS[self.size.min(2)]);
-        let thread = Some(std::thread::spawn(move || cut(&src, &d, &i, from, to, limit, &w)));
-        self.step = Step::Busy(Job { work, thread, dst, copy });
+        let (w, src, from, to, limit) = (work.clone(), self.path.clone(), self.from, self.to, LIMITS[self.size.min(2)]);
+        let thread = Some(std::thread::spawn(move || cut(&src, &dst, &i, from, to, limit, &w)));
+        self.step = Step::Busy(Job { work, thread, copy });
         host::set_timer(hwnd, 2, 100);
     }
 
@@ -535,7 +549,7 @@ impl View for Cutter {
                 host::kill_timer(hwnd, 2);
                 let r = j.thread.take().map_or(Err(String::new()), |t| t.join().unwrap_or_else(|_| Err(String::new())));
                 self.step = match r {
-                    Ok(()) => { let copied = j.copy && clipboard_set_files(&[j.dst.clone()], false); Step::Done(j.dst.clone(), copied) }
+                    Ok(to) => { let copied = j.copy && clipboard_set_files(&[to.clone()], false); Step::Done(to, copied) }
                     Err(e) if e.is_empty() => Step::Pick,
                     Err(e) => Step::Failed(e),
                 };
@@ -677,7 +691,7 @@ pub mod tests {
             let mut c = Cutter { path: "cs2 2026-12-27 00-17-53.mp4".into(), reel: Some(Reel::still(picture(1600, 900, 2), 74.0, 300.0)), found: Default::default(), info: Some(SRC), bad: false, pics: (0..FRAMES).map(|k| (k != 9).then(|| picture(200, 112, k as u32))).collect(), from: 62.0, to: 118.0, grab: None, size: 1, step: Step::Pick };
             let shot = |c: &mut Cutter, n: &str| host::snapshot(c, 940.0, 740.0, 1.25, &format!("{dir}/clip_{n}_{t}.png"), false, None);
             shot(&mut c, "pick");
-            c.step = Step::Busy(Job { work: Arc::new(Work { done: AtomicU32::new(430), ..Default::default() }), thread: None, dst: PathBuf::new(), copy: false });
+            c.step = Step::Busy(Job { work: Arc::new(Work { done: AtomicU32::new(430), ..Default::default() }), thread: None, copy: false });
             shot(&mut c, "busy");
             c.step = Step::Done("cs2 2026-12-27 00-17-53 (Discord 10 МБ).mp4".into(), true);
             shot(&mut c, "done");
@@ -765,7 +779,26 @@ pub mod tests {
         assert!(lit(&r) > 1000 && r.p.as_ref().unwrap().img().unwrap().pm.data() != first);
     }
 
-    /// настоящий файл: MIMI_VIDEO=файл.mp4 MIMI_OUT=папка cargo test --release cuts_a_file -- --ignored --nocapture
+    #[test]
+    fn foreign_files_stay() {
+        let dir = std::env::temp_dir().join(format!("mimi_cut_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, part) = (dir.join("Game.mp4"), dir.join("Game (обрезка).mp4.part"));
+        std::fs::write(&part, "чужое").unwrap();
+        // исходника нет: свой недописанный файл убран, чужой цел
+        let i = Info { dur: 8.0, w: 1280, h: 720, fps: 60.0, bps: 20e6, hevc: false };
+        assert!(cut(&src, &out_name(&src, 0), &i, 1.0, 3.0, None, &Work::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "чужое");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // занятое имя не заменяется
+        assert_eq!(move_new(&part, &part.with_extension("нет")).map_err(|e| e.kind()), Ok(()));
+        std::fs::write(&src, "готовое").unwrap();
+        assert_eq!(move_new(&part.with_extension("нет"), &src).map_err(|e| e.kind()), Err(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "готовое");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// настоящий файл с движением в кадре (легко сжимаемый не займёт 7 МБ): MIMI_VIDEO=файл.mp4 MIMI_OUT=папка cargo test --release cuts_a_file -- --ignored --nocapture
     #[test]
     #[ignore]
     fn cuts_a_file() {
@@ -781,7 +814,7 @@ pub mod tests {
         assert_eq!(pics, 8);
         for (n, from, to, limit) in [("copy", 10.37, 14.62, None), ("ten", 20.0, 50.0, Some(10e6)), ("start", 0.0, 3.0, Some(50e6))] {
             let (dst, work, t) = (dir.join(format!("{n}.mp4")), Work::default(), std::time::Instant::now());
-            cut(&src, &dst, &i, from, to, limit, &work).unwrap();
+            let dst = cut(&src, &dst, &i, from, to, limit, &work).unwrap();
             let (o, size) = (info(&dst).unwrap(), std::fs::metadata(&dst).unwrap().len());
             println!("{n}: {:.2} с, {size} байт, {o:?}", t.elapsed().as_secs_f64());
             assert!((o.dur - (to - from)).abs() < 0.06, "{}", o.dur);

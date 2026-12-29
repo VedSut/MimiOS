@@ -91,10 +91,13 @@ fn json(s: &str) -> String { let mut o = String::from("\""); for c in s.chars() 
 
 /// имя файла от телефона: без папок и без того, что Windows не принимает
 pub fn clean(n: &str) -> String {
-    let n: String = n.chars().map(|c| if (c as u32) < 32 || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(120).collect();
-    let n = n.trim_matches([' ', '.']).to_string();
+    let n: String = n.chars().map(|c| if (c as u32) < 32 || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let n = n.trim_matches([' ', '.']);
+    // длинное имя сокращается, а расширение остаётся
+    let (a, ext) = n.rsplit_once('.').filter(|x| x.1.chars().count() <= 16).map_or((n, String::new()), |(a, e)| (a, format!(".{e}")));
+    let n = (a.chars().take(120 - ext.chars().count()).collect::<String>() + &ext).trim_end_matches([' ', '.']).to_string();
     let stem = n.split('.').next().unwrap_or("").trim().to_uppercase();
-    let dev = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"));
+    let dev = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit());
     if n.is_empty() || dev { format!("Файл {n}").trim().to_string() } else { n }
 }
 
@@ -210,7 +213,9 @@ mod tests {
         s.sh.lock().unwrap().give.push(d.join("песня _1_.txt"));
         assert!(ask(&s, format!("GET /{key}/f/0 HTTP/1.1\r\n\r\n").as_bytes()).ends_with("привет".as_bytes()));
         assert!(String::from_utf8_lossy(&ask(&s, format!("GET /{key}/list HTTP/1.1\r\n\r\n").as_bytes())).contains("песня _1_.txt"));
-        assert_eq!((clean("con.txt").as_str(), clean("..").as_str()), ("Файл con.txt", "Файл"));
+        assert_eq!((clean("con.txt").as_str(), clean("..").as_str(), clean("COM1.txt").as_str(), clean("COMB.txt").as_str()), ("Файл con.txt", "Файл", "Файл COM1.txt", "COMB.txt"));
+        assert_eq!(clean(&("ж".repeat(200) + ".jpg")), "ж".repeat(116) + ".jpg");
+        assert_eq!((clean(&"a".repeat(200)).len(), clean(&("a. ".to_string() + &"b".repeat(200))).len()), (120, 120));
         assert!(super::super::qr::make("http://255.255.255.255:65535/0123456789012345678901/").is_some());
         let a = s.addr;
         drop(s);

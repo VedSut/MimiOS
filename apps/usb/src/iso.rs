@@ -39,6 +39,8 @@ impl Iso {
         if let Some(i) = items.iter().find(|i| i.size > u32::MAX as u64) {
             return Err(format!("В образе есть файл {} на {}. На флешку, с которой загружается любой компьютер, файлы больше 4 ГБ не помещаются. Нужен другой образ", i.path, size(i.size)));
         }
+        // список файлов лежит в начале и читается даже у обрывка: узнать об этом надо до стирания флешки
+        if !all_there(&items, file.metadata().map_err(|e| format!("Образ не читается: {e}"))?.len()) { return Err("Файл образа обрывается: он скачан не целиком".into()); }
         Ok(Iso { file, path: path.into(), items, checked })
     }
 
@@ -64,6 +66,11 @@ impl Iso {
         if rest > 0 { return Err(format!("Образ повреждён: файл {} короче, чем должен быть", it.path)); }
         Ok(())
     }
+}
+
+/// содержимое каждого файла целиком лежит внутри образа длиной end
+fn all_there(items: &[Item], end: u64) -> bool {
+    items.iter().all(|i| i.runs.iter().all(|r| r.0 + r.1 <= end) && i.runs.iter().map(|r| r.1).sum::<u64>() >= i.size)
 }
 
 fn list(f: &File) -> Result<Vec<Item>, String> {
@@ -164,6 +171,25 @@ pub mod tests {
     fn not_an_image() {
         let e = Iso::open(&std::env::current_exe().unwrap()).err().unwrap();
         assert!(e.contains("не образ"), "{e}");
+    }
+
+    #[test]
+    fn cut_short() {
+        let i = |size, runs: &[(u64, u64)]| [Item { path: "a".into(), dir: false, size, runs: runs.to_vec() }];
+        assert!(all_there(&i(3000, &[(2048, 2048), (8192, 952)]), 9144) && all_there(&i(0, &[]), 0));
+        assert!(!all_there(&i(3000, &[(2048, 2048), (8192, 952)]), 9143) && !all_there(&i(3000, &[(2048, 2048)]), 9144));
+    }
+
+    /// обрывок настоящего образа: MIMI_ISO=путь
+    #[test]
+    #[ignore = "нужен настоящий образ"]
+    fn real_cut_short() {
+        use std::io::Read;
+        let p = std::env::temp_dir().join(format!("mimi_cut_{}.iso", std::process::id()));
+        std::io::copy(&mut File::open(std::env::var("MIMI_ISO").unwrap()).unwrap().take(8 << 20), &mut File::create(&p).unwrap()).unwrap();
+        let e = Iso::open(&p).err();
+        std::fs::remove_file(&p).unwrap();
+        assert!(e.as_ref().is_some_and(|e| e.contains("не целиком")), "{e:?}");
     }
 
     /// настоящий образ: MIMI_ISO=путь, MIMI_LIST=куда написать список «сумма размер путь»

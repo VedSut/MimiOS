@@ -167,15 +167,22 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// свободное имя: «Новая папка», «Новая папка (2)»…
-pub fn free_name(dir: &Path, base: &str, ext: &str) -> PathBuf {
-    for i in 1..1000 {
-        let n = if i == 1 { format!("{base}{ext}") } else { format!("{base} ({i}){ext}") };
-        let p = dir.join(&n);
-        if !p.exists() { return p; }
-    }
-    dir.join(format!("{base}{ext}"))
+fn numbered<'a>(dir: &'a Path, base: &'a str, ext: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    (1u32..).map(move |i| dir.join(if i == 1 { format!("{base}{ext}") } else { format!("{base} ({i}){ext}") }))
 }
+
+/// свободное имя: «Новая папка», «Новая папка (2)»… Пока по нему ничего не создано, его может занять другой: для новых файлов есть claim
+pub fn free_name(dir: &Path, base: &str, ext: &str) -> PathBuf { numbered(dir, base, ext).find(|p| !p.exists()).unwrap_or_default() }
+
+/// занять первое свободное имя. take создаёт там новое и отвечает AlreadyExists, если имя уже чьё-то
+pub fn claim(dir: &Path, base: &str, ext: &str, mut take: impl FnMut(&Path) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
+    for p in numbered(dir, base, ext) {
+        match take(&p) { Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {} r => return r.map(|_| p) }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+pub fn new_file(p: &Path) -> std::io::Result<()> { std::fs::File::create_new(p).map(drop) }
 
 /// у программы своё окно, у всего остального — окно Windows
 pub fn properties(paths: &[PathBuf]) {

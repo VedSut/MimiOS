@@ -200,6 +200,8 @@ mod tests {
         // Git LFS — не Git
         let git = [app("Git", "2.56.1", "\"C:\\Program Files\\Git\\unins000.exe\""), app("Git LFS version 3.7.1", "3.7.1", "\"C:\\Program Files\\Git LFS\\unins000.exe\"")];
         assert_eq!(old("Git", &git, "2.56.1.2").as_deref(), Some("2.56.1"));
+        let me = CATALOG.iter().find(|e| e.name == "Git").unwrap();
+        assert!(hit(me, "Git") && hit(me, "Git version 2.52.0") && !hit(me, "Git LFS version 3.7.1") && !hit(me, "Git Extensions 4.0"));
         // ветки Python живут рядом, личная копия — не наша
         let py = |n: &str, u: &str| app(&format!("Python {n} (64-bit)"), "3.14.1150.0", u);
         let all = r"C:\ProgramData\Package Cache\{1}\python-amd64.exe /uninstall";

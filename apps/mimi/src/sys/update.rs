@@ -251,9 +251,9 @@ fn manifest(t: &str) -> Manifest {
     Manifest { version: get("version"), reboot: get("reboot") == "1", run: get("run") }
 }
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() { let p = e.path(); if p.is_dir() { files(&p, out) } else { out.push(p) } }
+fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? { let p = e?.path(); if p.is_dir() { files(&p, out)? } else { out.push(p) } }
+    Ok(())
 }
 
 /// заменить файлы. Занятый файл нельзя перезаписать, но можно переименовать: прежние уезжают в old и возвращаются при любой ошибке
@@ -263,7 +263,9 @@ fn apply(new: &Path, win: &Path, old: &Path, current: &str) -> Result<Manifest, 
     if !newer(&m.version, current) { return Err("Пакет не новее установленной версии".into()); }
     let src = new.join("Windows");
     let mut list = Vec::new();
-    files(&src, &mut list);
+    if src.exists() { files(&src, &mut list).map_err(|e| format!("Пакет обновления не читается: {e}"))?; }
+    // пустой пакет «поставился» бы и унёс с собой возврат к прошлой версии
+    if list.is_empty() && m.run.is_empty() { return Err("В пакете обновления ничего нет".into()); }
     list.sort_by_key(|p| exe_last(p));
     // прежние файлы могут быть ещё запущены (служба экранов входа живёт до перезагрузки): каждому обновлению своя папка
     let all = old;
@@ -541,6 +543,9 @@ mod tests {
         apply(&new, &win, &old, "9.0.0").unwrap();
         assert_eq!(std::fs::read_to_string(win.join("a.txt")).unwrap(), "newer");
         drop(hold);
+        // пустой пакет не ставится, и вернуться на прошлую версию по-прежнему можно
+        put(d.join(r"empty\manifest.txt"), "version=9.2.0");
+        assert!(apply(&d.join("empty"), &win, &old, "9.1.0").is_err() && back_list(&old, "9.1.0").is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 

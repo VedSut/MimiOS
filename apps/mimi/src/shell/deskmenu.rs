@@ -286,10 +286,10 @@ fn run(act: Act, index: i32, files: Vec<String>, at: (i32, i32)) {
             Act::ShowIcons => desktop::toggle_icons(),
             Act::Sort(k) => { if let Some(d) = desk() { d.sort(k); } }
             Act::NewFolder | Act::NewText => {
-                let name = if act == Act::NewFolder { desktop::free_name("Новая папка", "") } else { desktop::free_name("Новый текстовый документ", ".txt") };
-                let p = user_dirs().desktop.join(&name);
-                let ok = if act == Act::NewFolder { std::fs::create_dir(&p).is_ok() } else { std::fs::write(&p, b"").is_ok() };
-                if ok { rename_when_shown(name, 0); }
+                use crate::files::fs;
+                let d = user_dirs().desktop;
+                let p = if act == Act::NewFolder { fs::claim(&d, "Новая папка", "", |p| std::fs::create_dir(p)) } else { fs::claim(&d, "Новый текстовый документ", ".txt", fs::new_file) };
+                if let Some(n) = p.ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned())) { rename_when_shown(n, 0); }
             }
             Act::Rename => { if let Some(d) = desk() { d.edit_index(index); } }
             Act::Open => { if let Some(d) = desk() { d.invoke(None); } }

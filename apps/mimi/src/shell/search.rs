@@ -102,7 +102,9 @@ const FOUND: usize = 30;
 fn pick<'a>(all: impl Iterator<Item = &'a Entry>, kind: say::Kind, lo: u64, hi: u64) -> Vec<&'a Entry> {
     let mut v: Vec<&Entry> = all.filter(|e| !e.dir && e.at >= lo && e.at < hi && is_kind(kind, &e.lc)).collect();
     v.sort_by(|a, b| b.at.cmp(&a.at).then(a.path.cmp(&b.path)));
-    v.dedup_by(|a, b| a.path == b.path);
+    // в двух списках у одного файла бывает разное время
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|e| seen.insert(&e.path));
     v.truncate(FOUND);
     v
 }
@@ -241,7 +243,9 @@ impl Engine {
         for h in hits {
             let n = cnt.entry(h.section).or_insert(0);
             let lim = match h.section { Section::Apps => 6, Section::Files if asked => FOUND, Section::Files => 7, Section::Settings => 5, _ => 2 };
-            if *n < lim && !out.iter().any(|o: &Hit| o.title == h.title && o.section == h.section) { *n += 1; out.push(h); }
+            // одно имя у файлов из разных папок — разные файлы
+            let same = |o: &Hit| o.section == h.section && match (&o.act, &h.act) { (Act::Open(a), Act::Open(b)) => a == b, _ => o.title == h.title };
+            if *n < lim && !out.iter().any(same) { *n += 1; out.push(h); }
         }
         out
     }
@@ -367,7 +371,10 @@ impl<'a> Parser<'a> {
     fn expr(&mut self) -> Option<f64> {
         let mut v = self.term()?;
         while let Some(c) = self.peek() {
-            if c == b'+' { self.i += 1; v += self.term()?; } else if c == b'-' { self.i += 1; v -= self.term()?; } else { break; }
+            let k = match c { b'+' => 1.0, b'-' => -1.0, _ => break };
+            self.i += 1;
+            let t = k * self.term()?;
+            v = tidy(v + t, t);
         }
         Some(v)
     }
@@ -384,14 +391,12 @@ impl<'a> Parser<'a> {
         Some(v)
     }
     fn power(&mut self) -> Option<f64> {
-        let b = self.unary()?;
+        // знак слабее степени: −2^2 = −4
+        if self.peek() == Some(b'-') { self.i += 1; return Some(-self.power()?); }
+        if self.peek() == Some(b'+') { self.i += 1; return self.power(); }
+        let b = self.primary()?;
         if self.peek() == Some(b'^') { self.i += 1; let e = self.power()?; return Some(b.powf(e)); }
         Some(b)
-    }
-    fn unary(&mut self) -> Option<f64> {
-        if self.peek() == Some(b'-') { self.i += 1; return Some(-self.unary()?); }
-        if self.peek() == Some(b'+') { self.i += 1; return self.unary(); }
-        self.primary()
     }
     fn primary(&mut self) -> Option<f64> {
         let c = self.peek()?;
@@ -408,7 +413,7 @@ impl<'a> Parser<'a> {
             let name = std::str::from_utf8(&self.s[st..self.i]).ok()?.to_lowercase();
             if name == "pi" { return Some(std::f64::consts::PI); }
             let v = self.primary()?;
-            return match name.as_str() { "sqrt" => Some(v.sqrt()), "sin" => Some(v.to_radians().sin()), "cos" => Some(v.to_radians().cos()), "tan" => Some(v.to_radians().tan()), "abs" => Some(v.abs()), "ln" => Some(v.ln()), "log" => Some(v.log10()), _ => None };
+            return match name.as_str() { "sqrt" => Some(v.sqrt()), "sin" => Some(tidy(v.to_radians().sin(), 1.0)), "cos" => Some(tidy(v.to_radians().cos(), 1.0)), "tan" => Some(tidy(v.to_radians().tan(), 1.0)), "abs" => Some(v.abs()), "ln" => Some(v.ln()), "log" => Some(v.log10()), _ => None };
         }
         let st = self.i;
         while self.peek().map(|c| c.is_ascii_digit() || c == b'.').unwrap_or(false) { self.i += 1; }
@@ -416,11 +421,16 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// ошибка округления вместо нуля: 0,1 + 0,2 − 0,3 или синус 180°. scale — насколько большими были сами числа
+fn tidy(v: f64, scale: f64) -> f64 { if v.abs() < 1e-10 && v.abs() < scale.abs() * 1e-12 { 0.0 } else { v } }
+
 pub fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 { return format!("{}", v as i64); }
-    let s = format!("{:.10}", v);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    s.replace('.', ",")
+    let short = |s: &str| s.trim_end_matches('0').trim_end_matches('.').replace('.', ",");
+    // у малых чисел десять знаков считаем от первой значащей цифры, иначе вышел бы ноль
+    let first = v.abs().log10().floor();
+    if first < -15.0 { let s = format!("{v:.9e}"); let (m, e) = s.split_once('e').unwrap_or((&s, "0")); return format!("{}e{e}", short(m)); }
+    short(&format!("{v:.*}", if first < -4.0 { 9 - first as i32 } else { 10 } as usize))
 }
 
 #[cfg(test)]
@@ -444,6 +454,28 @@ mod tests {
         assert_eq!(names("найди файлы за сегодня"), ["Сегодня.pdf", "Сегодня.jpg"]);
         let none = e.query("найди архивы за неделю", &[], &[]);
         assert!(none[0].title.starts_with("Mimi: не нашла архивы"), "{}", none[0].title);
+    }
+
+    #[test]
+    fn same_name_and_same_file() {
+        let now = day_start(0);
+        let e = engine(vec![entry(r"C:\A\photo.jpg", now + 1), entry(r"C:\B\photo.jpg", now + 3), entry(r"C:\A\other.jpg", now + 2)]);
+        // в свежем списке время уже другое
+        *e.fresh.lock().unwrap() = vec![entry(r"C:\A\photo.jpg", now + 4), entry(r"C:\A\other.jpg", now + 2)];
+        let hits = e.query("найди фото за неделю", &[], &[]);
+        assert!(hits[0].sub.starts_with("3 файла"), "{}", hits[0].sub);
+        assert_eq!(hits.iter().filter(|h| h.section == Section::Files).count(), 3);
+        assert_eq!(e.query("photo.jpg", &[], &[]).iter().filter(|h| h.section == Section::Files).count(), 2);
+    }
+
+    #[test]
+    fn calculator() {
+        for (q, a) in [("1/8", "0,125"), ("1/100000000000", "0,00000000001"), ("1/3", "0,3333333333"), ("2/3/100000000", "0,000000006666666667"), ("1/10^20", "1e-20"), ("-1/3/10^20", "-3,333333333e-21"), ("10^20/3", "33333333333333333333"),
+            ("0.1+0.2", "0,3"), ("0.1+0.2-0.3", "0"), ("100.1-100-0.1", "0"), ("sin(180)", "0"), ("cos(90)", "0"), ("sin(30)", "0,5"), ("10^12+1-10^12", "1"),
+            ("-2^2", "-4"), ("(-2)^2", "4"), ("2*-3^2", "-18"), ("2^-3", "0,125"), ("2^3^2", "512"), ("5--3", "8"), ("-5%", "-0,05")] {
+            let got = fmt_num(calc(q).unwrap());
+            if q == "10^20/3" { assert!(got.starts_with("3333333333333333"), "{got}"); } else { assert_eq!(got, a, "{q}"); }
+        }
     }
 
     #[test]
