@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_REPO: &str = "VedSut/MimiOS";
-/// открытый ключ: пакет, подписанный не нашим ключом, не ставится (подпись делает build\13_update.ps1)
+/// открытый ключ: пакет, подписанный не нашим ключом, не ставится (подпись делает tools\mimibuild, шаг update)
 const KEY: [u8; 32] = include!("update_key.in");
 const TASK: &str = r"MimiOS\Update";
 const SHELL_TASK: &str = r"MimiOS\Shell";

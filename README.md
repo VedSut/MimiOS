@@ -184,7 +184,8 @@ Mimi Store раз в день проверяет выпуски в этом ре
 cd apps\mimi   && cargo build --release
 cd installer   && cargo build --release
 cd apps\usb    && cargo build --release
-powershell -File build\11_rebuild_iso.ps1   # от администратора
+cd tools\mimibuild && cargo build --release
+tools\mimibuild\target\release\mimibuild.exe rebuild   # от администратора; --plan покажет действия и ничего не изменит
 ```
 
 | Папка | Что в ней |
@@ -193,7 +194,8 @@ powershell -File build\11_rebuild_iso.ps1   # от администратора
 | `apps/usb` | MimiUSB |
 | `apps/phone`, `apps/relay` | приложение для Android и посредник, [описание связи](apps/phone/PROTOCOL.md) |
 | `installer` | установщик |
-| `build` | сборка образа по шагам |
+| `build` | файлы и настройки, которые попадают в образ |
+| `tools/mimibuild` | сборка образа, флешки и выпусков по шагам |
 
 Исходный образ Windows и папка сборки `D:\MimiOS-build` в репозиторий не входят.
 
