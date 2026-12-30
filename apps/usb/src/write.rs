@@ -1,5 +1,5 @@
 //! Запись: стереть, скопировать файлы из образа, сделать загрузочной для BIOS, перечитать и сверить.
-//! Разметка та же, что в build\12_usb.ps1: MBR + FAT32, её понимают и UEFI, и BIOS.
+//! Разметка та же, что в mimibuild usb: MBR + FAT32, её понимают и UEFI, и BIOS.
 
 use crate::disk::{self, Rules, Stick};
 use crate::iso::Iso;
