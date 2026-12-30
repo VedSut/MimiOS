@@ -3,7 +3,7 @@
 //! Посредник (`apps/relay`) пересылает байты, как провод: рукопожатие и шифр из `wire` идут внутри, поэтому читать или подменять их он
 //! не может. Подключить новый телефон этим путём нельзя, только работать с уже подключённым. Описание — apps/phone/PROTOCOL.md.
 
-use super::crypt::{self, hmac, Key};
+use super::crypt::{self, Key};
 use super::server::Hub;
 use super::wire::Id;
 use crate::util::{log, wide};
@@ -24,8 +24,7 @@ const CHUNK: usize = 128 << 10;
 /// соединений одного телефона разом
 const STREAMS: usize = 8;
 
-/// имя комнаты у посредника: знают его только этот телефон и этот компьютер, а сам ключ по нему не найти
-pub fn room(k: &Key) -> Option<String> { hmac(k, &[b"mimi relay 1"]).map(|r| crypt::b64(&r)) }
+pub fn room(k: &Key) -> Option<String> { mimi_link::room(&mut crypt::Cng(Some(k))) }
 
 // ------------------------------------------------------------------ WebSocket через WinHTTP
 

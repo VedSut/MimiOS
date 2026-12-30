@@ -62,7 +62,7 @@ pub fn id_of(s: &str) -> Option<Id> { crypt::unb64n(s) }
 
 /// только своя сеть: домашние адреса и адреса частных VPN
 fn near(ip: IpAddr) -> bool {
-    match ip { IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64, IpAddr::V6(_) => false }
+    match ip { IpAddr::V4(a) => mimi_link::near(a) || a.is_loopback(), IpAddr::V6(_) => false }
 }
 
 /// адрес этого компьютера, на любом из его адаптеров: только свой адрес Windows даёт занять
