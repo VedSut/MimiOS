@@ -31,12 +31,12 @@ abstract class RustLib @Inject constructor(private val exec: ExecOperations) : D
     @TaskAction fun build() {
         if (abis.get().isEmpty()) cargo("release/mimi_phone.dll", "mimi_phone.dll")
         for ((abi, t) in abis.get()) {
-            val cc = ndk.get().asFile.resolve("toolchains/llvm/prebuilt/windows-x86_64/bin/${t}31-clang.cmd").path
+            val cc = ndk.get().asFile.resolve("toolchains/llvm/prebuilt/windows-x86_64/bin/${t.replace("armv7-", "armv7a-")}31-clang.cmd").path
             cargo("$t/release/libmimi_phone.so", "$abi/libmimi_phone.so", "--target", t, env = mapOf("CARGO_TARGET_${t.uppercase().replace('-', '_')}_LINKER" to cc))
         }
     }
 }
-val rustAbis = mapOf("arm64-v8a" to "aarch64-linux-android", "x86_64" to "x86_64-linux-android")
+val rustAbis = mapOf("arm64-v8a" to "aarch64-linux-android", "armeabi-v7a" to "armv7-linux-androideabi", "x86_64" to "x86_64-linux-android")
 tasks.withType<RustLib>().configureEach {
     crate = rootProject.file("rust")
     src.from(listOf("rust", "../link").map { fileTree(rootProject.file(it)) { exclude("target") } })
