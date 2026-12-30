@@ -338,7 +338,7 @@ unsafe extern "system" fn desk_proc(h: HWND, msg: u32, wp: usize, lp: isize) -> 
             WALL.with(|v| for (r, dc, _) in v.borrow().iter() { BitBlt(wp as _, r.left, r.top, r.right - r.left, r.bottom - r.top, *dc, 0, 0, SRCCOPY); });
             return 1;
         }
-        WM_DISPLAYCHANGE => { load_wall(); let r = whole(); SetWindowPos(h, std::ptr::null_mut(), r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE); }
+        WM_DISPLAYCHANGE => { SEEN.with(|s| s.take()); load_wall(); let r = whole(); SetWindowPos(h, std::ptr::null_mut(), r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE); }
         WM_SIZE => { SetWindowPos(ICONS.with(|i| i.get()), std::ptr::null_mut(), 0, 0, (lp & 0xFFFF) as i32, (lp >> 16 & 0xFFFF) as i32, SWP_NOZORDER | SWP_NOACTIVATE); }
         WM_SETTINGCHANGE => {
             if wp == SPI_SETDESKWALLPAPER as usize { load_wall(); RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
@@ -374,11 +374,23 @@ fn spots() -> Vec<Spot> {
     (0..ask_list(LVM_GETITEMCOUNT, 0, 0).max(0) as usize).map(|i| { let mut p = POINT { x: 0, y: 0 }; ask_list(LVM_GETITEMPOSITION, i, &mut p as *mut POINT as isize); (p.x, p.y) }).collect()
 }
 fn put(i: usize, p: Spot) { let p = POINT { x: p.0, y: p.1 }; ask_list(LVM_SETITEMPOSITION32, i, &p as *const POINT as isize); }
-/// клетка сетки и рабочая область в точках окна значков
-fn grid() -> (Spot, [i32; 4]) {
-    let n = ask_list(LVM_GETITEMSPACING, 0, 0);
-    let (a, o) = (work_area().0, whole());
-    (((n & 0xFFFF).max(1) as i32, (n >> 16 & 0xFFFF).max(1) as i32), [a.0 - o.0, a.1 - o.1, a.2 - o.0, a.3 - o.1])
+/// клетка сетки и рабочие области экранов в точках окна значков; первой — та, где точка `at`
+fn grid(at: Spot) -> (Spot, Vec<[i32; 4]>) {
+    let (n, o) = (ask_list(LVM_GETITEMSPACING, 0, 0), whole());
+    let first = unsafe { MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut v: Vec<_> = crate::shell::snip::monitors().iter().map(|r| unsafe {
+        let h = MonitorFromRect(r, MONITOR_DEFAULTTOPRIMARY);
+        let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+        GetMonitorInfoW(h, &mut m);
+        (h != first, [m.rcWork.left - o.0, m.rcWork.top - o.1, m.rcWork.right - o.0, m.rcWork.bottom - o.1])
+    }).collect();
+    v.sort_by_key(|x| x.0);
+    (((n & 0xFFFF).max(1) as i32, (n >> 16 & 0xFFFF).max(1) as i32), v.into_iter().map(|x| x.1).collect())
+}
+/// клетки, которые целиком на экране: первая и сколько их
+fn cells(cell: Spot, a: [i32; 4]) -> (Spot, Spot) {
+    let from = (-(-a[0]).div_euclid(cell.0), -(-a[1]).div_euclid(cell.1));
+    (from, ((a[2].div_euclid(cell.0) - from.0).max(1), (a[3].div_euclid(cell.1) - from.1).max(1)))
 }
 fn names(n: usize) -> Vec<String> {
     let Some(v) = VIEW.with(|v| v.borrow().clone()).and_then(|v| v.cast::<IFolderView>().ok()) else { return Vec::new() };
@@ -390,26 +402,28 @@ fn names(n: usize) -> Vec<String> {
     }).collect()
 }
 
-/// где стоять значкам: у знакомых прежнее место, остальные там, где есть, а если занято — в ближайшей свободной клетке
-fn arrange(saved: &std::collections::HashMap<String, Spot>, now: &[(String, Spot)], cell: Spot, area: [i32; 4]) -> Vec<Spot> {
+/// Где стоять значкам: у знакомых прежнее место, остальные там, где есть, а если занято или это не первый экран — в свободной клетке первого
+fn arrange(saved: &std::collections::HashMap<String, Spot>, now: &[(String, Spot)], cell: Spot, areas: &[[i32; 4]]) -> Vec<Spot> {
     let at = |p: Spot| (p.0.div_euclid(cell.0), p.1.div_euclid(cell.1));
-    let inside = |p: &Spot| p.0 >= area[0] && p.1 >= area[1] && p.0 < area[2] && p.1 < area[3];
-    let known: Vec<Option<Spot>> = now.iter().map(|(n, _)| saved.get(n).copied().filter(inside)).collect();
+    let inside = |p: Spot, a: &[i32; 4]| p.0 >= a[0] && p.1 >= a[1] && p.0 < a[2] && p.1 < a[3];
+    let known: Vec<Option<Spot>> = now.iter().map(|(n, _)| saved.get(n).copied().filter(|p| areas.iter().any(|a| inside(*p, a)))).collect();
     let mut taken: std::collections::HashSet<Spot> = known.iter().flatten().map(|p| at(*p)).collect();
+    let Some(first) = areas.first() else { return now.iter().map(|x| x.1).collect() };
+    let (from, n) = cells(cell, *first);
     now.iter().zip(known).map(|((_, p), k)| k.unwrap_or_else(|| {
-        if taken.insert(at(*p)) { return *p; }
-        let (rows, cols) = (((area[3] - area[1]) / cell.1).max(1), ((area[2] - area[0]) / cell.0).max(1));
-        let free = (0..rows * cols).map(|i| (area[0] + i / rows * cell.0, area[1] + i % rows * cell.1)).find(|p| !taken.contains(&at(*p)));
-        free.inspect(|f| { taken.insert(at(*f)); }).unwrap_or(*p)
+        if inside(*p, first) && taken.insert(at(*p)) { return *p; }
+        let free = (0..n.0 * n.1).map(|i| (from.0 + i / n.1, from.1 + i % n.1)).find(|c| !taken.contains(c));
+        free.map(|c| { taken.insert(c); (c.0 * cell.0, c.1 * cell.1) }).unwrap_or(*p)
     })).collect()
 }
 
+/// места хранятся от угла главного экрана: он не сдвигается, когда другой экран отключают
 fn read_spots() -> std::collections::HashMap<String, Spot> {
     reg_str(HKCU, &format!(r"{MIMI_KEY}\Desk"), "Spots").unwrap_or_default().lines()
-        .filter_map(|l| { let mut p = l.splitn(3, '|'); Some(((p.next()?.parse().ok()?, p.next()?.parse().ok()?), p.next()?.to_string())) }).map(|(a, b)| (b, a)).collect()
+        .filter_map(|l| { let mut p = l.splitn(3, '|'); Some(((p.next()?.parse().ok()?, p.next()?.parse().ok()?), p.next()?.to_string())) }).map(|(p, n): (Spot, _)| (n, (p.0 - whole().0, p.1 - whole().1))).collect()
 }
 
-/// Следить за местами. Поменялось число значков — вернуть знакомые на места; поменялись только места — запомнить
+/// Следить за местами. Поменялось число значков — вернуть знакомые на места; поменялись только места или имена — запомнить
 fn tick() {
     let now = spots();
     let (same, still, moved) = SEEN.with(|s| {
@@ -420,17 +434,17 @@ fn tick() {
         s.0 = now.clone();
         (same, s.1, moved)
     });
-    // список после запуска и обновления заполняется не сразу
-    if now.is_empty() || !same || still > 1 && !moved { return; }
+    // список после запуска и обновления заполняется не сразу. Имена читаются реже: переименование мест не меняет
+    if now.is_empty() || !same || still > 1 && !moved && still % 10 != 0 { return; }
     let who = names(now.len());
     let auto = VIEW.with(|v| v.borrow().clone()).and_then(|v| v.cast::<IFolderView2>().ok()).and_then(|v| unsafe { v.GetCurrentFolderFlags().ok() }).is_some_and(|f| f & FWF_AUTOARRANGE.0 as u32 != 0);
     if still == 1 && !auto {
-        let (cell, area) = grid();
+        let (cell, areas) = grid((0, 0));
         let was: Vec<(String, Spot)> = who.iter().cloned().zip(now.iter().copied()).collect();
-        for (i, p) in arrange(&read_spots(), &was, cell, area).into_iter().enumerate() { if p != now[i] { put(i, p); } }
+        for (i, p) in arrange(&read_spots(), &was, cell, &areas).into_iter().enumerate() { if p != now[i] { put(i, p); } }
         SEEN.with(|s| s.borrow_mut().0 = spots());
     }
-    let t: Vec<String> = who.iter().zip(spots()).map(|(n, p)| format!("{}|{}|{n}", p.0, p.1)).collect();
+    let t: Vec<String> = who.iter().zip(spots()).map(|(n, p)| format!("{}|{}|{n}", p.0 + whole().0, p.1 + whole().1)).collect();
     reg_set_str(HKCU, &format!(r"{MIMI_KEY}\Desk"), "Spots", &t.join("\n"));
 }
 
@@ -466,7 +480,7 @@ impl IDropTarget_Impl for Drop_Impl {
                 // «ничего не сделано»: иначе Windows удалила бы «перенесённые» файлы
                 *e = DROPEFFECT_NONE;
             }
-            shift(p.x - from.0, p.y - from.1);
+            shift((p.x, p.y), p.x - from.0, p.y - from.1);
             return Ok(());
         }
         unsafe { self.inner.Drop(d, k, *p, e) }
@@ -483,15 +497,16 @@ fn over(x: i32, y: i32) -> bool {
 }
 
 /// переставить выбранные значки; занятая клетка не перекрывается
-fn shift(dx: i32, dy: i32) {
+fn shift(to: Spot, dx: i32, dy: i32) {
     let now = spots();
     let on: Vec<bool> = (0..now.len()).map(|i| ask_list(LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) != 0).collect();
-    let (cell, area) = grid();
-    let id = |i: usize| i.to_string();
-    let stay = (0..now.len()).filter(|i| !on[*i]).map(|i| (id(i), now[i])).collect();
+    let (cell, areas) = grid(to);
+    let Some((from, n)) = areas.first().map(|a| cells(cell, *a)) else { return };
+    let stay = (0..now.len()).filter(|i| !on[*i]).map(|i| (i.to_string(), now[i])).collect();
     // половина клетки: значок встаёт туда, где видна его большая часть
-    let want: Vec<(String, Spot)> = (0..now.len()).map(|i| (id(i), if on[i] { ((now[i].0 + dx + cell.0 / 2).clamp(area[0], area[2] - 1), (now[i].1 + dy + cell.1 / 2).clamp(area[1], area[3] - 1)) } else { now[i] })).collect();
-    for (i, p) in arrange(&stay, &want, cell, area).into_iter().enumerate() { if on[i] { put(i, (p.0.div_euclid(cell.0) * cell.0, p.1.div_euclid(cell.1) * cell.1)); } }
+    let snap = |p: i32, cell: i32, from: i32, n: i32| (p + cell / 2).div_euclid(cell).clamp(from, from + n - 1) * cell;
+    let want: Vec<(String, Spot)> = (0..now.len()).map(|i| (i.to_string(), (snap(now[i].0 + dx, cell.0, from.0, n.0), snap(now[i].1 + dy, cell.1, from.1, n.1)))).collect();
+    for (i, p) in arrange(&stay, &want, cell, &areas).into_iter().enumerate() { if on[i] { put(i, p); } }
 }
 
 // ------------------------------------------------------------------ значки программ
@@ -643,15 +658,19 @@ mod tests {
 
     #[test]
     fn icons_keep_their_places() {
-        let (cell, area) = ((75, 98), [0, 0, 300, 300]);
+        let (cell, area) = ((75, 98), [[0, 0, 300, 300]]);
         let item = |n: &str, p| (n.to_string(), p);
         let saved = [("a".to_string(), (150, 98)), ("far".to_string(), (4000, 0))].into();
         // знакомый — на место; невидимое место не годится; новый не встаёт поверх знакомого
-        let v = arrange(&saved, &[item("a", (0, 0)), item("far", (0, 98)), item("new", (152, 100))], cell, area);
+        let v = arrange(&saved, &[item("a", (0, 0)), item("far", (0, 98)), item("new", (152, 100))], cell, &area);
         assert_eq!(v, [(150, 98), (0, 98), (0, 0)]);
         // места кончились: остаётся где был
         let full: Vec<_> = (0..13).map(|i| item(&i.to_string(), (0, 0))).collect();
-        assert_eq!(arrange(&Default::default(), &full, cell, area)[12], (0, 0));
+        assert_eq!(arrange(&Default::default(), &full, cell, &area)[12], (0, 0));
+        // второй экран слева и ниже: знакомый остаётся на нём, новый оттуда переезжает на главный, в целую клетку
+        let two = [[1000, 0, 1400, 300], [0, 100, 1000, 300]];
+        let saved = [("a".to_string(), (80, 120))].into();
+        assert_eq!(arrange(&saved, &[item("a", (0, 0)), item("new", (0, 0))], cell, &two), [(80, 120), (1050, 0)]);
     }
 
     #[test]
