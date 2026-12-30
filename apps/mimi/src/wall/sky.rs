@@ -183,7 +183,7 @@ impl Sky {
                 let copy = crate::util::env("APPDATA") + r"\Microsoft\Windows\Themes\TranscodedWallpaper";
                 for r in screens {
                     let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-                    match self.picture(path, w, h).or_else(|_| self.picture(&copy, w, h)) {
+                    match picture(path, w, h).or_else(|_| picture(&copy, w, h)).and_then(|p| self.ctx.CreateBitmapFromWicBitmap(&p, None)) {
                         Ok(b) => self.ctx.DrawBitmap(&b, Some(&D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None),
                         Err(e) => crate::util::log(&format!("wall picture: {e}")),
                     }
@@ -198,36 +198,6 @@ impl Sky {
             self.base = Some(base);
         }
         Ok(())
-    }
-
-    /// картинка ровно w×h: лишнее обрезано, как в расположении «Заполнение».
-    /// shortcut: другие расположения из Параметров Windows не повторяются, Mimi ставит обои только так
-    unsafe fn picture(&self, path: &str, w: u32, h: u32) -> Result<ID2D1Bitmap1> {
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let frame = f.CreateDecoderFromFilename(PCWSTR(wide(path).as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
-        let mut pic: IWICBitmapSource = frame.cast()?;
-        // фото с телефона лежит на боку, а как его повернуть, записано рядом
-        let mut turn = Default::default();
-        if let Ok(q) = frame.GetMetadataQueryReader() { let _ = q.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut turn); }
-        let turn = match u32::try_from(&turn).unwrap_or(1) { 3 => WICBitmapTransformRotate180, 6 => WICBitmapTransformRotate90, 8 => WICBitmapTransformRotate270, _ => WICBitmapTransformRotate0 };
-        if turn != WICBitmapTransformRotate0 {
-            // поворот читает картинку не по порядку: без копии в памяти он раскодировал бы файл снова и снова
-            let whole = f.CreateBitmapFromSource(&pic, WICBitmapCacheOnLoad)?;
-            let r = f.CreateBitmapFlipRotator()?;
-            r.Initialize(&whole, turn)?;
-            pic = r.cast()?;
-        }
-        let (mut pw, mut ph) = (0, 0);
-        pic.GetSize(&mut pw, &mut ph)?;
-        let c = cover(pw as f32, ph as f32, w as f32, h as f32);
-        let (x, y) = ((c[0] * pw as f32) as i32, (c[1] * ph as f32) as i32);
-        let conv = f.CreateFormatConverter()?;
-        conv.Initialize(&pic, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let clip = f.CreateBitmapClipper()?;
-        clip.Initialize(&conv, &WICRect { X: x, Y: y, Width: (pw as i32 - x * 2).max(1), Height: (ph as i32 - y * 2).max(1) })?;
-        let fit = f.CreateBitmapScaler()?;
-        fit.Initialize(&clip, w, h, WICBitmapInterpolationModeFant)?;
-        self.ctx.CreateBitmapFromWicBitmap(&fit, None)
     }
 
     /// нарисовать кадр для момента t
@@ -247,4 +217,34 @@ impl Sky {
             self.ctx.EndDraw(None, None)
         }
     }
+}
+
+/// картинка ровно w×h: лишнее обрезано, как в расположении «Заполнение».
+/// shortcut: другие расположения из Параметров Windows не повторяются, Mimi ставит обои только так
+pub unsafe fn picture(path: &str, w: u32, h: u32) -> Result<IWICBitmapScaler> {
+    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let frame = f.CreateDecoderFromFilename(PCWSTR(wide(path).as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+    let mut pic: IWICBitmapSource = frame.cast()?;
+    // фото с телефона лежит на боку, а как его повернуть, записано рядом
+    let mut turn = Default::default();
+    if let Ok(q) = frame.GetMetadataQueryReader() { let _ = q.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut turn); }
+    let turn = match u32::try_from(&turn).unwrap_or(1) { 3 => WICBitmapTransformRotate180, 6 => WICBitmapTransformRotate90, 8 => WICBitmapTransformRotate270, _ => WICBitmapTransformRotate0 };
+    if turn != WICBitmapTransformRotate0 {
+        // поворот читает картинку не по порядку: без копии в памяти он раскодировал бы файл снова и снова
+        let whole = f.CreateBitmapFromSource(&pic, WICBitmapCacheOnLoad)?;
+        let r = f.CreateBitmapFlipRotator()?;
+        r.Initialize(&whole, turn)?;
+        pic = r.cast()?;
+    }
+    let (mut pw, mut ph) = (0, 0);
+    pic.GetSize(&mut pw, &mut ph)?;
+    let c = cover(pw as f32, ph as f32, w as f32, h as f32);
+    let (x, y) = ((c[0] * pw as f32) as i32, (c[1] * ph as f32) as i32);
+    let conv = f.CreateFormatConverter()?;
+    conv.Initialize(&pic, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let clip = f.CreateBitmapClipper()?;
+    clip.Initialize(&conv, &WICRect { X: x, Y: y, Width: (pw as i32 - x * 2).max(1), Height: (ph as i32 - y * 2).max(1) })?;
+    let fit = f.CreateBitmapScaler()?;
+    fit.Initialize(&clip, w, h, WICBitmapInterpolationModeFant)?;
+    Ok(fit)
 }

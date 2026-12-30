@@ -9,17 +9,20 @@ use crate::util::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::core::{implement, Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::{BOOL, E_NOINTERFACE, E_NOTIMPL, HWND as WHWND, LPARAM as WLP, LRESULT as WLR, RECT as WRECT, WPARAM as WWP};
-use windows::Win32::System::Com::{IServiceProvider, IServiceProvider_Impl, IStream, STREAM_SEEK_SET};
-use windows::Win32::System::Ole::{IOleWindow_Impl, OleInitialize, OLEMENUGROUPWIDTHS};
+use windows::Win32::Foundation::{BOOL, E_NOINTERFACE, E_NOTIMPL, S_FALSE, HWND as WHWND, LPARAM as WLP, LRESULT as WLR, POINTL, RECT as WRECT, WPARAM as WWP};
+use windows::Win32::System::Com::{IDataObject, IServiceProvider, IServiceProvider_Impl, IStream, STREAM_SEEK_SET};
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, DROPEFFECT, DROPEFFECT_NONE, IOleWindow_Impl, OleInitialize, RegisterDragDrop, RevokeDragDrop, OLEMENUGROUPWIDTHS};
 use windows::Win32::UI::Controls::TBBUTTON as WTB;
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{HMENU as WHMENU, MSG as WMSG};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,7 +33,7 @@ const LINK: &str = "DeskView";
 /// shortcut: ждём время, а не конец автозагрузки; понадобится точнее — запускать её самим по sys/startup.rs
 const SETTLE: f64 = 60.0;
 
-#[link(name = "user32")] extern "system" { fn SetShellWindow(h: HWND) -> i32; fn PaintDesktop(dc: windows_sys::Win32::Graphics::Gdi::HDC) -> i32; }
+#[link(name = "user32")] extern "system" { fn SetShellWindow(h: HWND) -> i32; }
 
 fn window() -> HWND { unsafe { FindWindowW(wide("Progman").as_ptr(), wide(TITLE).as_ptr()) } }
 
@@ -68,7 +71,9 @@ fn keep() {
             let Some(p) = start() else { return give_up() };
             // свой же док узнаёт об этом от нас: у оболочки права выше, и сообщение рабочего стола до неё может не дойти
             unsafe { PostMessageW(FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null()), RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), 0, 0); }
-            unsafe { WaitForSingleObject(p, INFINITE); CloseHandle(p); }
+            // настройку могут выключить, пока он работает
+            while flag("OwnDesk", false) && unsafe { WaitForSingleObject(p, 1000) } != WAIT_OBJECT_0 {}
+            unsafe { CloseHandle(p); }
             // работал долго — сбой случайный, счёт заново
             falls = if at.elapsed() > Duration::from_secs(120) { 1 } else { falls + 1 };
             if !flag("OwnDesk", false) { break; }
@@ -136,7 +141,7 @@ pub fn view() -> Option<IShellView> {
 // ------------------------------------------------------------------ сам рабочий стол
 
 /// хозяин окна значков: Windows спрашивает у него, где оно живёт и как открывать папки
-#[implement(IShellBrowser, IServiceProvider)]
+#[implement(IShellBrowser, IServiceProvider, ICommDlgBrowser)]
 struct Browser { main: isize }
 
 impl IOleWindow_Impl for Browser_Impl {
@@ -151,10 +156,7 @@ impl IShellBrowser_Impl for Browser_Impl {
     fn EnableModelessSB(&self, _: BOOL) -> windows::core::Result<()> { Ok(()) }
     fn TranslateAcceleratorSB(&self, _: *const WMSG, _: u16) -> windows::core::Result<()> { Err(E_NOTIMPL.into()) }
     fn BrowseObject(&self, pidl: *const ITEMIDLIST, _: u32) -> windows::core::Result<()> {
-        // на рабочем столе путь от корня и относительный совпадают
-        let p = unsafe { SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING)? };
-        let path = unsafe { p.to_string() }.unwrap_or_default();
-        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)); }
+        let path = name_of(pidl)?;
         if std::path::Path::new(&path).is_dir() { spawn_mimi(&["--files", &path]); } else { shell_open(&path, None, None, None); }
         Ok(())
     }
@@ -168,6 +170,31 @@ impl IShellBrowser_Impl for Browser_Impl {
     fn QueryActiveShellView(&self) -> windows::core::Result<IShellView> { VIEW.with(|v| v.borrow().clone()).ok_or_else(|| E_NOINTERFACE.into()) }
     fn OnViewWindowActive(&self, _: Option<&IShellView>) -> windows::core::Result<()> { Ok(()) }
     fn SetToolbarItems(&self, _: *const WTB, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+}
+impl ICommDlgBrowser_Impl for Browser_Impl {
+    fn OnDefaultCommand(&self, _: Option<&IShellView>) -> windows::core::Result<()> { Err(S_FALSE.into()) }
+    fn OnStateChange(&self, _: Option<&IShellView>, _: u32) -> windows::core::Result<()> { Ok(()) }
+    /// какие значки показывать: «Библиотеки», «Панель управления» и прочее Проводник прячет, а окно значков само — нет
+    fn IncludeObject(&self, _: Option<&IShellView>, pidl: *const ITEMIDLIST) -> windows::core::Result<()> {
+        let hidden = |id: &str| reg_dword(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel", id);
+        if name_of(pidl).is_ok_and(|n| !shown(&n, hidden)) { Err(S_FALSE.into()) } else { Ok(()) }
+    }
+}
+/// полное имя; на рабочем столе путь от корня и относительный совпадают
+fn name_of(pidl: *const ITEMIDLIST) -> windows::core::Result<String> {
+    unsafe {
+        let p = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING)?;
+        let s = p.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        Ok(s)
+    }
+}
+/// файлы видны всегда, системные значки — как в «Параметрах значков рабочего стола»: без отметки видна только Корзина
+fn shown(name: &str, hidden: impl Fn(&str) -> Option<u32>) -> bool {
+    // у личной папки имя — обычный путь
+    let me = crate::util::env("USERPROFILE");
+    let id = if !me.is_empty() && name.eq_ignore_ascii_case(&me) { "{59031a47-3f72-44a7-89c5-5595fe6b30ee}" } else if let Some(id) = name.strip_prefix("::") { id } else { return true };
+    match hidden(id) { Some(v) => v == 0, None => id.eq_ignore_ascii_case("{645FF040-5081-101B-9F08-00AA002F954E}") }
 }
 impl IServiceProvider_Impl for Browser_Impl {
     fn QueryService(&self, service: *const GUID, riid: *const GUID, out: *mut *mut core::ffi::c_void) -> windows::core::Result<()> {
@@ -184,6 +211,8 @@ thread_local! {
     static BROWSER: std::cell::RefCell<Option<IShellBrowser>> = const { std::cell::RefCell::new(None) };
     static ICONS: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static TRAY: std::cell::RefCell<Tray> = const { std::cell::RefCell::new(Tray { rows: Vec::new() }) };
+    /// обои по мониторам: место в окне и готовая картинка
+    static WALL: std::cell::RefCell<Vec<(RECT, HDC, HBITMAP)>> = const { std::cell::RefCell::new(Vec::new()) };
     static BAR: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
@@ -221,6 +250,8 @@ unsafe fn desktop() -> windows::core::Result<()> {
     let main = make("Progman", TITLE, WS_EX_TOOLWINDOW, WS_POPUP | WS_CLIPCHILDREN, whole(), std::ptr::null_mut());
     if main.is_null() { return Err(windows::core::Error::from_win32()); }
 
+    load_wall();
+
     let browser: IShellBrowser = Browser { main: main as isize }.into();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser.clone()));
     let view: IShellView = SHGetDesktopFolder()?.CreateViewObject(WHWND(main as _))?;
@@ -230,6 +261,11 @@ unsafe fn desktop() -> windows::core::Result<()> {
     let icons = view.CreateViewWindow(None::<&IShellView>, &set, &browser, &WRECT { left: 0, top: 0, right: w, bottom: h })?;
     ICONS.with(|i| i.set(icons.0 as _));
     view.UIActivate(SVUIA_ACTIVATE_NOFOCUS.0 as u32)?;
+    // перетаскивание принимает окно рабочего стола: само окно значков у Windows на это не подписано
+    let drop: IDropTarget = Drop { inner: view.cast()? }.into();
+    RegisterDragDrop(WHWND(main as _), &drop)?;
+    SetWindowSubclass(icons.0 as _, Some(view_proc), 1, 0);
+    SetTimer(main, 1, 700, None);
     // подписи без подложки, видны на любых обоях
     let list = FindWindowExW(icons.0 as _, std::ptr::null_mut(), wide("SysListView32").as_ptr(), std::ptr::null());
     for m in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] { SendMessageW(list, m, 0, 0xFFFF_FFFFu32 as isize); }
@@ -274,24 +310,188 @@ unsafe fn publish(v: &IShellView) -> windows::core::Result<()> {
 
 fn save() { if let Some(v) = VIEW.with(|v| v.borrow().clone()) { let _ = unsafe { v.SaveViewState() }; } }
 
+/// Подготовить обои. Windows сама их без Проводника не рисует
+unsafe fn load_wall() {
+    for (_, dc, b) in WALL.with(|w| w.take()) { DeleteDC(dc); DeleteObject(b); }
+    let (path, o) = (crate::settings::current_wallpaper(), whole());
+    if path.is_empty() { return; }
+    for m in crate::shell::snip::monitors() {
+        let (w, h) = (m.right - m.left, m.bottom - m.top);
+        let pic = match crate::wall::sky::picture(&path, w as u32, h as u32) { Ok(p) => p, Err(e) => { log(&format!("own desk wallpaper: {e}")); return; } };
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        let (dc, mut bits) = (CreateCompatibleDC(std::ptr::null_mut()), std::ptr::null_mut());
+        let b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bits.is_null() { DeleteDC(dc); return; }
+        SelectObject(dc, b);
+        let _ = pic.CopyPixels(std::ptr::null(), w as u32 * 4, std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize));
+        WALL.with(|v| v.borrow_mut().push((RECT { left: m.left - o.0, top: m.top - o.1, right: m.right - o.0, bottom: m.bottom - o.1 }, dc, b)));
+    }
+}
+
 unsafe extern "system" fn desk_proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
-        WM_ERASEBKGND => { PaintDesktop(wp as _); return 1; }
-        WM_DISPLAYCHANGE => { let r = whole(); SetWindowPos(h, std::ptr::null_mut(), r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE); }
+        WM_ERASEBKGND => {
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut r);
+            FillRect(wp as _, &r, (COLOR_BACKGROUND + 1) as usize as HBRUSH);
+            WALL.with(|v| for (r, dc, _) in v.borrow().iter() { BitBlt(wp as _, r.left, r.top, r.right - r.left, r.bottom - r.top, *dc, 0, 0, SRCCOPY); });
+            return 1;
+        }
+        WM_DISPLAYCHANGE => { load_wall(); let r = whole(); SetWindowPos(h, std::ptr::null_mut(), r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE); }
         WM_SIZE => { SetWindowPos(ICONS.with(|i| i.get()), std::ptr::null_mut(), 0, 0, (lp & 0xFFFF) as i32, (lp >> 16 & 0xFFFF) as i32, SWP_NOZORDER | SWP_NOACTIVATE); }
         WM_SETTINGCHANGE => {
-            if wp == SPI_SETDESKWALLPAPER as usize { windows_sys::Win32::Graphics::Gdi::RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), 0x0001 | 0x0004 | 0x0080); }
+            if wp == SPI_SETDESKWALLPAPER as usize { load_wall(); RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
             let i = ICONS.with(|i| i.get());
             if !i.is_null() { SendMessageW(i, msg, wp, lp); }
         }
+        WM_TIMER => { tick(); return 0; }
         WM_SETFOCUS => { SetFocus(ICONS.with(|i| i.get())); return 0; }
         WM_WINDOWPOSCHANGING => { let p = &mut *(lp as *mut WINDOWPOS); if p.flags & SWP_NOZORDER == 0 { p.hwndInsertAfter = HWND_BOTTOM; } }
         WM_ENDSESSION if wp != 0 => save(),
-        WM_CLOSE => { save(); DestroyWindow(h); return 0; }
+        WM_CLOSE => { save(); let _ = RevokeDragDrop(WHWND(h as _)); DestroyWindow(h); return 0; }
         WM_DESTROY => { reg_delete_value(HKCU, MIMI_KEY, LINK); PostQuitMessage(0); return 0; }
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
+}
+
+// ------------------------------------------------------------------ места значков
+// Свои места значков Windows разрешает только Проводнику: перенос, запоминание и возврат — наши.
+
+type Spot = (i32, i32);
+
+thread_local! {
+    /// откуда тянут значок этого стола: Windows ведёт перетаскивание прямо внутри LVN_BEGINDRAG
+    static DRAG: std::cell::Cell<Option<Spot>> = const { std::cell::Cell::new(None) };
+    /// что было на столе в прошлый раз и сколько раз подряд число значков не менялось
+    static SEEN: std::cell::RefCell<(Vec<Spot>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+fn list() -> HWND { unsafe { FindWindowExW(ICONS.with(|i| i.get()), std::ptr::null_mut(), wide("SysListView32").as_ptr(), std::ptr::null()) } }
+fn ask_list(m: u32, w: usize, l: isize) -> isize { unsafe { SendMessageW(list(), m, w, l) } }
+fn spots() -> Vec<Spot> {
+    (0..ask_list(LVM_GETITEMCOUNT, 0, 0).max(0) as usize).map(|i| { let mut p = POINT { x: 0, y: 0 }; ask_list(LVM_GETITEMPOSITION, i, &mut p as *mut POINT as isize); (p.x, p.y) }).collect()
+}
+fn put(i: usize, p: Spot) { let p = POINT { x: p.0, y: p.1 }; ask_list(LVM_SETITEMPOSITION32, i, &p as *const POINT as isize); }
+/// клетка сетки и рабочая область в точках окна значков
+fn grid() -> (Spot, [i32; 4]) {
+    let n = ask_list(LVM_GETITEMSPACING, 0, 0);
+    let (a, o) = (work_area().0, whole());
+    (((n & 0xFFFF).max(1) as i32, (n >> 16 & 0xFFFF).max(1) as i32), [a.0 - o.0, a.1 - o.1, a.2 - o.0, a.3 - o.1])
+}
+fn names(n: usize) -> Vec<String> {
+    let Some(v) = VIEW.with(|v| v.borrow().clone()).and_then(|v| v.cast::<IFolderView>().ok()) else { return Vec::new() };
+    (0..n as i32).map(|i| unsafe {
+        let Ok(p) = v.Item(i) else { return String::new() };
+        let s = name_of(p).unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p as _));
+        s
+    }).collect()
+}
+
+/// где стоять значкам: у знакомых прежнее место, остальные там, где есть, а если занято — в ближайшей свободной клетке
+fn arrange(saved: &std::collections::HashMap<String, Spot>, now: &[(String, Spot)], cell: Spot, area: [i32; 4]) -> Vec<Spot> {
+    let at = |p: Spot| (p.0.div_euclid(cell.0), p.1.div_euclid(cell.1));
+    let inside = |p: &Spot| p.0 >= area[0] && p.1 >= area[1] && p.0 < area[2] && p.1 < area[3];
+    let known: Vec<Option<Spot>> = now.iter().map(|(n, _)| saved.get(n).copied().filter(inside)).collect();
+    let mut taken: std::collections::HashSet<Spot> = known.iter().flatten().map(|p| at(*p)).collect();
+    now.iter().zip(known).map(|((_, p), k)| k.unwrap_or_else(|| {
+        if taken.insert(at(*p)) { return *p; }
+        let (rows, cols) = (((area[3] - area[1]) / cell.1).max(1), ((area[2] - area[0]) / cell.0).max(1));
+        let free = (0..rows * cols).map(|i| (area[0] + i / rows * cell.0, area[1] + i % rows * cell.1)).find(|p| !taken.contains(&at(*p)));
+        free.inspect(|f| { taken.insert(at(*f)); }).unwrap_or(*p)
+    })).collect()
+}
+
+fn read_spots() -> std::collections::HashMap<String, Spot> {
+    reg_str(HKCU, &format!(r"{MIMI_KEY}\Desk"), "Spots").unwrap_or_default().lines()
+        .filter_map(|l| { let mut p = l.splitn(3, '|'); Some(((p.next()?.parse().ok()?, p.next()?.parse().ok()?), p.next()?.to_string())) }).map(|(a, b)| (b, a)).collect()
+}
+
+/// Следить за местами. Поменялось число значков — вернуть знакомые на места; поменялись только места — запомнить
+fn tick() {
+    let now = spots();
+    let (same, still, moved) = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let same = s.0.len() == now.len();
+        let moved = s.0 != now;
+        s.1 = if same { s.1 + 1 } else { 0 };
+        s.0 = now.clone();
+        (same, s.1, moved)
+    });
+    // список после запуска и обновления заполняется не сразу
+    if now.is_empty() || !same || still > 1 && !moved { return; }
+    let who = names(now.len());
+    let auto = VIEW.with(|v| v.borrow().clone()).and_then(|v| v.cast::<IFolderView2>().ok()).and_then(|v| unsafe { v.GetCurrentFolderFlags().ok() }).is_some_and(|f| f & FWF_AUTOARRANGE.0 as u32 != 0);
+    if still == 1 && !auto {
+        let (cell, area) = grid();
+        let was: Vec<(String, Spot)> = who.iter().cloned().zip(now.iter().copied()).collect();
+        for (i, p) in arrange(&read_spots(), &was, cell, area).into_iter().enumerate() { if p != now[i] { put(i, p); } }
+        SEEN.with(|s| s.borrow_mut().0 = spots());
+    }
+    let t: Vec<String> = who.iter().zip(spots()).map(|(n, p)| format!("{}|{}|{n}", p.0, p.1)).collect();
+    reg_set_str(HKCU, &format!(r"{MIMI_KEY}\Desk"), "Spots", &t.join("\n"));
+}
+
+unsafe extern "system" fn view_proc(h: HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) -> isize {
+    if msg != WM_NOTIFY || !matches!((*(lp as *const NMHDR)).code, LVN_BEGINDRAG | LVN_BEGINRDRAG) { return DefSubclassProc(h, msg, wp, lp); }
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    // щелчок был в точке ptAction, мышь успела уйти дальше
+    let n = &*(lp as *const NMLISTVIEW);
+    let mut from = n.ptAction;
+    ClientToScreen(n.hdr.hwndFrom, &mut from);
+    if from.x == 0 && from.y == 0 { from = p; }
+    DRAG.with(|d| d.set(Some((from.x, from.y))));
+    let r = DefSubclassProc(h, msg, wp, lp);
+    DRAG.with(|d| d.set(None));
+    r
+}
+
+/// Приёмник перетаскивания: свои значки переставляет, остальное отдаёт Windows
+#[implement(IDropTarget)]
+struct Drop { inner: IDropTarget }
+impl IDropTarget_Impl for Drop_Impl {
+    fn DragEnter(&self, d: Option<&IDataObject>, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> { unsafe { self.inner.DragEnter(d, k, *p, e) } }
+    fn DragOver(&self, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> { unsafe { self.inner.DragOver(k, *p, e) } }
+    fn DragLeave(&self) -> windows::core::Result<()> { unsafe { self.inner.DragLeave() } }
+    fn Drop(&self, d: Option<&IDataObject>, k: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let from = DRAG.with(|d| d.get());
+        // Ctrl, Shift, Alt и правая кнопка — копия, перенос, ярлык и меню: их делает Windows
+        let plain = k.0 & (0x0002 | 0x0004 | 0x0008 | 0x0020) == 0;
+        if let (Some(from), true) = (from, plain && over(p.x, p.y)) {
+            unsafe {
+                self.inner.DragLeave()?;
+                // «ничего не сделано»: иначе Windows удалила бы «перенесённые» файлы
+                *e = DROPEFFECT_NONE;
+            }
+            shift(p.x - from.0, p.y - from.1);
+            return Ok(());
+        }
+        unsafe { self.inner.Drop(d, k, *p, e) }
+    }
+}
+
+/// под мышью пусто или сам перетаскиваемый значок
+fn over(x: i32, y: i32) -> bool {
+    let mut h: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+    h.pt = POINT { x, y };
+    unsafe { ScreenToClient(list(), &mut h.pt); }
+    let i = ask_list(LVM_HITTEST, 0, &mut h as *mut LVHITTESTINFO as isize);
+    i < 0 || ask_list(LVM_GETITEMSTATE, i as usize, LVIS_SELECTED as isize) != 0
+}
+
+/// переставить выбранные значки; занятая клетка не перекрывается
+fn shift(dx: i32, dy: i32) {
+    let now = spots();
+    let on: Vec<bool> = (0..now.len()).map(|i| ask_list(LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) != 0).collect();
+    let (cell, area) = grid();
+    let id = |i: usize| i.to_string();
+    let stay = (0..now.len()).filter(|i| !on[*i]).map(|i| (id(i), now[i])).collect();
+    // половина клетки: значок встаёт туда, где видна его большая часть
+    let want: Vec<(String, Spot)> = (0..now.len()).map(|i| (id(i), if on[i] { ((now[i].0 + dx + cell.0 / 2).clamp(area[0], area[2] - 1), (now[i].1 + dy + cell.1 / 2).clamp(area[1], area[3] - 1)) } else { now[i] })).collect();
+    for (i, p) in arrange(&stay, &want, cell, area).into_iter().enumerate() { if on[i] { put(i, (p.0.div_euclid(cell.0) * cell.0, p.1.div_euclid(cell.1) * cell.1)); } }
 }
 
 // ------------------------------------------------------------------ значки программ
@@ -429,6 +629,29 @@ mod tests {
         go(packet(0, 8, 7, 1, "b"));
         assert_eq!(go(packet(2, 7, 0, 0, "")).1, [(8, 101, "b".into())]);
         assert_eq!(*freed.borrow(), [105, 106]);
+    }
+
+    #[test]
+    fn system_icons() {
+        let bin = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+        let pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        assert!(shown(r"C:\Users\a\Desktop\b.lnk", |_| Some(1)) && shown(bin, |_| None) && !shown(pc, |_| None));
+        let me = crate::util::env("USERPROFILE");
+        assert!(!shown(&me, |_| None) && shown(&me, |_| Some(0)));
+        assert!(!shown(bin, |_| Some(1)) && shown(pc, |_| Some(0)));
+    }
+
+    #[test]
+    fn icons_keep_their_places() {
+        let (cell, area) = ((75, 98), [0, 0, 300, 300]);
+        let item = |n: &str, p| (n.to_string(), p);
+        let saved = [("a".to_string(), (150, 98)), ("far".to_string(), (4000, 0))].into();
+        // знакомый — на место; невидимое место не годится; новый не встаёт поверх знакомого
+        let v = arrange(&saved, &[item("a", (0, 0)), item("far", (0, 98)), item("new", (152, 100))], cell, area);
+        assert_eq!(v, [(150, 98), (0, 98), (0, 0)]);
+        // места кончились: остаётся где был
+        let full: Vec<_> = (0..13).map(|i| item(&i.to_string(), (0, 0))).collect();
+        assert_eq!(arrange(&Default::default(), &full, cell, area)[12], (0, 0));
     }
 
     #[test]
