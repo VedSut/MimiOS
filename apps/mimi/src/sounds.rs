@@ -37,14 +37,16 @@ fn scaled(mut d: Vec<u8>, vol: f32) -> Vec<u8> {
     d
 }
 
-pub fn play(name: &str) {
+pub fn play(name: &str) { play_wav(|| std::fs::read(dir().join(format!("{name}.wav"))).ok()); }
+
+/// звук из памяти: берётся, только если его сейчас можно слышать
+pub fn play_wav(wav: impl FnOnce() -> Option<Vec<u8>>) {
     if !flag("Voice", true) { return; }
     // пока открыта игра на весь экран — тишина
     if flag("GameQuiet", true) && crate::shell::try_with(|s| s.fullscreen).unwrap_or(false) { return; }
     let vol = volume();
     if vol == 0 { return; }
-    let p = dir().join(format!("{name}.wav"));
-    let Ok(data) = std::fs::read(&p) else { return };
+    let Some(data) = wav() else { return };
     // громкость по кривой: середина ползунка звучит как середина, а не как почти полная
     let k = (vol as f32 / 100.0).powf(1.7);
     use windows_sys::Win32::Media::Audio::PlaySoundW;

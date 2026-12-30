@@ -55,7 +55,7 @@ pub(super) fn all() -> Vec<Card> {
 
 fn lanos_card(d: &Path) -> Card {
     Card { id: "lanos".into(), wall: d.join("lanos.jpg").to_string_lossy().to_string(), own: false, dot: None,
-        pack: Pack { name: "Ланос 2011".into(), accent: Some(lanos::CHERRY), theme: Mode::Dark, voice: true, system: true, paws: false, wear: String::new() } }
+        pack: Pack { name: "Ланос 2011".into(), accent: Some(lanos::STEEL), theme: Mode::Light, voice: true, system: true, paws: false, wear: String::new() } }
 }
 
 /// открыть секретный набор и сразу надеть. Звать не из потока окна

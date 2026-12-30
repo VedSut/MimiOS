@@ -6,7 +6,7 @@ pub(crate) mod autoruns;
 mod focus;
 mod games;
 mod guard;
-mod lanos;
+pub(crate) mod lanos;
 mod live;
 mod pages2;
 mod power;

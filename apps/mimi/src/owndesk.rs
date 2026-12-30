@@ -451,8 +451,14 @@ fn tick() {
         for (i, p) in arrange(&read_spots(), &was, cell, &areas).into_iter().enumerate() { if p != now[i] { put(i, p); } }
         SEEN.with(|s| s.borrow_mut().0 = spots());
     }
-    let t: Vec<String> = who.iter().zip(spots()).map(|(n, p)| format!("{}|{}|{n}", p.0 + whole().0, p.1 + whole().1)).collect();
-    reg_set_str(HKCU, &format!(r"{MIMI_KEY}\Desk"), "Spots", &t.join("\n"));
+    let mut all = read_spots();
+    // значок мог ещё не появиться в списке: его место не забываем, пока цел сам файл
+    all.retain(|n, _| !who.contains(n) && (n.starts_with("::") || file_exists(n)));
+    all.extend(who.into_iter().zip(spots()));
+    let mut t: Vec<String> = all.iter().map(|(n, p)| format!("{}|{}|{n}", p.0 + whole().0, p.1 + whole().1)).collect();
+    t.sort();
+    let (key, t) = (format!(r"{MIMI_KEY}\Desk"), t.join("\n"));
+    if reg_str(HKCU, &key, "Spots").as_deref() != Some(&t) { reg_set_str(HKCU, &key, "Spots", &t); }
 }
 
 unsafe extern "system" fn view_proc(h: HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) -> isize {

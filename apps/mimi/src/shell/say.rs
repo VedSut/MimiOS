@@ -478,6 +478,7 @@ pub fn run(s: &Say) {
         }
         Say::Lanos => {
             answer("Кручу стартер…");
+            crate::sounds::play_wav(|| Some(crate::settings::lanos::motor()));
             std::thread::spawn(|| { com(); shell_cmd(&format!("say:{}", crate::settings::packs::lanos())); });
         }
     }
