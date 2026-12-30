@@ -117,9 +117,9 @@ impl Ticket {
 // ------------------------------------------------------------------ что подписывает телефон
 
 /// «Разрешить» в Guard: число вопроса, ответ и слова с экрана телефона
-pub fn allow_data(c: &mut impl Crypto, ask: &Key, v: &str, face: &str) -> Option<Vec<u8>> { Some([&b"mimi allow 1"[..], ask, &c.sha256(&[v.as_bytes(), b"\n", face.as_bytes()])?].concat()) }
+pub fn allow_data(c: &mut impl Crypto, ask: &[u8], v: &[u8], face: &[u8]) -> Option<Vec<u8>> { Some([&b"mimi allow 1"[..], ask, &c.sha256(&[v, b"\n", face])?].concat()) }
 /// команда компьютеру
-pub fn cmd_data(c: &mut impl Crypto, ask: &Key, text: &str) -> Option<Vec<u8>> { Some([&b"mimi cmd 1"[..], ask, &c.sha256(&[text.as_bytes()])?].concat()) }
+pub fn cmd_data(c: &mut impl Crypto, ask: &[u8], text: &[u8]) -> Option<Vec<u8>> { Some([&b"mimi cmd 1"[..], ask, &c.sha256(&[text])?].concat()) }
 
 /// подпись из хранилища Android приходит в DER, компьютер ждёт r | s по 32 байта
 pub fn raw_sign(der: &[u8]) -> Option<[u8; 64]> {

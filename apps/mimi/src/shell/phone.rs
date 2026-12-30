@@ -284,7 +284,7 @@ fn face(c: &Case) -> (String, String, String) {
     let now = match &c.why { g::Why::Start { now, .. } if c.nameless() => now.clone(), _ if c.nameless() => String::new(), _ => c.exe.clone() };
     (c.name(), format!("{}{}.", i.next().map(|a| a.to_uppercase().to_string()).unwrap_or_default(), i.as_str()), now.chars().take(400).collect())
 }
-fn signed_data(ask: &crypt::Key, v: &str, face: &str) -> Option<Vec<u8>> { mimi_link::allow_data(&mut crypt::Cng(None), ask, v, face) }
+fn signed_data(ask: &crypt::Key, v: &str, face: &str) -> Option<Vec<u8>> { mimi_link::allow_data(&mut crypt::Cng(None), ask, v.as_bytes(), face.as_bytes()) }
 
 impl Desk {
     fn new() -> Desk { Desk { watch: HashMap::new(), meter: stats::Meter::new(), disk: None, sampler: procs::Sampler::new(), sampled: None, apps: HashMap::new(), quests: HashMap::new(), icons: HashMap::new(), cmds: HashMap::new() } }
