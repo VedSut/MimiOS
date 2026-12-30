@@ -1,0 +1,20 @@
+[package]
+name = "mimi-phone"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "mimi_phone"
+crate-type = ["cdylib"]
+
+[dependencies]
+mimi-link = { path = "../../link" }
+jni = "0.22"
+
+# panic остаётся unwind: паника здесь становится исключением Java, а не падением приложения
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

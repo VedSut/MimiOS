@@ -1,6 +1,9 @@
 # Связь Mimi на телефоне и на компьютере
 
-Версия 1. Стороны: `apps/mimi/src/link` (Rust, Windows CNG) и `app/src/main/java/app/mimios/phone/net` (Kotlin).
+Версия 1. Стороны: `apps/mimi/src/link` (Rust, Windows CNG) и `app/src/main/java/app/mimios/phone/net` (Kotlin, криптография Java).
+Что и в каком порядке лежит в байтах, знает один крейт на обе стороны — `apps/link`; приложение зовёт его через `rust` (JNI, `net/Core.kt`).
+Своей криптографии в нём нет: хеши и метки он просит у той стороны, что его зовёт, поэтому ключ телефона не покидает Keystore.
+Сборка APK сама запускает cargo: нужны цели `aarch64-linux-android` и `x86_64-linux-android` (`rustup target add`) и NDK из `build.gradle.kts`.
 Общие примеры для проверки лежат в `vectors.txt`, их считает третья, независимая реализация: `node tools/vectors.mjs > vectors.txt`.
 
 ## Кто за что отвечает
@@ -87,7 +90,7 @@ ec и es живут одно соединение: украденный позж
 
 ## Вне дома
 
-Когда телефон не видит компьютер в своей сети, связь идёт через посредника: `apps/relay`, Worker и Durable Object в Cloudflare.
+Когда телефон не видит компьютер в своей сети, связь идёт через посредника: `apps/relay`, Worker и Durable Object в Cloudflare, на Rust.
 По умолчанию это выключено, включает человек в окне на компьютере. Телефон узнаёт об этом от компьютера и без разрешения к посреднику не обращается.
 
 ```

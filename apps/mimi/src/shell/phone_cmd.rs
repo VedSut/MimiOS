@@ -15,7 +15,7 @@ const PIECE: usize = 16_000;
 static NOW: Mutex<Option<(String, String, spawn::Kill)>> = Mutex::new(None);
 fn now<R>(f: impl FnOnce(&mut Option<(String, String, spawn::Kill)>) -> R) -> R { f(&mut NOW.lock().unwrap_or_else(|e| e.into_inner())) }
 
-fn signed_data(ask: &crypt::Key, text: &str) -> Option<Vec<u8>> { Some([&b"mimi cmd 1"[..], ask, &crypt::sha256(&[text.as_bytes()])?].concat()) }
+fn signed_data(ask: &crypt::Key, text: &str) -> Option<Vec<u8>> { mimi_link::cmd_data(&mut crypt::Cng(None), ask, text.as_bytes()) }
 
 /// та ли это команда, которую человек подтвердил на телефоне
 fn may(ask: Option<(crypt::Key, Instant)>, a: &J, key: Option<crypt::Point>) -> Result<(), &'static str> {

@@ -3,8 +3,6 @@ package app.mimios.phone
 import app.mimios.phone.net.*
 import java.io.File
 import java.math.BigInteger
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.AlgorithmParameters
@@ -63,11 +61,27 @@ class WireTest {
         assertNull(unpack(Pair.new().open.also { it[50] = (it[50] + 1).toByte() }))
     }
 
+    /** граница с Rust: массив не той длины — обрыв связи, а отказ хранилища ключей доходит таким, какой был */
+    @Test fun errorsCrossTheBorder() {
+        val k = SoftKey(ByteArray(32))
+        fun why(f: () -> Unit) = runCatching(f).exceptionOrNull()
+        assertTrue(why { Core.size(ByteArray(3)) } is java.io.IOException)
+        assertTrue(why { derive(k, ByteArray(HELLO), ByteArray(31), ByteArray(65), ByteArray(32)) } is java.io.IOException)
+        assertTrue(why { Stream(ByteArray(32)).seal(2, ByteArray(0), 256 * 1024 + 1) } is java.io.IOException)
+        val broken = java.security.InvalidKeyException("ключ пропал")
+        for (f in listOf<(Sealer) -> Any?>({ room(it) }, { ask(it, ByteArray(32)) }, { here(it, ByteArray(32), ascii("MIM!") + ByteArray(34)) }, { hello(it, ByteArray(119)) })) assertSame(broken, why { f { throw broken } })
+        // короткая метка вместо 32 байт
+        assertTrue(why { room { ByteArray(5) } } != null)
+        assertNull(rawSign(ByteArray(0)))
+        assertEquals(-1, Core.size(ByteArray(4)))
+    }
+
     @Test fun tickets() {
         val (id, s) = b64(ByteArray(16)) to b64(ByteArray(16) { 1 })
         assertEquals(47115, ticket("MIMI1/192.168.1.20:47115/$id/$s")!!.port)
         for (t in listOf("", "https://github.com", "MIMI1/8.8.8.8:47115/$id/$s", "MIMI1/192.168.1.300:47115/$id/$s", "MIMI1/192.168.1.2:0/$id/$s", "MIMI1/192.168.1.2:47115/$id/", "MIMI2/192.168.1.2:47115/$id/$s", "MIMI1/evil.com:47115/$id/$s")) assertNull(t, ticket(t))
-        assertTrue(near(InetAddress.getByName("100.80.0.1")) && !near(InetAddress.getByName("100.128.0.1")))
+        assertNotNull(ticket("MIMI1/100.80.0.1:1/$id/$s"))
+        assertNull(ticket("MIMI1/100.128.0.1:1/$id/$s"))
     }
 
     /** то же через посредника: MIMI_EXE и MIMI_RELAY */

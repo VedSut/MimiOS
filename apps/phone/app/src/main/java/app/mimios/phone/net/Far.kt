@@ -22,7 +22,7 @@ private const val ACK = 256 * 1024
 private const val FRAME = 512 * 1024
 
 /** имя комнаты у посредника: его знают только этот телефон и этот компьютер, а ключ по нему не найти */
-fun room(k: Sealer): String = b64(k.mac(ascii("mimi relay 1")))
+fun room(k: Sealer) = String(Core.room(k), Charsets.US_ASCII)
 
 /**
  * Соединение с компьютером вне дома, через посредника (apps/relay). Снаружи обычный Socket, поэтому рукопожатие и шифр из Wire.kt

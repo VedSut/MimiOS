@@ -54,7 +54,7 @@ object Vault {
     fun put(alias: String, key: ByteArray) = ks.setEntry(alias, KeyStore.SecretKeyEntry(SecretKeySpec(key, "HmacSHA256")), KeyProtection.Builder(KeyProperties.PURPOSE_SIGN).build())
     fun sealer(alias: String): Sealer? {
         val k = runCatching { ks.getKey(alias, null) as? SecretKey }.getOrNull() ?: return null
-        return Sealer { parts -> Mac.getInstance("HmacSHA256").run { init(k); parts.forEach { update(it) }; doFinal() } }
+        return Sealer { Mac.getInstance("HmacSHA256").run { init(k); doFinal(it) } }
     }
 
     /** Ключ для «Разрешить»: каждую подпись Android выдаёт только после отпечатка, лица или PIN. null — блокировки экрана нет */

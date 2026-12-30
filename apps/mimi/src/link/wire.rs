@@ -1,50 +1,21 @@
-//! Рукопожатие и сообщения. Описание и разбор угроз — apps/phone/PROTOCOL.md; то же самое на стороне телефона — net/Wire.kt.
+//! Соединение: рукопожатие и сообщения. Что и в каком порядке лежит в байтах — apps/link, общее с приложением;
+//! описание и разбор угроз — apps/phone/PROTOCOL.md.
 
-use super::crypt::{self, hmac, sha256, Key, Pair, Point, Stream};
+use super::crypt::{self, Cng, Key, Pair, Point, Stream};
 use super::json::J;
+pub use mimi_link::{Id, Mode, Session, ASK, HELLO, REPLY, VERSION};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-pub const VERSION: u8 = 1;
-pub const HELLO: usize = 4 + 1 + 1 + 16 + 32 + 65 + 32;
-pub const REPLY: usize = 1 + 32 + 65 + 32;
-/// открытого текста в одном сообщении не больше
-pub const MAX: usize = 256 * 1024;
 /// на всё рукопожатие: медленная подача по байту соединение не удержит
 const SHAKE: Duration = Duration::from_secs(5);
 
-pub type Id = [u8; 16];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode { Link, Pair }
-
-/// ключи одного соединения
-pub struct Session { pub c2s: Key, pub s2c: Key, pub fin_s: Key, pub fin_c: Key, /** шесть цифр: их сверяет человек при подключении */ pub code: String }
-
-pub fn hello_mac(k: &Key, head: &[u8]) -> Option<Key> { hmac(k, &[b"mimi hello 1", head]) }
-
-/// hello и x — то, что прислал телефон, и общий секрет ECDH
-pub fn derive(k: &Key, hello: &[u8], ns: &[u8; 32], es: &Point, x: &Key) -> Option<Session> {
-    let th = sha256(&[b"mimi th 1", hello, ns, es])?;
-    let prk = hmac(k, &[b"mimi prk 1", x, &th])?;
-    let f = |l: &[u8]| hmac(&prk, &[l, &th]);
-    let c = f(b"code")?;
-    let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) % 1_000_000;
-    Some(Session { c2s: f(b"c2s")?, s2c: f(b"s2c")?, fin_s: f(b"fin s")?, fin_c: f(b"fin c")?, code: format!("{:03} {:03}", n / 1000, n % 1000) })
-}
-
-/// ключ, с которым идёт подключение нового телефона: из секрета в QR-коде
-pub fn pair_key(secret: &[u8; 16]) -> Option<Key> { sha256(&[b"mimi pair 1", secret]) }
-
-/// поиск компьютера: телефон шлёт «MIM?» | номер 32 | метка, компьютер отвечает «MIM!» | порт | метка. Имён и номеров телефонов в них нет
-pub const ASK: usize = 4 + 32 + 32;
-pub fn ask_ok(k: &Key, b: &[u8]) -> bool { b.len() == ASK && &b[..4] == b"MIM?" && hmac(k, &[b"mimi find 1", &b[4..36]]).is_some_and(|m| crypt::same(&m, &b[36..])) }
-pub fn here(k: &Key, nonce: &[u8], port: u16) -> Option<Vec<u8>> {
-    let p = port.to_be_bytes();
-    let m = hmac(k, &[b"mimi here 1", nonce, &p])?;
-    Some([&b"MIM!"[..], &p, &m].concat())
-}
+pub fn hello_mac(k: &Key, head: &[u8]) -> Option<Key> { mimi_link::hello_mac(&mut Cng(Some(k)), head) }
+pub fn derive(k: &Key, hello: &[u8], ns: &Key, es: &Point, x: &Key) -> Option<Session> { mimi_link::derive(&mut Cng(Some(k)), hello, ns, es, x) }
+pub fn pair_key(secret: &Id) -> Option<Key> { mimi_link::pair_key(&mut Cng(None), secret) }
+pub fn ask_ok(k: &Key, b: &[u8]) -> bool { mimi_link::ask_ok(&mut Cng(Some(k)), b) }
+pub fn here(k: &Key, nonce: &[u8], port: u16) -> Option<Vec<u8>> { mimi_link::here(&mut Cng(Some(k)), nonce, port) }
 
 /// прочесть ровно столько, сколько нужно, не позже срока
 fn read_until(c: &mut TcpStream, b: &mut [u8], end: Instant) -> Option<()> {
@@ -70,8 +41,10 @@ pub fn accept(mut c: TcpStream, find: impl FnOnce(Mode, &Id) -> Option<Key>) -> 
     c.set_write_timeout(Some(SHAKE)).map_err(|_| Bad)?;
     let mut h = [0u8; HELLO];
     // чужих узнаём по первым байтам, остального не ждём
-    read_until(&mut c, &mut h[..6], end).ok_or(Bad)?;
-    let mode = match (&h[..4], h[4], h[5]) { (b"MIMI", VERSION, 0) => Mode::Link, (b"MIMI", VERSION, 1) => Mode::Pair, _ => return Err(Bad) };
+    let mut six = [0u8; 6];
+    read_until(&mut c, &mut six, end).ok_or(Bad)?;
+    let mode = mimi_link::mode(&six).ok_or(Bad)?;
+    h[..6].copy_from_slice(&six);
     read_until(&mut c, &mut h[6..], end).ok_or(Bad)?;
     let mut id: Id = [0; 16];
     id.copy_from_slice(&h[6..22]);
@@ -103,10 +76,8 @@ impl Rx {
         read_until(&mut self.c, &mut l[..1], Instant::now() + quiet)?;
         let end = Instant::now() + Duration::from_secs(20);
         read_until(&mut self.c, &mut l[1..], end)?;
-        let n = u32::from_be_bytes(l) as usize;
         // длину проверяем до того, как просить под неё память
-        if !(1 + crypt::TAG..=MAX + 1 + crypt::TAG).contains(&n) { return None; }
-        let mut b = vec![0u8; n];
+        let mut b = vec![0u8; mimi_link::size(l)?];
         read_until(&mut self.c, &mut b, end)?;
         self.s.open(&l, &mut b)?;
         match b.first()? {
@@ -119,8 +90,7 @@ impl Rx {
 
 impl Tx {
     fn send(&mut self, kind: u8, d: &[u8]) -> Option<()> {
-        if d.len() > MAX { return None; }
-        let l = ((d.len() + 1 + crypt::TAG) as u32).to_be_bytes();
+        let l = mimi_link::frame(d.len())?;
         let mut b = Vec::with_capacity(d.len() + 1 + crypt::TAG);
         b.push(kind);
         b.extend_from_slice(d);
@@ -144,7 +114,7 @@ pub fn connect(addr: std::net::SocketAddr, mode: Mode, id: &Id, k: &Key) -> Resu
     let mut c = TcpStream::connect(addr).map_err(|_| 100)?;
     c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let me = Pair::new().unwrap();
-    let mut h = [b"MIMI", &[VERSION, (mode == Mode::Pair) as u8][..], id, &crypt::random::<32>().unwrap(), &me.open].concat();
+    let mut h = mimi_link::head(mode, id, &crypt::random().unwrap(), &me.open);
     h.extend(hello_mac(k, &h).unwrap());
     c.write_all(&h).map_err(|_| 101)?;
     let mut st = [0u8; 1];
@@ -196,6 +166,13 @@ mod tests {
         assert!(ask_ok(&k, &ask) && !ask_ok(&k32("shared"), &ask) && !ask_ok(&k, &ask[..60]));
         assert_eq!(here(&k, &ask[4..36], 47115).unwrap(), get("here"));
         assert_eq!(super::super::far::room(&k).unwrap(), crypt::b64(&get("room")));
+        // то, что считает только телефон: его часть того же крейта
+        let nonce: Key = ask[4..36].try_into().unwrap();
+        assert_eq!(mimi_link::head(Mode::Link, &get("id").try_into().unwrap(), &k32("client_nonce"), &c.open), hello[..HELLO - 32]);
+        assert_eq!(mimi_link::ask(&mut Cng(Some(&k)), &nonce).unwrap(), ask);
+        let port = |k: &Key, b: &[u8]| mimi_link::here_port(&mut Cng(Some(k)), &nonce, b);
+        assert_eq!((port(&k, &get("here")), port(&k32("shared"), &get("here")), port(&k, &get("here")[..37])), (Some(47115), None, None));
+        assert!(crypt::signed(&pt("sign_open"), &get("sign_data"), &mimi_link::raw_sign(&get("sign_der")).unwrap()));
         // подпись разрешения
         let (open, data, sig) = (pt("sign_open"), get("sign_data"), get("sign"));
         assert!(crypt::signed(&open, &data, &sig));

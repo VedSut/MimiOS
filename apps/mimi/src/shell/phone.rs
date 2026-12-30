@@ -165,8 +165,8 @@ fn heard(j: J) {
 fn new_code() {
     let (Some(id), Some(secret)) = (crypt::random::<16>(), crypt::random::<16>()) else { return };
     let Some(port) = sh(|s| s.port) else { return };
-    let Some(ip) = crate::care::phone::lan() else { sh(|s| s.fail = Some("Компьютер не подключён к домашней сети".into())); return };
-    let Some(q) = qr::make(&format!("MIMI1/{ip}:{port}/{}/{}", crypt::b64(&id), crypt::b64(&secret))) else { return };
+    let Some(ip) = crate::care::phone::lan().and_then(|a| a.parse().ok()) else { sh(|s| s.fail = Some("Компьютер не подключён к домашней сети".into())); return };
+    let Some(q) = qr::make(&mimi_link::Ticket { host: ip, port, id, secret }.text()) else { return };
     tell(obj! { "do" => "code", "id" => crypt::b64(&id), "secret" => crypt::b64(&secret) });
     sh(|s| { s.fail = None; s.code = Some((q, Instant::now() + server::PAIR_LIFE)); });
 }
@@ -284,7 +284,7 @@ fn face(c: &Case) -> (String, String, String) {
     let now = match &c.why { g::Why::Start { now, .. } if c.nameless() => now.clone(), _ if c.nameless() => String::new(), _ => c.exe.clone() };
     (c.name(), format!("{}{}.", i.next().map(|a| a.to_uppercase().to_string()).unwrap_or_default(), i.as_str()), now.chars().take(400).collect())
 }
-fn signed_data(ask: &crypt::Key, v: &str, face: &str) -> Option<Vec<u8>> { Some([&b"mimi allow 1"[..], ask, &crypt::sha256(&[v.as_bytes(), b"\n", face.as_bytes()])?].concat()) }
+fn signed_data(ask: &crypt::Key, v: &str, face: &str) -> Option<Vec<u8>> { mimi_link::allow_data(&mut crypt::Cng(None), ask, v.as_bytes(), face.as_bytes()) }
 
 impl Desk {
     fn new() -> Desk { Desk { watch: HashMap::new(), meter: stats::Meter::new(), disk: None, sampler: procs::Sampler::new(), sampled: None, apps: HashMap::new(), quests: HashMap::new(), icons: HashMap::new(), cmds: HashMap::new() } }

@@ -3,9 +3,7 @@
 
 use windows_sys::Win32::Security::Cryptography::*;
 
-/// точка P-256 без сжатия: 04 | X | Y
-pub type Point = [u8; 65];
-pub type Key = [u8; 32];
+pub use mimi_link::{b64, same, unb64, Key, Point, TAG};
 
 pub fn random<const N: usize>() -> Option<[u8; N]> {
     let mut b = [0u8; N];
@@ -21,8 +19,13 @@ fn hash(alg: BCRYPT_ALG_HANDLE, key: &[u8], parts: &[&[u8]]) -> Option<Key> {
 pub fn sha256(parts: &[&[u8]]) -> Option<Key> { hash(BCRYPT_SHA256_ALG_HANDLE, &[], parts) }
 pub fn hmac(key: &Key, parts: &[&[u8]]) -> Option<Key> { hash(BCRYPT_HMAC_SHA256_ALG_HANDLE, key, parts) }
 
-/// сравнение, время которого не зависит от того, где различие
-pub fn same(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0 }
+/// этой криптографией общий протокол (apps/link) считает метки; внутри — ключ телефона, если он нужен
+pub struct Cng<'a>(pub Option<&'a Key>);
+impl mimi_link::Crypto for Cng<'_> {
+    fn sha256(&mut self, parts: &[&[u8]]) -> Option<Key> { sha256(parts) }
+    fn hmac(&mut self, key: &Key, parts: &[&[u8]]) -> Option<Key> { hmac(key, parts) }
+    fn mac(&mut self, parts: &[&[u8]]) -> Option<Key> { hmac(self.0?, parts) }
+}
 
 struct Kh(BCRYPT_KEY_HANDLE);
 impl Drop for Kh { fn drop(&mut self) { unsafe { BCryptDestroyKey(self.0); } } }
@@ -92,8 +95,6 @@ pub fn signed(open: &Point, data: &[u8], sig: &[u8]) -> bool {
 }
 pub fn point_ok(p: &Point) -> bool { public(BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, p).is_some() }
 
-pub const TAG: usize = 16;
-
 /// AES-256-GCM в одну сторону; номер сообщения — счётчик, он никогда не повторяется и по сети не передаётся
 pub struct Stream { key: Kh, n: u64 }
 
@@ -104,8 +105,7 @@ impl Stream {
     }
 
     fn run(&mut self, seal: bool, aad: &[u8], data: &mut [u8], tag: &mut [u8; TAG]) -> Option<()> {
-        let mut iv = [0u8; 12];
-        iv[4..].copy_from_slice(&self.n.to_be_bytes());
+        let mut iv = mimi_link::iv(self.n);
         self.n = self.n.checked_add(1)?;
         unsafe {
             let mut i: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO = std::mem::zeroed();
@@ -159,27 +159,6 @@ fn dpapi(d: &[u8], hide: bool) -> Option<Vec<u8>> {
 
 // ------------------------------------------------------------------ запись байтов буквами
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// base64url без «=»
-pub fn b64(d: &[u8]) -> String {
-    let mut o = String::with_capacity(d.len() * 4 / 3 + 3);
-    for c in d.chunks(3) {
-        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..=c.len() { o.push(B64[(v >> (18 - 6 * i) & 63) as usize] as char); }
-    }
-    o
-}
-pub fn unb64(s: &str) -> Option<Vec<u8>> {
-    let (mut o, mut v, mut n) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0u32);
-    if s.len() % 4 == 1 { return None; }
-    for c in s.bytes() {
-        v = v << 6 | B64.iter().position(|b| *b == c)? as u32;
-        n += 6;
-        if n >= 8 { n -= 8; o.push((v >> n) as u8); v &= (1 << n) - 1; }
-    }
-    (v == 0).then_some(o)
-}
 /// ровно N байт
 pub fn unb64n<const N: usize>(s: &str) -> Option<[u8; N]> { if s.len() > N * 2 { return None; } unb64(s)?.try_into().ok() }
 
