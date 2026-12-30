@@ -1,7 +1,8 @@
 {
   // выложить: npx wrangler deploy
   "name": "mimi-relay",
-  "main": "src/index.js",
+  "main": "build/index.js",
+  "build": { "command": "cargo install -q --locked worker-build@0.10.0 && worker-build --release" },
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   "preview_urls": false,
