@@ -829,9 +829,13 @@ pub fn valid_pc(c: &str) -> Result<(), &'static str> {
 /// настоящий первый вход, а не показ
 pub fn real_post(dir: &Path) -> bool { dir.join("steps.txt").exists() }
 
-pub struct PostStep { pub label: String, pub cmd: String }
+/// шаг первого входа: параметры для Mimi.exe или один из своих шагов ниже
+pub struct PostStep { pub label: String, pub args: Vec<String> }
+impl PostStep {
+    fn new(label: &str, args: &[&str]) -> PostStep { PostStep { label: label.into(), args: args.iter().map(|a| a.to_string()).collect() } }
+}
 
-/// шаг, который выполняет сам установщик, а не cmd
+/// шаг, который выполняет сам установщик, а не Mimi.exe
 const DRIVERS_STEP: &str = ":drivers";
 const WIFI_STEP: &str = ":wifi";
 const UPDATE_STEP: &str = ":update";
@@ -841,19 +845,18 @@ pub fn post_steps(dir: &Path) -> Vec<PostStep> {
     let Ok(t) = std::fs::read_to_string(dir.join("steps.txt")) else { return Vec::new() };
     let mut v: Vec<PostStep> = t.lines()
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .filter_map(|l| l.split_once('|').map(|(a, b)| PostStep { label: a.trim().into(), cmd: b.trim().into() }))
+        .filter_map(|l| l.split_once('|').map(|(a, b)| PostStep::new(a.trim(), &["--first", b.trim()])))
         .collect();
-    let step = |label: &str, cmd: &str| PostStep { label: label.into(), cmd: cmd.into() };
     let choices = std::fs::read_to_string(dir.join("choices.txt")).unwrap_or_default();
     // выбор из установщика: оформление и программы, перед уборкой (она последняя)
     let mut extra = choice_steps(&choices);
-    if chosen(&choices, "on").split(',').any(|f| f == "drivers") { extra.push(step("Проверяю устройства", DEVICES_STEP)); }
-    let at = v.iter().position(|s| s.cmd.to_lowercase().contains("cleanup")).unwrap_or(v.len());
+    if chosen(&choices, "on").split(',').any(|f| f == "drivers") { extra.push(PostStep::new("Проверяю устройства", &[DEVICES_STEP])); }
+    let at = v.iter().position(|s| s.args[1] == "clean").unwrap_or(v.len());
     v.splice(at..at, extra);
     // сначала сеть, потом свежая Mimi: ею и ставится всё остальное
-    let mut first = vec![step("Ищу интернет", WIFI_STEP), step("Обновляю Mimi", UPDATE_STEP)];
+    let mut first = vec![PostStep::new("Ищу интернет", &[WIFI_STEP]), PostStep::new("Обновляю Mimi", &[UPDATE_STEP])];
     // драйверы, которые не принял DISM: в работающей системе они часто встают. Среди них бывает и Wi-Fi
-    if dir.join("drivers").join(AGAIN_LIST).is_file() { first.insert(0, step("Ставлю драйверы", DRIVERS_STEP)); }
+    if dir.join("drivers").join(AGAIN_LIST).is_file() { first.insert(0, PostStep::new("Ставлю драйверы", &[DRIVERS_STEP])); }
     v.splice(0..0, first);
     v
 }
@@ -890,33 +893,37 @@ fn run_for(mut c: Command, secs: u64) -> String {
 }
 
 /// найти драйверы для устройств, у которых их нет, и назвать те, что так и остались без драйвера
-fn find_drivers(dir: &Path, p: &Shared) -> String {
+fn find_drivers(p: &Shared) -> String {
     let lost = || crate::devices::list().into_iter().filter(|d| matches!(d.problem, 1 | 18 | 28)).collect::<Vec<_>>();
     let mut out = String::from("все устройства с драйверами");
     if !lost().is_empty() && online() {
         p.lock().unwrap().label = "Ищу драйверы в каталоге Microsoft".into();
-        let mut c = Command::new("powershell.exe");
-        let ps = dir.join("drivers.ps1");
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&ps);
-        out = match std::fs::write(&ps, include_bytes!("../assets/drivers.ps1")) { Ok(()) => run_for(c, 20 * 60), Err(e) => e.to_string() };
+        // свой предел у Mimi — 20 минут, после него она возвращает настройки Центра обновления. Обрывать раньше нельзя
+        out = run_for(mimi(&["--first", "drivers"]), 25 * 60);
         if out == "3010" { p.lock().unwrap().reboot = true; }
     }
     for d in lost() { p.lock().unwrap().failed.push(format!("{}: {}", d.name, crate::devices::search_id(&d.hwid))); }
     out
 }
 
-/// шаги по choices.txt: Mimi.exe ждём через start /wait (иначе cmd не ждёт оконную программу)
+/// оболочка из установленной системы
+fn mimi(args: &[&str]) -> Command {
+    let mut c = Command::new(format!("{}\\MimiOS\\Mimi.exe", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
+    c.args(args);
+    c
+}
+
+/// шаги по choices.txt
 pub fn choice_steps(t: &str) -> Vec<PostStep> {
     let get = |k: &str| chosen(t, k);
-    let mimi = "start \"\" /wait \"%WINDIR%\\MimiOS\\Mimi.exe\"";
     let mut v = Vec::new();
     if t.trim().is_empty() { return v; }
-    v.push(PostStep {
-        label: "Применяю выбранное оформление".into(),
-        cmd: format!("{mimi} --apply-look theme={} wall=\"{}\" avatar={} rotate={} pack={} on={}", get("theme"), get("wall"), get("avatar"), get("rotate"), get("pack"), get("on")),
-    });
+    let look = ["theme", "wall", "avatar", "rotate", "pack", "on"].map(|k| format!("{k}={}", get(k)));
+    let mut args = vec!["--apply-look"];
+    args.extend(look.iter().map(String::as_str));
+    v.push(PostStep::new("Применяю выбранное оформление", &args));
     for name in get("apps").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        v.push(PostStep { label: format!("Ставлю {name}"), cmd: format!("{mimi} --store-install \"{name}\" --first") });
+        v.push(PostStep::new(&format!("Ставлю {name}"), &["--store-install", name, "--first"]));
     }
     v
 }
@@ -930,7 +937,7 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
             std::thread::sleep(std::time::Duration::from_millis(900));
             continue;
         }
-        if s.cmd == DRIVERS_STEP {
+        if s.args[0] == DRIVERS_STEP {
             let (out, failed) = install_again(&dir.join("drivers"), |inf| {
                 run_quiet("pnputil.exe", &["/add-driver", &inf.to_string_lossy(), "/install"]).unwrap_or_else(|e| (-1, e.to_string()))
             });
@@ -939,15 +946,13 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
             p.lock().unwrap().failed = failed;
             continue;
         }
-        let own = match s.cmd.as_str() {
+        let own = match s.args[0].as_str() {
             WIFI_STEP => Some(ask_wifi(&p).to_string()),
             // после подключения адрес приходит через несколько секунд
             UPDATE_STEP => Some(if wait_online(10) {
-                let mut c = Command::new(format!("{}\\MimiOS\\Mimi.exe", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
-                c.arg("--update-run");
-                run_for(c, 10 * 60)
+                run_for(mimi(&["--update-run"]), 10 * 60)
             } else { "нет интернета".into() }),
-            DEVICES_STEP => Some(find_drivers(&dir, &p)),
+            DEVICES_STEP => Some(find_drivers(&p)),
             _ => None,
         };
         if let Some(o) = own {
@@ -955,13 +960,9 @@ pub fn run_post(steps: Vec<PostStep>, dir: PathBuf, demo: bool, p: Shared) {
             let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);
             continue;
         }
-        let r = Command::new("cmd.exe").raw_arg(format!("/d /c \"{}\"", s.cmd)).current_dir(&dir)
-            .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output();
-        match r {
-            Ok(o) => logtxt.push_str(&format!("[{}] {} -> {:?}\n{}{}\n", i, s.label, o.status.code(),
-                                              decode(&o.stdout), decode(&o.stderr))),
-            Err(e) => logtxt.push_str(&format!("[{}] {} -> error {e}\n", i, s.label)),
-        }
+        let args: Vec<&str> = s.args.iter().map(String::as_str).collect();
+        let r = mimi(&args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        logtxt.push_str(&format!("[{i}] {} -> {}\n", s.label, match r { Ok(c) => c.code().unwrap_or(-1).to_string(), Err(e) => format!("error {e}") }));
         let _ = std::fs::write(dir.join("firstlogon.log"), &logtxt);
     }
     let mut g = p.lock().unwrap();
@@ -1247,13 +1248,13 @@ mod tests {
     fn first_logon_order() {
         let d = std::env::temp_dir().join(format!("mimi_post_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("steps.txt"), "# x\nVC|post\\vc.cmd\nУборка|post\\cleanup.cmd\n").unwrap();
+        std::fs::write(d.join("steps.txt"), "# x\nVC|vc\nУборка|clean\n").unwrap();
         std::fs::write(d.join("choices.txt"), "apps=VLC\ntheme=dark\non=guard,drivers\npack=ready1\n").unwrap();
         let v = post_steps(&d);
-        let c: Vec<&str> = v.iter().map(|s| s.cmd.as_str()).collect();
-        assert_eq!((c[0], c[1], c[2]), (WIFI_STEP, UPDATE_STEP, "post\\vc.cmd"));
-        assert!(c[3].ends_with("pack=ready1 on=guard,drivers") && c[4].contains("--store-install \"VLC\""));
-        assert_eq!((c[5], c[6], c.len()), (DEVICES_STEP, "post\\cleanup.cmd", 7));
+        let c: Vec<String> = v.iter().map(|s| s.args.join(" ")).collect();
+        assert_eq!(c[..3], [WIFI_STEP, UPDATE_STEP, "--first vc"]);
+        assert!(c[3].ends_with("pack=ready1 on=guard,drivers") && c[4] == "--store-install VLC --first");
+        assert_eq!(c[5..], [DEVICES_STEP, "--first clean"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

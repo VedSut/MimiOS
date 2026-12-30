@@ -136,14 +136,13 @@ pub fn admin_apply(id: &str, on: bool) -> bool {
     }
     match id {
         "update" => {
-            if on { let _ = run_capture("schtasks.exe", &["/delete", "/tn", r"MimiOS\KeepUpdatesOff", "/f"]); }
-            else {
-                write_keepoff();
-                let cmd = windir().join(r"MimiOS\keepoff.cmd").to_string_lossy().to_string();
-                let _ = run_capture("schtasks.exe", &["/create", "/tn", r"MimiOS\KeepUpdatesOff", "/tr", &cmd, "/sc", "onstart", "/ru", "SYSTEM", "/rl", "highest", "/f"]);
-            }
+            crate::first::keep_task(!on);
         }
-        "msstore" => { write_keepoff(); return admin_store(f, on); }
+        "msstore" => {
+            // в системах, поставленных до 1.9.3, задача при загрузке выключает и службу, нужную магазину
+            if !feature_on("update") { crate::first::keep_task(true); }
+            return admin_store(f, on);
+        }
         "rdp" => {
             reg_set_dword(HKLM, r"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", if on { 0 } else { 1 });
             let _ = run_capture("netsh.exe", &["advfirewall", "firewall", "set", "rule", "group=@FirewallAPI.dll,-28752", "new", &format!("enable={}", if on { "yes" } else { "no" })]);
@@ -157,16 +156,23 @@ pub fn admin_apply(id: &str, on: bool) -> bool {
     true
 }
 
-/// в системах, поставленных до 1.9.3, задача при загрузке выключает и службу, нужную магазину
-fn write_keepoff() {
-    let _ = std::fs::write(windir().join(r"MimiOS\keepoff.cmd"), include_bytes!("../../../../build/oem/MimiOS/keepoff.cmd"));
+/// удалить программу Microsoft Store у вошедшего человека
+fn remove_app(name: &str) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    let pm = windows::Management::Deployment::PackageManager::new()?;
+    // пустой пользователь — тот, от чьего имени работаем
+    for p in pm.FindPackagesByUserSecurityId(&HSTRING::new())? {
+        let id = p.Id()?;
+        if id.Name()?.to_string().eq_ignore_ascii_case(name) { pm.RemovePackageAsync(&id.FullName()?)?.get()?; }
+    }
+    Ok(())
 }
 
 fn admin_store(f: &Feature, on: bool) -> bool {
     const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
     const NO_NET: &str = "DoNotConnectToWindowsUpdateInternetLocations";
     if !on {
-        let _ = crate::sys::quick::clean_powershell("Import-Module Microsoft.PowerShell.Utility,Appx; foreach($n in 'Microsoft.WindowsStore','Microsoft.StorePurchaseApp'){Get-AppxPackage $n | Remove-AppxPackage}");
+        for n in ["Microsoft.WindowsStore", "Microsoft.StorePurchaseApp"] { if let Err(e) = remove_app(n) { log(&format!("remove {n}: {e}")); } }
         if !feature_on("update") { reg_set_dword(HKLM, POLICY, NO_NET, 1); }
         return true;
     }

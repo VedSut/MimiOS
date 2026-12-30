@@ -388,7 +388,7 @@ pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>, dir: Opt
         if crate::sys::desktop::explorer_open(target, args, verb, dir) { return true; }
         if target.to_lowercase().ends_with(".exe") {
             if let Some(h) = spawn_user(target, args.unwrap_or(""), dir, true) { unsafe { CloseHandle(h); } return true; }
-        } else if crate::shell::focus::desk::gone() {
+        } else if crate::shell::focus::desk::gone() || crate::owndesk::here() {
             // документы и ссылки без Проводника открывает наш же помощник с обычными правами
             let line = ["--open", target, args.unwrap_or(""), verb.unwrap_or(""), dir.unwrap_or("")].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
             if let Some(h) = spawn_user(&mimi_exe().to_string_lossy(), &line, None, true) { unsafe { CloseHandle(h); } return true; }

@@ -234,7 +234,7 @@ fn watch(hwnd: HWND) {
     if (a.on, a.peek) != (was.on, was.peek) { host::redraw(hwnd); }
     crate::wall::watch(with(|s| s.fullscreen), desk, &wins);
     // о программах на весь экран сообщает Проводник; пока он закрыт на время игры, смотрим сами
-    if super::focus::desk::gone() {
+    if super::focus::desk::gone() || crate::owndesk::here() {
         let fg = unsafe { GetForegroundWindow() };
         let full = !fg.is_null() && super::focus::fills(fg);
         AWAY.with(|c| { let mut a = c.get(); a.rude = full; c.set(a); });

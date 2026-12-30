@@ -88,18 +88,19 @@ fn ddc_monitors() -> Vec<windows_sys::Win32::Devices::Display::PHYSICAL_MONITOR>
     out
 }
 
-pub fn clean_powershell(cmd: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    // оболочка работает с высшими правами, а среду и папку модулей может подменить любая программа человека:
-    // среда своя, модули не загружаются вовсе
-    let win = crate::util::windir();
-    let sys = win.join("System32");
-    let o = std::process::Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("$PSModuleAutoLoadingPreference='None'; {cmd}")])
-        .env_clear().env("SystemRoot", &win).env("windir", &win).env("SystemDrive", win.to_string_lossy().get(..2).unwrap_or("C:"))
-        .env("PATH", &sys).env("PSModulePath", sys.join(r"WindowsPowerShell\v1.0\Modules")).env("TEMP", win.join("Temp")).env("TMP", win.join("Temp"))
-        .current_dir(&sys).creation_flags(0x0800_0000).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+/// экран ноутбука: сам WMI и предмет, у которого спрашивают (class) или которому приказывают
+fn panel(class: &str) -> Option<(super::wmi::Wmi, windows::Win32::System::Wmi::IWbemClassObject)> {
+    let w = super::wmi::Wmi::open(r"root\wmi").ok()?;
+    let o = w.rows(&format!("SELECT * FROM {class}")).ok()?.into_iter().next()?;
+    Some((w, o))
+}
+
+fn set_panel(v: u32) -> Option<()> {
+    use windows::core::VARIANT;
+    const CLASS: &str = "WmiMonitorBrightnessMethods";
+    let (w, o) = panel(CLASS)?;
+    let r = w.call_on(&super::wmi::text(&o, "__PATH")?, CLASS, "WmiSetBrightness", &[("Timeout", VARIANT::from(0i32)), ("Brightness", VARIANT::from(v.min(100) as u8))]);
+    r.map_err(|e| crate::util::log(&format!("brightness: {e}"))).ok().map(|_| ())
 }
 
 fn read_brightness() -> Option<(u32, u8)> {
@@ -116,8 +117,8 @@ fn read_brightness() -> Option<(u32, u8)> {
     if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
     if res.is_some() { return res; }
     // экран ноутбука
-    let out = clean_powershell("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightness').Get()){[Console]::Write($o.CurrentBrightness);break}")?;
-    out.trim().parse::<u32>().ok().map(|v| (v.min(100), 2u8))
+    let (_, o) = panel("WmiMonitorBrightness")?;
+    super::wmi::num(&o, "CurrentBrightness").map(|v| (v.min(100), 2u8))
 }
 
 /// задать яркость (вызывать при отпускании ползунка: DDC медленный)
@@ -137,7 +138,7 @@ pub fn set_brightness(v: u32) {
                 }
                 if !mons.is_empty() { unsafe { DestroyPhysicalMonitors(mons.len() as u32, mons.as_ptr()); } }
             }
-            Some(2) => { let _ = clean_powershell(&format!("foreach($o in [System.Management.ManagementObjectSearcher]::new('root\\wmi','SELECT * FROM WmiMonitorBrightnessMethods').Get()){{[void]$o.InvokeMethod('WmiSetBrightness',[object[]]@([uint32]0,[byte]{v}))}}")); }
+            Some(2) => { set_panel(v); }
             _ => {}
         }
     });
@@ -207,14 +208,6 @@ pub fn sync_night(force: bool) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn powershell_is_clean() {
-        std::env::set_var("COR_ENABLE_PROFILING", "1");
-        let r = super::clean_powershell("[Console]::Write([Environment]::GetEnvironmentVariable('COR_ENABLE_PROFILING') + '|' + [System.Management.ManagementObjectSearcher]::new('SELECT * FROM Win32_OperatingSystem').Get().Count)");
-        std::env::remove_var("COR_ENABLE_PROFILING");
-        assert_eq!(r.as_deref(), Some("|1"));
-    }
-
     /// только на ноутбуке с включённым своим экраном
     #[test]
     #[ignore]

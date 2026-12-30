@@ -46,8 +46,30 @@ fn is_id(s: &str) -> bool { s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit(
 /// все наборы: готовые, за ними свои
 pub(super) fn all() -> Vec<Card> {
     let mut v: Vec<Card> = ready().into_iter().filter(|c| file_exists(&c.wall)).collect();
-    if let Some(d) = dir() { v.extend(own(&d)); }
+    if let Some(d) = dir() {
+        if flag("Lanos", false) { v.extend(Some(lanos_card(&d)).filter(|c| file_exists(&c.wall))); }
+        v.extend(own(&d));
+    }
     v
+}
+
+fn lanos_card(d: &Path) -> Card {
+    Card { id: "lanos".into(), wall: d.join("lanos.jpg").to_string_lossy().to_string(), own: false, dot: None,
+        pack: Pack { name: "Ланос 2011".into(), accent: Some(lanos::CHERRY), theme: Mode::Dark, voice: true, system: true, paws: false, wear: String::new() } }
+}
+
+/// открыть секретный набор и сразу надеть. Звать не из потока окна
+pub fn lanos() -> String {
+    let Some(d) = dir().filter(|_| ask(&["lanos"]) == 0) else { return "Не завёлся. Попробуй ещё раз.".into() };
+    set_flag("Lanos", true);
+    let copy = if cached(&current_wallpaper()) && ask(&["keep"]) == 0 { copy_of(&d) } else { None };
+    wear_on(&lanos_card(&d), copy)
+}
+
+fn draw_lanos(d: &Path) -> Result<(), Bad> {
+    std::fs::create_dir_all(d).map_err(|_| Bad::Disk)?;
+    let png = lanos::draw(2.0).pm.encode_png().map_err(|_| Bad::Image)?;
+    std::fs::write(d.join("lanos.jpg"), redraw_jpg(&png)?).map_err(|_| Bad::Disk)
 }
 
 fn own(d: &Path) -> Vec<Card> {
@@ -325,6 +347,7 @@ pub fn helper(args: &[String]) -> i32 {
         "import" => import(&d, Path::new(a(1))).map(|_| ()),
         "export" => export(&d, a(1), Path::new(a(2))),
         "delete" => delete(&d, a(1), &[current_wallpaper(), before().map(|b| b.snap.wall).unwrap_or_default()]),
+        "lanos" => draw_lanos(&d),
         "keep" => keep(&d, Path::new(&current_wallpaper())),
         _ => return 1,
     };

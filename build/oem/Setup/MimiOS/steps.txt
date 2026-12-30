@@ -1,6 +1,6 @@
-# MimiOS: шаги первого входа. Формат: Подпись|команда (запускается cmd /c в этой папке)
-Ставлю Visual C++ 2005–2022|post\vcredist.cmd
-Ставлю DirectX для старых игр|post\directx.cmd
-Включаю максимальную производительность|post\power.cmd
-Навожу красоту|powershell -NoProfile -ExecutionPolicy Bypass -File post\theme.ps1
-Убираю за собой|post\cleanup.cmd
+# MimiOS: шаги первого входа. Формат: Подпись|шаг (выполняет Mimi.exe --first шаг, см. apps/mimi/src/first.rs)
+Ставлю Visual C++ 2005–2022|vc
+Ставлю DirectX для старых игр|dx
+Включаю максимальную производительность|power
+Навожу красоту|look
+Убираю за собой|clean

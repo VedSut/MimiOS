@@ -606,7 +606,7 @@ impl App {
         let demo = !sys::real_post(&dir);
         let steps = if demo {
             ["Ставлю Visual C++ и DirectX", "Ставлю Firefox", "Ставлю 7-Zip", "Включаю максимальную производительность", "Навожу красоту"]
-                .iter().map(|l| sys::PostStep { label: l.to_string(), cmd: String::new() }).collect()
+                .iter().map(|l| sys::PostStep { label: l.to_string(), args: Vec::new() }).collect()
         } else { steps };
         std::thread::spawn(move || sys::run_post(steps, dir, demo, p));
     }

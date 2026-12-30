@@ -122,6 +122,7 @@ impl Desk {
     pub fn open() -> Option<Desk> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if let Some(view) = crate::owndesk::view() { let fv = view.cast().ok()?; return Some(Desk { view, fv }); }
             let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
             let loc = VARIANT::from(CSIDL_DESKTOP as i32);
             let root = VARIANT::default();

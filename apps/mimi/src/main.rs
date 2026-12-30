@@ -18,7 +18,9 @@ mod clipcut;
 mod dialogs;
 mod draw;
 mod files;
+mod first;
 mod monitor;
+mod owndesk;
 mod settings;
 mod pet;
 mod puppet;
@@ -73,7 +75,9 @@ fn main() {
         "--apply-look" => std::process::exit(settings::persona::apply_look(&args[1..])),
         "--replay" => replay::run(&args[1..]),
         "--wall" => wall::run(),
+        "--desk" => owndesk::run(),
         "--tour" => { util::shell_cmd("tour"); }
+        "--first" => std::process::exit(first::run(&args[1..])),
         "--admin" => std::process::exit(admin::run(&args[1..])),
         _ => util::log(&format!("unknown mode {mode}")),
     }

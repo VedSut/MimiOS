@@ -26,17 +26,24 @@ fn wait(secs: u32, ok: impl Fn() -> bool) -> bool {
     ok()
 }
 
-/// закрыть. Не из потока окна: ждёт до нескольких секунд
+/// закрыть на время игры. Не из потока окна: ждёт до нескольких секунд
 pub fn off() -> bool {
-    let pid = shell_pid();
-    if pid == 0 { return false; }
-    let is_explorer = || crate::sys::procs::exe_path(pid).is_some_and(|e| e.eq_ignore_ascii_case(&windir().join("explorer.exe").to_string_lossy()));
-    if !is_explorer() { return false; }
     set_flag(FLAG, true);
     GONE.store(true, Ordering::SeqCst);
+    let ok = shell_pid() != 0 && close_explorer();
+    if !ok { forget(); }
+    ok
+}
+
+/// закрыть Проводник; true — рабочего стола больше нет. Чужой рабочий стол не трогаем
+pub fn close_explorer() -> bool {
+    let pid = shell_pid();
+    if pid == 0 { return true; }
+    let is_explorer = || crate::sys::procs::exe_path(pid).is_some_and(|e| e.eq_ignore_ascii_case(&windir().join("explorer.exe").to_string_lossy()));
+    if !is_explorer() { return false; }
     unsafe {
         let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
-        if h.is_null() { forget(); return false; }
+        if h.is_null() { return false; }
         // так же Проводник закрывает его собственное меню «Выход из проводника»: Windows не поднимет его снова сама
         let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
         if !tray.is_null() { PostMessageW(tray, 0x5B4, 0, 0); }
@@ -44,9 +51,7 @@ pub fn off() -> bool {
         if WaitForSingleObject(h, 6000) != WAIT_OBJECT_0 { TerminateProcess(h, 1); WaitForSingleObject(h, 3000); }
         CloseHandle(h);
     }
-    let ok = shell_pid() == 0;
-    if !ok { forget(); }
-    ok
+    shell_pid() == 0
 }
 
 fn forget() { GONE.store(false, Ordering::SeqCst); reg_delete_value(HKCU, MIMI_KEY, FLAG); }

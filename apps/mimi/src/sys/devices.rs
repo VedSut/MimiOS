@@ -128,6 +128,29 @@ pub fn list() -> Vec<Device> {
     out
 }
 
+/// коды всех подключённых устройств без драйвера: точные и совместимые
+pub fn lacking() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let set = SetupDiGetClassDevsW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if set == -1 || set == 0 { return out; }
+        for i in 0.. {
+            let mut di: SP_DEVINFO_DATA = std::mem::zeroed();
+            di.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            if SetupDiEnumDeviceInfo(set, i, &mut di) == 0 { break; }
+            let (mut st, mut prob) = (0u32, 0u32);
+            if CM_Get_DevNode_Status(&mut st, &mut prob, di.DevInst, 0) != CR_SUCCESS || st & DN_HAS_PROBLEM == 0 || !matches!(prob, 1 | 18 | 28) { continue; }
+            for prop in [SPDRP_HARDWAREID, SPDRP_COMPATIBLEIDS] {
+                let (mut buf, mut need) = ([0u16; 4096], 0u32);
+                if SetupDiGetDeviceRegistryPropertyW(set, &di, prop, std::ptr::null_mut(), buf.as_mut_ptr() as *mut u8, (buf.len() * 2) as u32, &mut need) == 0 { continue; }
+                out.extend(String::from_utf16_lossy(&buf[..need as usize / 2]).split('\0').filter(|s| !s.is_empty()).map(str::to_string));
+            }
+        }
+        SetupDiDestroyDeviceInfoList(set);
+    }
+    out
+}
+
 /// понятное описание проблемы
 pub fn problem_text(code: u32) -> String {
     match code {

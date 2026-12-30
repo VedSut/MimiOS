@@ -156,6 +156,12 @@ pub fn appbar_register(h: HWND, reserve_px: i32) {
 pub fn appbar_pos(h: HWND, reserve_px: i32) {
     unsafe {
         let m = primary_monitor();
+        // место под док раздаёт Проводник; без него говорим Windows сами
+        if crate::owndesk::here() {
+            let mut r = RECT { bottom: m.bottom - reserve_px, ..m };
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut r as *mut RECT as _, SPIF_SENDCHANGE);
+            return;
+        }
         let mut abd: APPBARDATA = std::mem::zeroed();
         abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
         abd.hWnd = h;
@@ -290,6 +296,7 @@ pub fn on_settings_changed() {
     phone::sync();
     deskwidgets::sync();
     crate::wall::sync();
+    crate::owndesk::sync();
     let pet = with(|s| s.pet);
     let want = flag("Pet", true);
     if want && pet.is_null() {
@@ -551,6 +558,7 @@ pub fn run() {
     crate::sys::update::background_check();
     deskwidgets::sync();
     crate::wall::sync();
+    crate::owndesk::sync();
     // программы, которые не встали при первом входе (не было интернета)
     if setting("StorePending").map(|s| !s.trim().is_empty()).unwrap_or(false) {
         std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(120)); spawn_mimi(&["--store-pending"]); });

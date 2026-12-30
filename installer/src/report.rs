@@ -39,7 +39,7 @@ pub fn pe_logs() -> Vec<PathBuf> {
 /// журналы установленной системы. unattend.xml не берём: в нём пароль
 pub fn system_logs(l: char) -> Vec<PathBuf> {
     let d = format!("{l}:\\Windows\\Setup\\MimiOS");
-    ["install.log", "firstlogon.log", "setupcomplete.log", "pe_dism.log", "pe_setupapi.log"].iter().map(|f| Path::new(&d).join(f)).collect()
+    ["install.log", "firstlogon.log", "firststeps.log", "setupcomplete.log", "pe_dism.log", "pe_setupapi.log"].iter().map(|f| Path::new(&d).join(f)).collect()
 }
 
 /// сразу на диск, мимо кэша: флешку могут вынуть, как только появится «Отчёт лежит в…»

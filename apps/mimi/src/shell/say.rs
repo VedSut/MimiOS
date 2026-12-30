@@ -46,6 +46,8 @@ pub enum Say {
     Files { kind: Kind, from: u16, to: u16, got: bool },
     /// показать найденный файл в папке
     Show(String),
+    /// секрет: набор «Ланос 2011»
+    Lanos,
 }
 
 // ------------------------------------------------------------------ слова
@@ -251,6 +253,7 @@ pub fn parse(q: &str, progs: &[Prog]) -> Option<Say> {
 }
 
 fn inner(mut words: Vec<String>, progs: &[Prog]) -> Option<Say> {
+    if words.iter().any(|w| among("ланос lanos", w)) && words.iter().all(|w| among("ланос lanos део деу дэу daewoo заведи завести включи тема тему 2011 года", w)) { return Some(Say::Lanos); }
     let when = when(&mut words)?;
     words.retain(|w| !among(POLITE, w));
     if words.is_empty() || words.len() > 9 { return None; }
@@ -377,6 +380,7 @@ impl Say {
             Say::Folder(i) => format!("откроет {}", FOLDERS.get(*i).map_or("", |f| f.1)),
             Say::Files { kind, from, to, got } => format!("{}{} {}", if *got { "скачанные " } else { "" }, match kind { Kind::Any => "файлы", Kind::Photo => "фото", Kind::Video => "видео", Kind::Docs => "документы", Kind::Zip => "архивы" }, days(*from, *to)),
             Say::Show(_) => "покажет файл в папке".into(),
+            Say::Lanos => "заведёт Ланос".into(),
         }
     }
 
@@ -472,6 +476,10 @@ pub fn run(s: &Say) {
             spawn_mimi(&["--files", &dir, "--select", f]);
             answer("Вот он!");
         }
+        Say::Lanos => {
+            answer("Кручу стартер…");
+            std::thread::spawn(|| { com(); shell_cmd(&format!("say:{}", crate::settings::packs::lanos())); });
+        }
     }
 }
 
@@ -488,6 +496,12 @@ mod tests {
 
     #[track_caller]
     fn all(want: Say, qs: &[&str]) { for q in qs { assert_eq!(p(q).as_ref(), Some(&want), "{q}"); } }
+
+    #[test]
+    fn lanos() {
+        all(Say::Lanos, &["ланос", "део ланос", "Daewoo Lanos 2011", "заведи ланос", "тема део ланос 2011 года"]);
+        for q in ["ланос фото", "2011", "тема", "заведи"] { assert_ne!(p(q), Some(Say::Lanos), "{q}"); }
+    }
 
     #[test]
     fn power() {
