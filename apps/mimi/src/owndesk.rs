@@ -59,8 +59,7 @@ pub fn sync() {
 /// сменить Проводник и следить, пока настройка включена
 fn keep() {
     reg_delete_value(HKCU, MIMI_KEY, "OwnDeskFail");
-    let left = if here() { 0.0 } else { SETTLE - explorer_age().unwrap_or(SETTLE) };
-    if left > 0.0 { std::thread::sleep(Duration::from_secs_f64(left)); }
+    settle();
     let mut falls = 0;
     while flag("OwnDesk", false) {
         // жёсткий режим игры сам закрывает и возвращает рабочий стол: не мешаем
@@ -73,15 +72,21 @@ fn keep() {
             unsafe { PostMessageW(FindWindowW(wide("MimiDock").as_ptr(), std::ptr::null()), RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), 0, 0); }
             // настройку могут выключить, пока он работает
             while flag("OwnDesk", false) && unsafe { WaitForSingleObject(p, 1000) } != WAIT_OBJECT_0 {}
-            unsafe { CloseHandle(p); }
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(p, &mut code); CloseHandle(p); }
             // работал долго — сбой случайный, счёт заново
             falls = if at.elapsed() > Duration::from_secs(120) { 1 } else { falls + 1 };
             if !flag("OwnDesk", false) { break; }
-            log("own desk: closed, starting again");
+            log(&format!("own desk: closed ({code:x}), starting again"));
+            // после сбоя Windows сама запускает Проводник. Не дождаться — и рабочих столов стало бы два
+            if code != 1 { for _ in 0..150 { if explorer_age().is_some() { break; } std::thread::sleep(Duration::from_millis(100)); } settle(); }
         } else { std::thread::sleep(Duration::from_secs(2)); }
     }
     leave();
 }
+
+/// дать Проводнику доработать запуск
+fn settle() { while flag("OwnDesk", false) && !here() && explorer_age().is_some_and(|a| a < SETTLE) { std::thread::sleep(Duration::from_secs(1)); } }
 
 /// запустить с обычными правами и дождаться окна
 fn start() -> Option<HANDLE> {
@@ -237,7 +242,9 @@ unsafe fn make(class: &str, title: &str, ex: u32, style: u32, r: (i32, i32, i32,
 pub fn run() {
     // рабочий стол уже чей-то: второй только помешал бы
     if unsafe { !GetShellWindow().is_null() } { return; }
-    if let Err(e) = unsafe { desktop() } { log(&format!("own desk: {e}")); std::process::exit(1); }
+    if let Err(e) = unsafe { desktop() } { log(&format!("own desk: {e}")); }
+    // код 1 — «закрыли нарочно»: при нуле Windows сама запустила бы Проводник, а второй, наш, открыл бы папку
+    std::process::exit(1);
 }
 
 unsafe fn desktop() -> windows::core::Result<()> {

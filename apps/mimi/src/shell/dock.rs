@@ -146,7 +146,8 @@ fn check_full() {
 
 /// Проводник говорит, когда программа заняла экран, но о конце сообщает не всегда: игру свернули или она сменила окно
 /// на старте, а док остался бы спрятан. Поэтому сверяемся с тем, что на экране на самом деле
-fn screen_filler(h: HWND) -> bool { !h.is_null() && !super::hook::class_is(h, "WorkerW") && !super::hook::class_is(h, "Progman") && super::focus::fills(h) }
+/// Shell_LightDismissOverlay — невидимая подложка системных окошек вроде Win+P
+fn screen_filler(h: HWND) -> bool { !h.is_null() && !["WorkerW", "Progman", "Shell_LightDismissOverlay"].iter().any(|c| super::hook::class_is(h, c)) && super::focus::fills(h) }
 
 /// окно посреди основного монитора: игра видна, даже когда щёлкнули по другому монитору
 fn in_middle() -> HWND {
